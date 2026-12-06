@@ -1,0 +1,2820 @@
+//! SIP endpoint: registration, calls, messaging and media sessions.
+//!
+//! One socket thread owns signalling: it answers in-dialog requests, queues
+//! responses for the calling thread and pushes user-facing events (incoming
+//! calls, texts, hang-ups) onto an event queue. Calls run their audio and
+//! video on separate RTP sockets with their own threads.
+
+const std = @import("std");
+const net = std.net;
+const posix = std.posix;
+
+const sip = @import("sip.zig");
+const sdp = @import("sdp.zig");
+const rtp = @import("rtp.zig");
+const rtcp = @import("rtcp.zig");
+const codec = @import("codec.zig");
+const srtp = @import("srtp.zig");
+const transport = @import("transport.zig");
+const audio = @import("audio.zig");
+const video = @import("video.zig");
+const config = @import("config.zig");
+const store_mod = @import("store.zig");
+const ai = @import("ai.zig");
+const util = @import("util.zig");
+const win_audio = @import("win_audio.zig");
+
+pub const State = enum { idle, dialing, ringing_out, ringing_in, active };
+
+const user_agent = "voipdialer/0.1";
+const allow_methods = "INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, INFO";
+
+pub const IncomingMessage = struct {
+    from_uri: []u8,
+    from_user: []u8,
+    body: []u8,
+
+    pub fn deinit(self: *IncomingMessage, allocator: std.mem.Allocator) void {
+        allocator.free(self.from_uri);
+        allocator.free(self.from_user);
+        allocator.free(self.body);
+    }
+};
+
+pub const IncomingCall = struct {
+    raw_invite: []u8,
+    from_uri: []u8,
+    from_user: []u8,
+    display: []u8,
+    remote_ip: []u8,
+    remote_port: u16,
+    audio_kind: codec.Kind,
+
+    pub fn deinit(self: *IncomingCall, allocator: std.mem.Allocator) void {
+        allocator.free(self.raw_invite);
+        allocator.free(self.from_uri);
+        allocator.free(self.from_user);
+        allocator.free(self.display);
+        allocator.free(self.remote_ip);
+    }
+};
+
+pub const Event = union(enum) {
+    incoming_call: IncomingCall,
+    incoming_message: IncomingMessage,
+    remote_bye: void,
+    remote_cancel: void,
+    dtmf: u8,
+    socket_error: []u8,
+};
+
+pub const Dialog = struct {
+    call_id: []u8,
+    local_tag: []u8,
+    remote_tag: []u8,
+    remote_uri: []u8,
+    target_uri: []u8,
+    local_cseq: u32 = 1,
+    outbound: bool,
+    peer: []u8,
+    started_ms: i64,
+
+    pub fn deinit(self: *Dialog, allocator: std.mem.Allocator) void {
+        allocator.free(self.call_id);
+        allocator.free(self.local_tag);
+        allocator.free(self.remote_tag);
+        allocator.free(self.remote_uri);
+        allocator.free(self.target_uri);
+        allocator.free(self.peer);
+    }
+};
+
+/// A MESSAGE waiting for its final response. The control channel queues one
+/// and `pump()` advances it, so a slow server never blocks the caller.
+const OutgoingMessage = struct {
+    target: []u8,
+    peer: []u8,
+    body: []u8,
+    cseq: u32 = 0,
+    auth: ?[]u8 = null,
+    challenge: ?[]u8 = null,
+    proxy_challenge: bool = false,
+    raw: []u8,
+    attempts: u8 = 0,
+    auth_tries: u8 = 0,
+    started_ms: u64 = 0,
+    resend_ms: u64 = 0,
+
+    fn deinit(self: *OutgoingMessage, allocator: std.mem.Allocator) void {
+        allocator.free(self.target);
+        allocator.free(self.peer);
+        allocator.free(self.body);
+        allocator.free(self.raw);
+        if (self.auth) |a| allocator.free(a);
+        if (self.challenge) |c| allocator.free(c);
+    }
+};
+
+/// How a queued message ended, drained by the control channel.
+pub const OutboxReport = union(enum) {
+    sent: struct { peer: []u8, body: []u8 },
+    failed: struct { peer: []u8, body: []u8, message: []u8 },
+
+    pub fn deinit(self: *OutboxReport, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .sent => |s| {
+                allocator.free(s.peer);
+                allocator.free(s.body);
+            },
+            .failed => |f| {
+                allocator.free(f.peer);
+                allocator.free(f.body);
+                allocator.free(f.message);
+            },
+        }
+    }
+};
+
+// --- Media session ----------------------------------------------------------
+
+pub const Session = struct {
+    allocator: std.mem.Allocator,
+    ep: *Endpoint,
+    kind: codec.Kind,
+    payload_type: u8,
+    codec_obj: ?codec.Codec = null,
+    frame_samples: usize,
+    frame_pcm_bytes: usize,
+    audio_sock: posix.socket_t,
+    audio_port: u16,
+    remote_audio: ?net.Address = null,
+    video_sock: ?posix.socket_t = null,
+    video_port: ?u16 = null,
+    remote_video: ?net.Address = null,
+    dtmf_pt: u8 = 101,
+    video_pt: ?u8 = null,
+
+    /// Our SDES key (offered to the peer) and the two SRTP directions:
+    /// inbound traffic is decrypted with our key, outbound encrypted with
+    /// the peer's.
+    srtp_local: ?srtp.KeyMaterial = null,
+    srtp_tx: ?srtp.Context = null,
+    srtp_rx: ?srtp.Context = null,
+    /// SRTCP, keyed the same way but with its own session keys and index,
+    /// so the reports exist on an encrypted call too.
+    srtcp_tx: ?srtp.Control = null,
+    srtcp_rx: ?srtp.Control = null,
+
+    ssrc: u32,
+    seq: u16,
+    ts: u32,
+    vssrc: u32,
+    vseq: u16,
+
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    stopped: bool = false,
+    muted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by an in-dialog re-INVITE: sends a=sendonly and plays nothing.
+    held: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    jitter: audio.JitterBuffer = .{},
+
+    /// RTCP sits on the RTP port + 1 and carries the loss, jitter and round
+    /// trip figures in `s status`. `rtcp_rx` is shared between the media
+    /// threads and the status reader, hence the mutex; `rtcp_tx` is only
+    /// touched by the report thread, which also owns the socket.
+    rtcp_sock: ?posix.socket_t = null,
+    rtcp_port: ?u16 = null,
+    rtcp_thread: ?std.Thread = null,
+    rtcp_rx: rtcp.Receiver = .{},
+    rtcp_tx: rtcp.Sender = .{ .ssrc = 0 },
+    rtcp_mutex: std.Thread.Mutex = .{},
+
+    capture_child: ?std.process.Child = null,
+    playback_child: ?std.process.Child = null,
+    /// Windows has no parec/pacat to spawn, so the same two streams are opened
+    /// through WASAPI instead. Only one of the pairs is ever set.
+    capture_wasapi: ?win_audio.Capture = null,
+    playback_wasapi: ?win_audio.Render = null,
+    encoder: ?video.Encoder = null,
+    decoder: ?video.Decoder = null,
+    depacketizer: ?video.Depacketizer = null,
+
+    capture_thread: ?std.Thread = null,
+    playback_thread: ?std.Thread = null,
+    recv_thread: ?std.Thread = null,
+    video_rx_thread: ?std.Thread = null,
+    video_tx_thread: ?std.Thread = null,
+
+    recorder: ?audio.WavWriter = null,
+    playback_dead: bool = false,
+    rec_path: []u8,
+    rec_mutex: std.Thread.Mutex = .{},
+    last_local: [audio.max_frame_samples]i16 = [_]i16{0} ** audio.max_frame_samples,
+    has_local: bool = false,
+    rtp_in_count: u64 = 0,
+    rtp_out_count: u64 = 0,
+
+    pub fn create(
+        allocator: std.mem.Allocator,
+        ep: *Endpoint,
+        kind: codec.Kind,
+        with_video: bool,
+        recording_dir: []const u8,
+    ) !*Session {
+        const self = try allocator.create(Session);
+        errdefer allocator.destroy(self);
+
+        var audio_sock: posix.socket_t = undefined;
+        var audio_port: u16 = 0;
+        try bindRtpSocket(&audio_sock, &audio_port);
+        errdefer posix.close(audio_sock);
+
+        var video_sock: ?posix.socket_t = null;
+        var video_port: ?u16 = null;
+        if (with_video) {
+            var vs: posix.socket_t = undefined;
+            var vp: u16 = 0;
+            if (bindRtpSocket(&vs, &vp)) {
+                video_sock = vs;
+                video_port = vp;
+            } else |e| {
+                util.warn("video disabled, could not bind RTP socket: {s}", .{@errorName(e)});
+            }
+        }
+
+        var rtcp_sock: ?posix.socket_t = null;
+        var rtcp_port: ?u16 = null;
+        if (audio_port < std.math.maxInt(u16)) {
+            if (bindRtcpSocket(audio_port + rtcp.port_offset)) |sock| {
+                rtcp_sock = sock;
+                rtcp_port = audio_port + rtcp.port_offset;
+            } else |e| {
+                util.warn("RTCP disabled, cannot bind port {d}: {s}", .{ audio_port + rtcp.port_offset, @errorName(e) });
+            }
+        }
+        errdefer if (rtcp_sock) |s| posix.close(s);
+
+        const ssrc = util.randomU32();
+        self.* = .{
+            .allocator = allocator,
+            .ep = ep,
+            .kind = kind,
+            .payload_type = kind.payloadType(),
+            .frame_samples = kind.samplesPerFrame(),
+            .frame_pcm_bytes = kind.samplesPerFrame() * 2,
+            .audio_sock = audio_sock,
+            .audio_port = audio_port,
+            .video_sock = video_sock,
+            .video_port = video_port,
+            .rtcp_sock = rtcp_sock,
+            .rtcp_port = rtcp_port,
+            .rtcp_tx = .{ .ssrc = ssrc },
+            .ssrc = ssrc,
+            .seq = @truncate(util.randomU32()),
+            .ts = util.randomU32(),
+            .vssrc = util.randomU32(),
+            .vseq = @truncate(util.randomU32()),
+            .rec_path = try allocator.dupe(u8, ""),
+        };
+        errdefer allocator.free(self.rec_path);
+
+        if (video_sock != null) self.depacketizer = video.Depacketizer.init(allocator);
+
+        // The recorder is opened in start(), once the negotiated codec (and
+        // therefore the WAV sample rate) is known.
+        _ = recording_dir;
+        return self;
+    }
+
+    fn openRecorder(self: *Session, base_dir: []const u8) !void {
+        const stamp = try util.isoTime(self.allocator, util.nowMs());
+        defer self.allocator.free(stamp);
+
+        const safe = try self.allocator.alloc(u8, stamp.len);
+        defer self.allocator.free(safe);
+        for (stamp, 0..) |c, i| {
+            safe[i] = if (c == ' ' or c == ':') '-' else c;
+        }
+
+        const dir = try std.fmt.allocPrint(self.allocator, "{s}/recordings", .{base_dir});
+        defer self.allocator.free(dir);
+        try util.ensureDir(dir);
+
+        const rand = try util.randomHex(self.allocator, 3);
+        defer self.allocator.free(rand);
+
+        const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}-{s}.wav", .{ dir, safe, rand });
+        errdefer self.allocator.free(path);
+
+        self.recorder = try audio.WavWriter.createWithRate(path, self.kind.sampleRate());
+        self.allocator.free(self.rec_path);
+        self.rec_path = path;
+    }
+
+    pub fn sdpOffer(self: *Session, allocator: std.mem.Allocator) ![]u8 {
+        return self.sdpOfferDirection(allocator, .sendrecv);
+    }
+
+    /// An offer with an explicit media direction, used by hold and resume.
+    pub fn sdpOfferDirection(self: *Session, allocator: std.mem.Allocator, direction: sdp.Direction) ![]u8 {
+        var inline_key: ?[srtp.inline_base64_len]u8 = null;
+        if (self.ep.cfg.audio.srtp) {
+            if (self.srtp_local == null) self.srtp_local = srtp.KeyMaterial.generate();
+            inline_key = self.srtp_local.?.toInline();
+        }
+
+        return sdp.buildOffer(allocator, .{
+            .session_id = @intCast(util.nowMs()),
+            .local_ip = self.ep.local_ip,
+            .audio_port = self.audio_port,
+            .audio_codecs = &[_]codec.Kind{ self.kind, .pcmu, .pcma },
+            .telephone_event_pt = self.dtmf_pt,
+            .video_port = self.video_port,
+            .video_pt = self.video_pt orelse 96,
+            .direction = direction,
+            .srtp_key = if (inline_key) |*b| b else null,
+        });
+    }
+
+    pub fn sdpAnswer(self: *Session, allocator: std.mem.Allocator, offer: sdp.Session) !?sdp.Answer {
+        var inline_key: ?[srtp.inline_base64_len]u8 = null;
+        if (self.ep.cfg.audio.srtp) {
+            if (offer.audio) |a| {
+                if (a.proto == .savp and a.crypto != null and a.crypto.?.supported()) {
+                    if (self.srtp_local == null) self.srtp_local = srtp.KeyMaterial.generate();
+                    inline_key = self.srtp_local.?.toInline();
+                }
+            }
+        }
+
+        const answer = try sdp.buildAnswer(allocator, offer, .{
+            .local_ip = self.ep.local_ip,
+            .audio_port = self.audio_port,
+            .telephone_event_pt = self.dtmf_pt,
+            .audio_codecs = &[_]codec.Kind{ self.kind, .pcmu, .pcma },
+            .video_port = self.video_port,
+            .srtp_key = if (inline_key) |*b| b else null,
+        });
+        if (answer) |a| {
+            self.kind = a.audio_kind;
+            self.payload_type = a.audio_payload_type;
+            self.frame_samples = self.kind.samplesPerFrame();
+            self.frame_pcm_bytes = self.frame_samples * 2;
+            if (a.telephone_event_pt) |pt| self.dtmf_pt = pt;
+            self.video_pt = a.video_pt;
+            if (a.srtp) {
+                if (a.remote_crypto_inline) |key| self.enableSrtp(key);
+            }
+        }
+        return answer;
+    }
+
+    /// Turn on SRTP once both sides have exchanged SDES keys: our key decrypts
+    /// what we receive, the peer's encrypts what we send.
+    pub fn enableSrtp(self: *Session, remote_inline: []const u8) void {
+        const local = self.srtp_local orelse return;
+        const remote = srtp.KeyMaterial.fromInline(remote_inline) orelse {
+            util.warn("peer SRTP key is not usable; media stays unencrypted", .{});
+            return;
+        };
+        self.srtp_rx = srtp.Context.init(local);
+        self.srtp_tx = srtp.Context.init(remote);
+        self.srtcp_rx = srtp.Control.init(local);
+        self.srtcp_tx = srtp.Control.init(remote);
+        util.info("SRTP enabled (AES_CM_128_HMAC_SHA1_80)", .{});
+    }
+
+    /// Begin streaming. `remote_ip` is the peer's media address from SDP.
+    pub fn start(self: *Session, remote_ip: []const u8, remote_audio_port: u16, remote_video_port: ?u16) !void {
+        self.remote_audio = resolveAddress(self.allocator, remote_ip, remote_audio_port) catch {
+            util.err("invalid remote media address '{s}'", .{remote_ip});
+            return error.InvalidAddress;
+        };
+        if (remote_video_port) |vp| {
+            if (self.video_sock != null) {
+                self.remote_video = resolveAddress(self.allocator, remote_ip, vp) catch null;
+            }
+        }
+
+        self.running.store(true, .release);
+
+        if (self.codec_obj == null) {
+            self.codec_obj = codec.Codec.init(self.kind, self.payload_type) catch |e| {
+                util.err("codec {s} is not available: {s}", .{ self.kind.label(), @errorName(e) });
+                return error.CodecUnavailable;
+            };
+        }
+        // The codec is settled by now (an answer may have changed it), and
+        // the reports express jitter in its clock.
+        self.rtcp_rx.clock = self.kind.rtpClock();
+        if (self.ep.cfg.audio.record) {
+            self.openRecorder(self.ep.store.dir) catch |e| {
+                util.warn("call recording disabled: {s}", .{@errorName(e)});
+            };
+        }
+
+        if (comptime win_audio.enabled) {
+            // WASAPI talks to the default endpoints; the config's device names
+            // are PulseAudio source/sink names and mean nothing here.
+            if (self.ep.cfg.audio.playback and self.ep.cfg.audio.playback_device.len > 0) {
+                util.warn("audio.playback_device is ignored on Windows (default output is used)", .{});
+            }
+            if (self.ep.cfg.audio.capture and self.ep.cfg.audio.capture_device.len > 0) {
+                util.warn("audio.capture_device is ignored on Windows (default microphone is used)", .{});
+            }
+            if (self.ep.cfg.audio.playback) {
+                self.playback_wasapi = win_audio.Render.open(self.kind.sampleRate()) catch |e| blk: {
+                    util.warn("no audio output ({s}); audio will still be recorded", .{@errorName(e)});
+                    break :blk null;
+                };
+            }
+            if (self.ep.cfg.audio.capture) {
+                self.capture_wasapi = win_audio.Capture.open(self.kind.sampleRate()) catch |e| blk: {
+                    util.warn("no microphone ({s}); sending silence", .{@errorName(e)});
+                    break :blk null;
+                };
+            }
+        } else {
+            if (self.ep.cfg.audio.playback) {
+                self.playback_child = spawnPacat(self.allocator, self.ep.cfg.audio.playback_device, self.kind.sampleRate()) catch |e| blk: {
+                    util.warn("no audio output ({s}); audio will still be recorded", .{@errorName(e)});
+                    break :blk null;
+                };
+            }
+            if (self.ep.cfg.audio.capture) {
+                self.capture_child = spawnParec(self.allocator, self.ep.cfg.audio.capture_device, self.kind.sampleRate()) catch |e| blk: {
+                    util.warn("no microphone ({s}); sending silence", .{@errorName(e)});
+                    break :blk null;
+                };
+            }
+        }
+
+        self.recv_thread = try std.Thread.spawn(.{}, Session.recvLoop, .{self});
+        self.playback_thread = try std.Thread.spawn(.{}, Session.playbackLoop, .{self});
+        if (self.capture_child != null or self.capture_wasapi != null) {
+            self.capture_thread = try std.Thread.spawn(.{}, Session.captureLoop, .{self});
+        }
+
+        if (self.rtcp_sock != null) {
+            self.rtcp_thread = std.Thread.spawn(.{}, Session.rtcpLoop, .{self}) catch |e| blk: {
+                util.warn("RTCP disabled: {s}", .{@errorName(e)});
+                break :blk @as(?std.Thread, null);
+            };
+        }
+
+        if (self.ep.cfg.video.enabled and self.video_sock != null and self.remote_video != null) {
+            self.startVideo();
+        }
+    }
+
+    fn startVideo(self: *Session) void {
+        if (self.ep.cfg.video.display) {
+            self.decoder = video.Decoder.spawn(self.allocator, "call") catch null;
+        }
+        self.encoder = video.Encoder.spawn(self.allocator, .{
+            .source = self.ep.cfg.video.source,
+            .device = self.ep.cfg.video.device,
+            .width = self.ep.cfg.video.width,
+            .height = self.ep.cfg.video.height,
+            .fps = self.ep.cfg.video.fps,
+        }) catch |e| blk: {
+            util.warn("video send disabled: {s}", .{@errorName(e)});
+            break :blk null;
+        };
+        if (self.encoder) |*enc| {
+            enc.running.store(true, .release);
+            self.video_tx_thread = std.Thread.spawn(.{}, Session.videoTxLoop, .{ self, enc }) catch null;
+        }
+        if (self.decoder != null) {
+            self.video_rx_thread = std.Thread.spawn(.{}, Session.videoRxLoop, .{self}) catch null;
+        }
+    }
+
+    pub fn isMuted(self: *Session) bool {
+        return self.muted.load(.acquire);
+    }
+
+    pub fn toggleMute(self: *Session) bool {
+        const now = !self.muted.load(.acquire);
+        self.muted.store(now, .release);
+        return now;
+    }
+
+    pub fn recordingPath(self: *Session) []const u8 {
+        return self.rec_path;
+    }
+
+    pub fn isRecording(self: *Session) bool {
+        self.rec_mutex.lock();
+        defer self.rec_mutex.unlock();
+        return self.recorder != null;
+    }
+
+    /// Start recording mid-call. False when the file cannot be created.
+    pub fn startRecording(self: *Session, base_dir: []const u8) bool {
+        self.rec_mutex.lock();
+        defer self.rec_mutex.unlock();
+        if (self.recorder != null) return true;
+        self.openRecorder(base_dir) catch |e| {
+            util.warn("cannot start recording: {s}", .{@errorName(e)});
+            return false;
+        };
+        return true;
+    }
+
+    /// Close the recording; the file keeps everything written so far.
+    pub fn stopRecording(self: *Session) void {
+        self.rec_mutex.lock();
+        defer self.rec_mutex.unlock();
+        if (self.recorder) |*r| {
+            r.close();
+            self.recorder = null;
+        }
+    }
+
+    pub fn isHeld(self: *Session) bool {
+        return self.held.load(.acquire);
+    }
+
+    pub fn setHeld(self: *Session, value: bool) void {
+        self.held.store(value, .release);
+    }
+
+    fn captureLoop(self: *Session) void {
+        var pcm: [audio.max_frame_pcm_bytes]u8 = undefined;
+        var samples: [audio.max_frame_samples]i16 = undefined;
+        var payload: [audio.max_payload]u8 = undefined;
+
+        if (comptime win_audio.enabled) {
+            const capture = &(self.capture_wasapi orelse return);
+            while (self.running.load(.acquire)) {
+                capture.read(pcm[0..self.frame_pcm_bytes]) catch break;
+                self.capturedFrame(pcm[0..self.frame_pcm_bytes], &samples, &payload);
+            }
+            return;
+        }
+
+        const stdout = (self.capture_child orelse return).stdout orelse return;
+        while (self.running.load(.acquire)) {
+            readExact(stdout, pcm[0..self.frame_pcm_bytes]) catch break;
+            self.capturedFrame(pcm[0..self.frame_pcm_bytes], &samples, &payload);
+        }
+    }
+
+    /// One captured 20 ms frame: record it for the call log, then encode and
+    /// send it unless the call is muted or held.
+    fn capturedFrame(
+        self: *Session,
+        pcm: []const u8,
+        samples: *[audio.max_frame_samples]i16,
+        payload: *[audio.max_payload]u8,
+    ) void {
+        var i: usize = 0;
+        while (i < self.frame_samples) : (i += 1) {
+            samples[i] = std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little);
+        }
+        self.recordLocal(samples[0..self.frame_samples]);
+
+        if (!self.muted.load(.acquire) and !self.held.load(.acquire)) {
+            const enc = self.codec_obj.?.encode(samples[0..self.frame_samples], payload) catch return;
+            self.sendAudio(enc);
+        }
+    }
+
+    fn playbackLoop(self: *Session) void {
+        var pcm: [audio.max_frame_pcm_bytes]u8 = undefined;
+        var samples: [audio.max_frame_samples]i16 = undefined;
+        const silence = [_]u8{0} ** audio.max_frame_pcm_bytes;
+        var next = util.monoMs();
+
+        while (self.running.load(.acquire)) {
+            next += 20;
+
+            if (self.jitter.pop()) |payload| {
+                self.rtp_in_count += 1;
+                if (self.held.load(.acquire)) {
+                    // On hold: keep the buffer moving, play nothing.
+                    self.writeOutput(silence[0..self.frame_pcm_bytes]);
+                    self.recordRemote(silence[0..self.frame_pcm_bytes]);
+                } else if (self.codec_obj.?.decode(payload, &samples)) |decoded| {
+                    for (decoded, 0..) |sample, i| {
+                        std.mem.writeInt(i16, pcm[i * 2 ..][0..2], sample, .little);
+                    }
+                    self.writeOutput(pcm[0 .. decoded.len * 2]);
+                    self.recordRemote(pcm[0 .. decoded.len * 2]);
+                } else |_| {
+                    self.writeOutput(silence[0..self.frame_pcm_bytes]);
+                    self.recordRemote(silence[0..self.frame_pcm_bytes]);
+                }
+            } else {
+                self.writeOutput(silence[0..self.frame_pcm_bytes]);
+                self.recordRemote(silence[0..self.frame_pcm_bytes]);
+            }
+
+            const now = util.monoMs();
+            if (next > now) {
+                std.Thread.sleep((next - now) * std.time.ns_per_ms);
+            } else if (now - next > 500) {
+                next = now; // recover from a long stall
+            }
+        }
+    }
+
+    fn writeOutput(self: *Session, pcm: []const u8) void {
+        if (self.playback_dead) return;
+        if (comptime win_audio.enabled) {
+            if (self.playback_wasapi) |*render| {
+                render.write(pcm) catch {
+                    self.playback_dead = true;
+                };
+            }
+            return;
+        }
+        const stdin = (self.playback_child orelse return).stdin orelse return;
+        stdin.writeAll(pcm) catch {
+            self.playback_dead = true;
+        };
+    }
+
+    fn recvLoop(self: *Session) void {
+        var buf: [2048]u8 = undefined;
+        while (self.running.load(.acquire)) {
+            var src: net.Address = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+            var src_len: posix.socklen_t = src.getOsSockLen();
+            const n = posix.recvfrom(self.audio_sock, &buf, 0, &src.any, &src_len) catch |e| switch (e) {
+                error.WouldBlock => continue,
+                else => break,
+            };
+            var len = n;
+            if (self.srtp_rx) |*ctx| {
+                len = ctx.unprotect(buf[0..n], n) catch continue;
+            }
+            if (len < rtp.header_len) continue;
+
+            const packet = rtp.parse(buf[0..len]) orelse continue;
+            const pt = packet.header.payload_type;
+
+            if (@as(u8, pt) == self.dtmf_pt) {
+                if (packet.payload.len >= 1) {
+                    self.ep.pushEvent(.{ .dtmf = packet.payload[0] });
+                }
+                continue;
+            }
+
+            // Symmetric RTP: follow the source address if the peer sends from
+            // a different port than SDP advertised.
+            if (self.remote_audio) |remote| {
+                if (!remote.eql(src)) self.remote_audio = src;
+            }
+            {
+                self.rtcp_mutex.lock();
+                defer self.rtcp_mutex.unlock();
+                self.rtcp_rx.observe(
+                    packet.header.ssrc,
+                    packet.header.sequence,
+                    packet.header.timestamp,
+                    util.monoMs(),
+                );
+            }
+            self.jitter.push(packet.header.sequence, packet.payload);
+        }
+    }
+
+    fn videoTxLoop(self: *Session, enc: *video.Encoder) void {
+        enc.run(self.allocator, .{ .ctx = self, .send = Session.sendVideoPacket }) catch |e| {
+            util.warn("video send stopped: {s}", .{@errorName(e)});
+        };
+    }
+
+    fn sendVideoPacket(ctx: *anyopaque, payload: []const u8, marker: bool, timestamp: u32) void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const sock = self.video_sock orelse return;
+        const remote = self.remote_video orelse return;
+        const pt: u7 = @intCast(self.video_pt orelse 96);
+
+        var buf: [rtp.header_len + 1400]u8 = undefined;
+        if (payload.len + rtp.header_len > buf.len) return;
+        const h = rtp.Header{
+            .marker = marker,
+            .payload_type = pt,
+            .sequence = self.vseq,
+            .timestamp = timestamp,
+            .ssrc = self.vssrc,
+        };
+        const n = rtp.write(&buf, h, payload) orelse return;
+        _ = posix.sendto(sock, buf[0..n], 0, &remote.any, remote.getOsSockLen()) catch return;
+        self.vseq +%= 1;
+    }
+
+    fn videoRxLoop(self: *Session) void {
+        const sock = self.video_sock orelse return;
+        var buf: [4096]u8 = undefined;
+        var decoder = &(self.decoder orelse return);
+        var depack = &(self.depacketizer orelse return);
+
+        while (self.running.load(.acquire)) {
+            var src: net.Address = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+            var src_len: posix.socklen_t = src.getOsSockLen();
+            const n = posix.recvfrom(sock, &buf, 0, &src.any, &src_len) catch |e| switch (e) {
+                error.WouldBlock => continue,
+                else => break,
+            };
+            const packet = rtp.parse(buf[0..n]) orelse continue;
+            if (self.video_pt) |pt| {
+                if (packet.header.payload_type != pt) continue;
+            }
+            if (depack.push(packet.payload) catch null) |nal| {
+                decoder.write(nal);
+            }
+        }
+    }
+
+    fn sendAudio(self: *Session, payload: []const u8) void {
+        const remote = self.remote_audio orelse return;
+        var buf: [rtp.header_len + audio.max_payload]u8 = undefined;
+        const h = rtp.Header{
+            .payload_type = @intCast(self.payload_type),
+            .sequence = self.seq,
+            .timestamp = self.ts,
+            .ssrc = self.ssrc,
+        };
+        var n = rtp.write(&buf, h, payload) orelse return;
+        if (self.srtp_tx) |*ctx| n = ctx.protect(&buf, n) catch return;
+        _ = posix.sendto(self.audio_sock, buf[0..n], 0, &remote.any, remote.getOsSockLen()) catch return;
+        self.rtcp_tx.note(payload.len, h.timestamp);
+        self.seq +%= 1;
+        self.ts +%= self.kind.rtpClock() / 50;
+        self.rtp_out_count += 1;
+    }
+
+    /// RTCP: collect the peer's reports and send one every few seconds.
+    fn rtcpLoop(self: *Session) void {
+        const sock = self.rtcp_sock orelse return;
+        var buf: [rtcp.max_packet]u8 = undefined;
+        var next = util.monoMs() + rtcp.first_report_ms;
+
+        while (self.running.load(.acquire)) {
+            var src: net.Address = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+            var src_len: posix.socklen_t = src.getOsSockLen();
+            const n = posix.recvfrom(sock, &buf, 0, &src.any, &src_len) catch |e| switch (e) {
+                error.WouldBlock => 0,
+                else => break,
+            };
+            if (n > 0) {
+                var len = n;
+                if (self.srtcp_rx) |*ctx| len = ctx.unprotect(buf[0..n], n) catch 0;
+                if (len > 0) self.handleReport(buf[0..len]);
+            }
+
+            const now = util.monoMs();
+            if (now >= next) {
+                self.sendReport(sock);
+                next = now + rtcp.interval_ms;
+            }
+        }
+    }
+
+    fn handleReport(self: *Session, pkt: []const u8) void {
+        const arrival = util.monoMs();
+        const sr = rtcp.parseSenderReport(pkt);
+        const block = rtcp.findBlock(pkt, self.ssrc);
+
+        self.rtcp_mutex.lock();
+        defer self.rtcp_mutex.unlock();
+
+        if (sr) |info| self.rtcp_rx.noteSenderReport(info, arrival);
+        if (block) |b| {
+            // Only a block that echoes our last SR says anything about the
+            // round trip: a stale one would measure the wrong interval.
+            if (self.rtcp_tx.last_sr_mid != 0 and b.lsr == self.rtcp_tx.last_sr_mid) {
+                self.rtcp_rx.rtt_us = rtcp.roundTrip(b.lsr, b.dlsr, util.nowMs());
+            }
+        }
+    }
+
+    fn sendReport(self: *Session, sock: posix.socket_t) void {
+        const base = self.remote_audio orelse return;
+        if (base.getPort() == 0 or base.getPort() > std.math.maxInt(u16) - rtcp.port_offset) return;
+        var remote = base;
+        remote.setPort(base.getPort() + rtcp.port_offset);
+
+        var block: ?rtcp.ReportBlock = null;
+        self.rtcp_mutex.lock();
+        if (self.rtcp_rx.started) block = self.rtcp_rx.reportBlock(util.monoMs());
+        self.rtcp_mutex.unlock();
+
+        var buf: [rtcp.max_packet]u8 = undefined;
+        var n: usize = 0;
+        if (self.rtcp_tx.sent_since_report) {
+            const sr = rtcp.SenderInfo{
+                .ssrc = self.rtcp_tx.ssrc,
+                .ntp = rtcp.ntpStamp(util.nowMs()),
+                .rtp_ts = self.rtcp_tx.rtp_ts,
+                .packets = self.rtcp_tx.packets,
+                .octets = self.rtcp_tx.octets,
+            };
+            n = rtcp.writeSenderReport(&buf, sr, block) orelse return;
+            self.rtcp_tx.last_sr_mid = @truncate(sr.ntp >> 16);
+            self.rtcp_tx.sent_since_report = false;
+        } else {
+            n = rtcp.writeReceiverReport(&buf, self.rtcp_tx.ssrc, block) orelse return;
+        }
+
+        var cname_buf: [48]u8 = undefined;
+        const cname = std.fmt.bufPrint(&cname_buf, "voipdialer-{x}", .{self.rtcp_tx.ssrc}) catch "voipdialer";
+        const sdes = rtcp.writeSdes(buf[n..], self.rtcp_tx.ssrc, cname) orelse return;
+        n += sdes;
+
+        if (self.srtcp_tx) |*ctx| n = ctx.protect(&buf, n) catch return;
+        _ = posix.sendto(sock, buf[0..n], 0, &remote.any, remote.getOsSockLen()) catch return;
+    }
+
+    /// Media statistics for `s status`.
+    pub fn mediaStats(self: *Session) rtcp.Stats {
+        self.rtcp_mutex.lock();
+        defer self.rtcp_mutex.unlock();
+        return self.rtcp_rx.stats();
+    }
+
+    /// Send a DTMF digit as RFC 4733 telephone-events.
+    pub fn sendDtmf(self: *Session, digit: u8) void {
+        const event = digitToEvent(digit) orelse return;
+        const remote = self.remote_audio orelse return;
+
+        var payload = [_]u8{ event, 10, 0, 0 };
+        const durations = [_]u16{ 160, 320, 480 };
+        for (durations, 0..) |d, i| {
+            std.mem.writeInt(u16, payload[2..4], d, .big);
+            var buf: [rtp.header_len + 4]u8 = undefined;
+            const h = rtp.Header{
+                .marker = i == 0,
+                .payload_type = @intCast(self.dtmf_pt),
+                .sequence = self.seq,
+                .timestamp = self.ts,
+                .ssrc = self.ssrc,
+            };
+            var n = rtp.write(&buf, h, &payload) orelse return;
+            if (self.srtp_tx) |*ctx| n = ctx.protect(&buf, n) catch return;
+            _ = posix.sendto(self.audio_sock, buf[0..n], 0, &remote.any, remote.getOsSockLen()) catch return;
+            self.seq +%= 1;
+        }
+        self.ts +%= (self.kind.rtpClock() / 50) * 3;
+    }
+
+    fn recordLocal(self: *Session, samples: []const i16) void {
+        self.rec_mutex.lock();
+        defer self.rec_mutex.unlock();
+        const n = @min(samples.len, self.frame_samples);
+        @memcpy(self.last_local[0..n], samples[0..n]);
+        self.has_local = true;
+    }
+
+    fn recordRemote(self: *Session, pcm: []const u8) void {
+        self.rec_mutex.lock();
+        defer self.rec_mutex.unlock();
+        var rec = &(self.recorder orelse return);
+
+        if (self.has_local and pcm.len >= self.frame_pcm_bytes) {
+            var mixed: [audio.max_frame_samples]i16 = undefined;
+            var i: usize = 0;
+            while (i < self.frame_samples) : (i += 1) {
+                const remote = std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little);
+                const sum: i32 = @as(i32, remote) + @as(i32, self.last_local[i]);
+                mixed[i] = @intCast(std.math.clamp(sum, std.math.minInt(i16), std.math.maxInt(i16)));
+            }
+            rec.writeSamples(mixed[0..self.frame_samples]) catch {};
+        } else {
+            rec.writePcm(pcm) catch {};
+        }
+    }
+
+    pub fn stop(self: *Session) void {
+        if (self.stopped) return;
+        self.stopped = true;
+        self.running.store(false, .release);
+
+        if (self.capture_child) |*c| _ = c.kill() catch {};
+        if (self.playback_child) |*c| _ = c.kill() catch {};
+        if (self.encoder) |*e| e.stop();
+        if (self.decoder) |*d| d.stop();
+
+        if (self.capture_thread) |t| t.join();
+        if (self.playback_thread) |t| t.join();
+        if (self.recv_thread) |t| t.join();
+        if (self.video_rx_thread) |t| t.join();
+        if (self.video_tx_thread) |t| t.join();
+        if (self.rtcp_thread) |t| t.join();
+        self.rtcp_thread = null;
+        self.capture_thread = null;
+        self.playback_thread = null;
+        self.recv_thread = null;
+        self.video_rx_thread = null;
+        self.video_tx_thread = null;
+
+        // The WASAPI streams are closed only after the threads above have left
+        // them, so no thread can be inside a COM call when the refs go.
+        if (comptime win_audio.enabled) {
+            if (self.capture_wasapi) |*c| c.close();
+            if (self.playback_wasapi) |*r| r.close();
+            self.capture_wasapi = null;
+            self.playback_wasapi = null;
+        }
+
+        if (self.capture_child) |*c| {
+            _ = c.wait() catch {};
+            self.capture_child = null;
+        }
+        if (self.playback_child) |*c| {
+            _ = c.wait() catch {};
+            self.playback_child = null;
+        }
+
+        if (self.recorder) |*r| {
+            r.close();
+            self.recorder = null;
+        }
+        if (self.codec_obj) |*c| c.deinit();
+        self.codec_obj = null;
+        posix.close(self.audio_sock);
+        if (self.video_sock) |s| posix.close(s);
+        self.video_sock = null;
+        if (self.rtcp_sock) |s| posix.close(s);
+        self.rtcp_sock = null;
+    }
+
+    pub fn destroy(self: *Session) void {
+        self.stop();
+        if (self.depacketizer) |*d| d.deinit();
+        self.allocator.free(self.rec_path);
+        self.allocator.destroy(self);
+    }
+};
+
+fn bindRtpSocket(sock_out: *posix.socket_t, port_out: *u16) !void {
+    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    errdefer posix.close(sock);
+
+    var bind_addr = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+    try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
+
+    var bound = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+    var len: posix.socklen_t = bound.getOsSockLen();
+    try posix.getsockname(sock, &bound.any, &len);
+
+    try setRecvTimeout(sock, 100);
+    sock_out.* = sock;
+    port_out.* = bound.getPort();
+}
+
+/// Bind RTCP on a fixed port: it has to be the RTP port + 1, because that is
+/// where the peer sends its reports unless the SDP says otherwise.
+fn bindRtcpSocket(port: u16) !posix.socket_t {
+    if (port == 0) return error.InvalidPort;
+    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    errdefer posix.close(sock);
+
+    var bind_addr = net.Address.initIp4(.{ 0, 0, 0, 0 }, port);
+    try posix.bind(sock, &bind_addr.any, bind_addr.getOsSockLen());
+
+    try setRecvTimeout(sock, 100);
+    return sock;
+}
+
+fn setRecvTimeout(sock: posix.socket_t, ms: u32) !void {
+    const tv = posix.timeval{
+        .sec = @intCast(ms / 1000),
+        .usec = @intCast((ms % 1000) * 1000),
+    };
+    try posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
+}
+
+fn readExact(file: std.fs.File, buf: []u8) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = try file.read(buf[off..]);
+        if (n == 0) return error.EndOfStream;
+        off += n;
+    }
+}
+
+fn spawnParec(allocator: std.mem.Allocator, device: []const u8, rate: u32) !std.process.Child {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var argv = std.ArrayList([]const u8).init(a);
+    const rate_arg = try std.fmt.allocPrint(a, "--rate={d}", .{rate});
+    try argv.appendSlice(&.{ "parec", "--format=s16le", rate_arg, "--channels=1", "--latency-msec=20" });
+    if (device.len > 0) try argv.append(try std.fmt.allocPrint(a, "--device={s}", .{device}));
+
+    var child = std.process.Child.init(argv.items, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+    if (child.stdout == null) {
+        _ = child.kill() catch {};
+        return error.SpawnFailed;
+    }
+    return child;
+}
+
+fn spawnPacat(allocator: std.mem.Allocator, device: []const u8, rate: u32) !std.process.Child {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var argv = std.ArrayList([]const u8).init(a);
+    const rate_arg = try std.fmt.allocPrint(a, "--rate={d}", .{rate});
+    try argv.appendSlice(&.{ "pacat", "--format=s16le", rate_arg, "--channels=1", "--latency-msec=20" });
+    if (device.len > 0) try argv.append(try std.fmt.allocPrint(a, "--device={s}", .{device}));
+
+    var child = std.process.Child.init(argv.items, allocator);
+    child.stdin_behavior = .Pipe;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+    if (child.stdin == null) {
+        _ = child.kill() catch {};
+        return error.SpawnFailed;
+    }
+    return child;
+}
+
+/// The codec if it is usable on this machine, else null.
+fn checkKind(k: codec.Kind) ?codec.Kind {
+    return if (k.available()) k else null;
+}
+
+fn digitToEvent(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        '*' => 10,
+        '#' => 11,
+        'A'...'D' => c - 'A' + 12,
+        else => null,
+    };
+}
+
+// --- Endpoint ---------------------------------------------------------------
+
+pub const Info = struct {
+    state: State = .idle,
+    peer: []const u8 = "",
+    duration_s: u32 = 0,
+    muted: bool = false,
+    held: bool = false,
+    /// Path of the recording being written, or empty when not recording.
+    recording: []const u8 = "",
+    registered: bool = false,
+    /// Media statistics from RTCP: packets received and sent, the cumulative
+    /// loss, the interarrival jitter and the round trip time (null until the
+    /// peer echoes one of our sender reports).
+    rtp_in: u32 = 0,
+    rtp_out: u64 = 0,
+    lost: i32 = 0,
+    jitter_us: u32 = 0,
+    rtt_us: ?u32 = null,
+};
+
+pub const Endpoint = struct {
+    allocator: std.mem.Allocator,
+    cfg: *const config.Config,
+    store: *store_mod.Store,
+    ai_client: ai.Client,
+
+    sip_sock: ?posix.socket_t = null,
+    stream: ?*transport.Stream = null,
+    /// Guards swaps of `stream` against sends from other threads.
+    stream_mutex: std.Thread.Mutex = .{},
+    /// Last time anything arrived on the signalling connection (keepalive
+    /// timeout detection for TCP/TLS).
+    last_rx_ms: u64 = 0,
+    transport_kind: transport.Kind = .udp,
+    server: net.Address,
+    local_ip: []u8,
+    sip_port: u16 = 0,
+    domain: []u8,
+
+    rx_thread: ?std.Thread = null,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    responses: std.ArrayList([]u8),
+    events: std.ArrayList(Event),
+
+    reg_cseq: u32 = 1,
+    reg_call_id: []u8,
+    reg_tag: []u8,
+    registered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_register_at: u64 = 0,
+    next_keepalive_at: u64 = 0,
+
+    state: State = .idle,
+    dialog: ?Dialog = null,
+    session: ?*Session = null,
+    pending_invite: ?[]u8 = null,
+    pending_call_id: ?[]u8 = null,
+    last_invite_raw: ?[]u8 = null,
+
+    call_record_id: []u8,
+    call_started_ms: i64 = 0,
+    call_peer: []u8,
+
+    /// MESSAGEs queued by the control channel, oldest first. Only the loop that
+    /// calls `pump()` touches these, so no lock is needed.
+    outbox: std.ArrayList(OutgoingMessage),
+    outbox_reports: std.ArrayList(OutboxReport),
+
+    pub fn init(allocator: std.mem.Allocator, cfg: *const config.Config, st: *store_mod.Store) !*Endpoint {
+        const kind = transport.Kind.fromName(cfg.server.transport) orelse .udp;
+        // With an outbound proxy every request is sent to the proxy; the SIP
+        // domain used in URIs still comes from cfg.sipDomain().
+        const target = cfg.signallingTarget();
+        const server = try resolveAddress(allocator, target.host, target.port);
+        const local_ip = if (cfg.server.local_ip.len > 0)
+            try allocator.dupe(u8, cfg.server.local_ip)
+        else
+            try detectLocalIp(allocator, server);
+        errdefer allocator.free(local_ip);
+
+        const domain = try allocator.dupe(u8, cfg.sipDomain());
+        errdefer allocator.free(domain);
+
+        var sock: ?posix.socket_t = null;
+        var stream: ?*transport.Stream = null;
+        var sip_port: u16 = 0;
+
+        if (kind == .udp) {
+            const s = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+            errdefer posix.close(s);
+
+            var bind_addr = net.Address.initIp4(.{ 0, 0, 0, 0 }, cfg.server.local_port);
+            posix.bind(s, &bind_addr.any, bind_addr.getOsSockLen()) catch |e| {
+                util.err("cannot bind SIP port {d}: {s}", .{ cfg.server.local_port, @errorName(e) });
+                return e;
+            };
+            try setRecvTimeout(s, 200);
+
+            var bound = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+            var bound_len: posix.socklen_t = bound.getOsSockLen();
+            try posix.getsockname(s, &bound.any, &bound_len);
+            sip_port = bound.getPort();
+            sock = s;
+        } else {
+            stream = try transport.Stream.connect(allocator, kind, target.host, server, cfg.server.tls_verify);
+            errdefer if (stream) |x| x.deinit();
+            sip_port = stream.?.localPort();
+        }
+
+        const reg_call_id = try sip.newCallId(allocator, local_ip);
+        errdefer allocator.free(reg_call_id);
+        const reg_tag = try sip.newTag(allocator);
+        errdefer allocator.free(reg_tag);
+
+        const ep = try allocator.create(Endpoint);
+        errdefer allocator.destroy(ep);
+
+        ep.* = .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .store = st,
+            .ai_client = ai.Client.init(allocator, cfg),
+            .sip_sock = sock,
+            .stream = stream,
+            .last_rx_ms = util.monoMs(),
+            .transport_kind = kind,
+            .server = server,
+            .local_ip = local_ip,
+            .sip_port = sip_port,
+            .domain = domain,
+            .responses = std.ArrayList([]u8).init(allocator),
+            .events = std.ArrayList(Event).init(allocator),
+            .outbox = std.ArrayList(OutgoingMessage).init(allocator),
+            .outbox_reports = std.ArrayList(OutboxReport).init(allocator),
+            .reg_call_id = reg_call_id,
+            .reg_tag = reg_tag,
+            .call_record_id = try allocator.dupe(u8, ""),
+            .call_peer = try allocator.dupe(u8, ""),
+        };
+        errdefer allocator.free(ep.call_record_id);
+        errdefer allocator.free(ep.call_peer);
+
+        ep.rx_thread = try std.Thread.spawn(.{}, Endpoint.rxLoop, .{ep});
+        return ep;
+    }
+
+    pub fn deinit(self: *Endpoint) void {
+        self.running.store(false, .release);
+        if (self.rx_thread) |t| t.join();
+        self.rx_thread = null;
+
+        if (self.session) |s| {
+            s.stop();
+            s.destroy();
+            self.session = null;
+        }
+        if (self.dialog) |*d| d.deinit(self.allocator);
+        self.dialog = null;
+        if (self.pending_invite) |p| self.allocator.free(p);
+        if (self.pending_call_id) |p| self.allocator.free(p);
+        if (self.last_invite_raw) |p| self.allocator.free(p);
+
+        for (self.outbox.items) |*m| m.deinit(self.allocator);
+        self.outbox.deinit();
+        for (self.outbox_reports.items) |*r| r.deinit(self.allocator);
+        self.outbox_reports.deinit();
+
+        self.mutex.lock();
+        for (self.responses.items) |r| self.allocator.free(r);
+        self.responses.deinit();
+        for (self.events.items) |e| self.destroyEvent(e);
+        self.events.deinit();
+        self.mutex.unlock();
+
+        if (self.sip_sock) |s| posix.close(s);
+        if (self.stream) |s| s.deinit();
+        self.sip_sock = null;
+        self.stream = null;
+        self.allocator.free(self.local_ip);
+        self.allocator.free(self.domain);
+        self.allocator.free(self.reg_call_id);
+        self.allocator.free(self.reg_tag);
+        self.allocator.free(self.call_record_id);
+        self.allocator.free(self.call_peer);
+        self.allocator.destroy(self);
+    }
+
+    // --- public state -------------------------------------------------------
+
+    pub fn isRegistered(self: *Endpoint) bool {
+        return self.registered.load(.acquire);
+    }
+
+    pub fn info(self: *Endpoint) Info {
+        var out = Info{
+            .state = self.state,
+            .registered = self.isRegistered(),
+        };
+        if (self.dialog) |d| {
+            out.peer = d.peer;
+            out.duration_s = @intCast(@max(0, @divTrunc(util.nowMs() - d.started_ms, 1000)));
+        }
+        if (self.session) |s| {
+            out.muted = s.isMuted();
+            out.held = s.isHeld();
+            out.recording = if (s.isRecording()) s.recordingPath() else "";
+
+            const stats = s.mediaStats();
+            out.rtp_in = stats.received;
+            out.rtp_out = s.rtp_out_count;
+            out.lost = stats.lost;
+            out.jitter_us = stats.jitter_us;
+            out.rtt_us = stats.rtt_us;
+        }
+        return out;
+    }
+
+    pub fn localUri(self: *Endpoint) []const u8 {
+        return self.local_ip;
+    }
+
+    // --- registration -------------------------------------------------------
+
+    pub fn register(self: *Endpoint) !bool {
+        var auth: ?[]u8 = null;
+        defer if (auth) |a| self.allocator.free(a);
+
+        var attempt: u8 = 0;
+        while (attempt < 3) : (attempt += 1) {
+            self.reg_cseq +%= 1;
+            const cseq = self.reg_cseq;
+            const raw = try self.buildRegister(cseq, auth);
+            var resp = self.transact(raw, .register, cseq, 8000) catch |e| {
+                util.err("registration request failed: {s}", .{@errorName(e)});
+                return false;
+            };
+            defer resp.deinit();
+
+            if (resp.status == 200) {
+                self.registered.store(true, .release);
+                const expiry = self.cfg.server.expiry;
+                self.next_register_at = util.monoMs() + @as(u64, expiry) * 500;
+                self.next_keepalive_at = util.monoMs() + @as(u64, self.cfg.server.keepalive_secs) * 1000;
+                util.info("registered as {s} @ {s}", .{ self.cfg.localNumber(), self.domain });
+                return true;
+            }
+            if (resp.status == 401 or resp.status == 407) {
+                const proxy = resp.status == 407;
+                const header = resp.get(sip.challengeHeaderName(proxy));
+                if (auth) |a| {
+                    self.allocator.free(a);
+                    auth = null;
+                }
+                const chal = sip.parseChallenge(header orelse "", proxy) orelse {
+                    util.err("server sent an incomplete authentication challenge", .{});
+                    return false;
+                };
+                const reg_uri = try std.fmt.allocPrint(self.allocator, "sip:{s}", .{self.domain});
+                defer self.allocator.free(reg_uri);
+                auth = sip.buildAuthorization(
+                    self.allocator,
+                    chal,
+                    .{ .username = self.cfg.authUser(), .password = self.cfg.account.password },
+                    .register,
+                    reg_uri,
+                    cseq,
+                ) catch return false;
+                continue;
+            }
+            util.err("registration rejected: {d} {s}", .{ resp.status, resp.reason });
+            return false;
+        }
+        return false;
+    }
+
+    pub fn unregister(self: *Endpoint) void {
+        self.reg_cseq +%= 1;
+        const raw = self.buildRegisterWithExpiry(self.reg_cseq, null, 0) catch return;
+        var resp = self.transact(raw, .register, self.reg_cseq, 3000) catch return;
+        resp.deinit();
+        self.registered.store(false, .release);
+    }
+
+    /// Periodic work: re-register before expiry and keep NAT mappings alive.
+    pub fn pump(self: *Endpoint) void {
+        self.pumpOutbox();
+        const now = util.monoMs();
+        if (self.cfg.server.register and self.next_register_at != 0 and now >= self.next_register_at) {
+            self.next_register_at = now + 30_000;
+            _ = self.register() catch false;
+        }
+        if (self.next_keepalive_at != 0 and now >= self.next_keepalive_at) {
+            self.next_keepalive_at = now + @as(u64, self.cfg.server.keepalive_secs) * 1000;
+            self.sendKeepalive();
+        }
+    }
+
+    fn sendKeepalive(self: *Endpoint) void {
+        if (self.state != .idle) return;
+        const uri = std.fmt.allocPrint(self.allocator, "sip:{s}", .{self.domain}) catch return;
+        defer self.allocator.free(uri);
+        const branch = sip.newBranch(self.allocator) catch return;
+        defer self.allocator.free(branch);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        b.startRequest(.options, uri) catch return;
+        b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch }) catch return;
+        b.header("Max-Forwards", "70") catch return;
+        b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, self.reg_tag }) catch return;
+        b.headerFmt("To", "<sip:{s}@{s}>", .{ self.cfg.localNumber(), self.domain }) catch return;
+        b.header("Call-ID", self.reg_call_id) catch return;
+        b.headerFmt("CSeq", "{d} OPTIONS", .{self.reg_cseq}) catch return;
+        b.header("User-Agent", user_agent) catch return;
+        const raw = b.finish() catch return;
+        defer self.allocator.free(raw);
+        self.sendRaw(raw) catch {};
+    }
+
+    // --- messaging ----------------------------------------------------------
+
+    pub fn sendMessage(self: *Endpoint, target_input: []const u8, body: []const u8) !void {
+        const target = try self.resolveTarget(target_input);
+        defer self.allocator.free(target);
+
+        var auth: ?[]u8 = null;
+        defer if (auth) |a| self.allocator.free(a);
+
+        var attempt: u8 = 0;
+        var cseq: u32 = util.randomU32() % 100000 + 1;
+        while (attempt < 3) : (attempt += 1) {
+            cseq += 1;
+            const raw = try self.buildMessage(target, body, cseq, auth);
+            var resp = try self.transact(raw, .message, cseq, 8000);
+            defer resp.deinit();
+
+            if (resp.status == 200 or resp.status == 202 or resp.status == 204) {
+                util.info("message delivered to {s}", .{target_input});
+                return;
+            }
+            if (resp.status == 401 or resp.status == 407) {
+                const proxy = resp.status == 407;
+                const chal = sip.parseChallenge(resp.get(sip.challengeHeaderName(proxy)) orelse "", proxy) orelse
+                    return error.AuthFailed;
+                if (auth) |a| self.allocator.free(a);
+                auth = try sip.buildAuthorization(
+                    self.allocator,
+                    chal,
+                    .{ .username = self.cfg.authUser(), .password = self.cfg.account.password },
+                    .message,
+                    target,
+                    cseq,
+                );
+                continue;
+            }
+            util.err("message rejected: {d} {s}", .{ resp.status, resp.reason });
+            return error.MessageRejected;
+        }
+        return error.AuthFailed;
+    }
+
+    // --- queued messages -----------------------------------------------------
+
+    /// Queue a MESSAGE and return at once; `pump()` drives the transaction and
+    /// `nextOutboxReport()` reports how it ended. This keeps the control
+    /// channel usable while a server is slow to answer.
+    pub fn queueMessage(self: *Endpoint, target_input: []const u8, body: []const u8) !void {
+        const target = try self.resolveTarget(target_input);
+        errdefer self.allocator.free(target);
+        const parsed = sip.parseUri(target) catch return error.InvalidTarget;
+        const peer_name = if (parsed.user) |u| u else parsed.host;
+
+        const peer = try self.allocator.dupe(u8, peer_name);
+        errdefer self.allocator.free(peer);
+        const text = try self.allocator.dupe(u8, body);
+        errdefer self.allocator.free(text);
+        const raw = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(raw);
+
+        try self.outbox.append(.{ .target = target, .peer = peer, .body = text, .raw = raw });
+    }
+
+    /// Oldest finished message, or null while nothing has completed.
+    pub fn nextOutboxReport(self: *Endpoint) ?OutboxReport {
+        if (self.outbox_reports.items.len == 0) return null;
+        return self.outbox_reports.orderedRemove(0);
+    }
+
+    fn finishOutbox(self: *Endpoint, failure: ?[]const u8) void {
+        if (self.outbox.items.len == 0) return;
+        var m = self.outbox.orderedRemove(0);
+        defer m.deinit(self.allocator);
+
+        if (failure) |reason| {
+            util.err("message to {s} failed: {s}", .{ m.peer, reason });
+            const peer = self.allocator.dupe(u8, m.peer) catch return;
+            const body = self.allocator.dupe(u8, m.body) catch {
+                self.allocator.free(peer);
+                return;
+            };
+            const text = self.allocator.dupe(u8, reason) catch {
+                self.allocator.free(peer);
+                self.allocator.free(body);
+                return;
+            };
+            self.outbox_reports.append(.{ .failed = .{ .peer = peer, .body = body, .message = text } }) catch {
+                self.allocator.free(peer);
+                self.allocator.free(body);
+                self.allocator.free(text);
+            };
+            return;
+        }
+
+        const peer = self.allocator.dupe(u8, m.peer) catch return;
+        const text = self.allocator.dupe(u8, m.body) catch {
+            self.allocator.free(peer);
+            return;
+        };
+        self.outbox_reports.append(.{ .sent = .{ .peer = peer, .body = text } }) catch {
+            self.allocator.free(peer);
+            self.allocator.free(text);
+        };
+    }
+
+    /// Advance the oldest queued MESSAGE: first transmission, retransmission
+    /// (RFC 3261 timer A/E over UDP), digest retry, or the final verdict.
+    fn pumpOutbox(self: *Endpoint) void {
+        if (self.outbox.items.len == 0) return;
+        const m = &self.outbox.items[0];
+        const now = util.monoMs();
+
+        if (m.raw.len == 0) {
+            m.cseq = if (m.cseq == 0) (util.randomU32() % 100000 + 1) else m.cseq +% 1;
+            if (m.challenge) |chal_text| {
+                const chal = sip.parseChallenge(chal_text, m.proxy_challenge) orelse {
+                    self.finishOutbox("incomplete authentication challenge");
+                    return;
+                };
+                if (m.auth) |a| {
+                    self.allocator.free(a);
+                    m.auth = null;
+                }
+                m.auth = sip.buildAuthorization(
+                    self.allocator,
+                    chal,
+                    .{ .username = self.cfg.authUser(), .password = self.cfg.account.password },
+                    .message,
+                    m.target,
+                    m.cseq,
+                ) catch {
+                    self.finishOutbox("authentication failed");
+                    return;
+                };
+            }
+            const raw = self.buildMessage(m.target, m.body, m.cseq, m.auth) catch {
+                self.finishOutbox("cannot build the message");
+                return;
+            };
+            self.sendRaw(raw) catch {
+                self.allocator.free(raw);
+                self.finishOutbox("send failed");
+                return;
+            };
+            self.allocator.free(m.raw);
+            m.raw = raw;
+            m.started_ms = now;
+            m.attempts = 1;
+            m.resend_ms = now + 500;
+            return;
+        }
+
+        if (self.waitResponse(.message, m.cseq, 0)) |resp_in| {
+            var resp = resp_in;
+            defer resp.deinit();
+            if (resp.status < 200) return;
+
+            if (resp.status == 200 or resp.status == 202 or resp.status == 204) {
+                util.info("message delivered to {s}", .{m.peer});
+                self.finishOutbox(null);
+                return;
+            }
+            if ((resp.status == 401 or resp.status == 407) and m.auth_tries < 2) {
+                const proxy = resp.status == 407;
+                const value = resp.get(sip.challengeHeaderName(proxy)) orelse {
+                    self.finishOutbox("authentication failed");
+                    return;
+                };
+                if (m.challenge) |old| self.allocator.free(old);
+                m.challenge = self.allocator.dupe(u8, value) catch null;
+                m.proxy_challenge = proxy;
+                m.auth_tries += 1;
+                self.allocator.free(m.raw);
+                m.raw = self.allocator.dupe(u8, "") catch return;
+                return;
+            }
+
+            var buf: [96]u8 = undefined;
+            const reason = std.fmt.bufPrint(&buf, "rejected: {d} {s}", .{ resp.status, resp.reason }) catch "rejected";
+            util.err("message rejected: {d} {s}", .{ resp.status, resp.reason });
+            self.finishOutbox(reason);
+            return;
+        }
+
+        if (m.attempts < 6 and now >= m.resend_ms) {
+            self.sendRaw(m.raw) catch {};
+            m.attempts += 1;
+            m.resend_ms = now + @as(u64, 500) * m.attempts;
+            return;
+        }
+        if (now - m.started_ms > 8000) self.finishOutbox("no response from the server");
+    }
+
+    // --- calls --------------------------------------------------------------
+
+    pub fn placeCall(self: *Endpoint, target_input: []const u8, with_video: bool) !void {
+        if (self.state != .idle or self.session != null) return error.Busy;
+
+        const target = try self.resolveTarget(target_input);
+        defer self.allocator.free(target);
+        const parsed = sip.parseUri(target) catch return error.InvalidTarget;
+        const peer = if (parsed.user) |u| u else parsed.host;
+        const video_enabled = with_video and self.cfg.video.enabled;
+
+        const session = try Session.create(
+            self.allocator,
+            self,
+            config.codecKind(self.cfg),
+            video_enabled,
+            self.store.dir,
+        );
+        var session_attached = false;
+        errdefer if (!session_attached) session.destroy();
+
+        const offer = try session.sdpOffer(self.allocator);
+        defer self.allocator.free(offer);
+
+        const call_id = try sip.newCallId(self.allocator, self.local_ip);
+        errdefer self.allocator.free(call_id);
+        const local_tag = try sip.newTag(self.allocator);
+        errdefer self.allocator.free(local_tag);
+
+        self.state = .dialing;
+        var auth: ?[]u8 = null;
+        defer if (auth) |a| self.allocator.free(a);
+
+        var cseq: u32 = util.randomU32() % 100000 + 1;
+        var attempt: u8 = 0;
+        var accepted: ?sip.Message = null;
+
+        while (attempt < 3) : (attempt += 1) {
+            cseq += 1;
+            const raw = try self.buildInvite(target, call_id, local_tag, cseq, offer, auth);
+            if (self.last_invite_raw) |old| self.allocator.free(old);
+            self.last_invite_raw = try self.allocator.dupe(u8, raw);
+
+            var resp = self.transact(raw, .invite, cseq, @as(u64, self.cfg.dial.ring_timeout_secs) * 1000) catch |e| {
+                if (e == error.Timeout) self.sendCancel();
+                self.state = .idle;
+                return e;
+            };
+
+            if (resp.status == 401 or resp.status == 407) {
+                const proxy = resp.status == 407;
+                const chal = sip.parseChallenge(resp.get(sip.challengeHeaderName(proxy)) orelse "", proxy) orelse {
+                    resp.deinit();
+                    self.state = .idle;
+                    return error.AuthFailed;
+                };
+                if (auth) |a| self.allocator.free(a);
+                auth = sip.buildAuthorization(
+                    self.allocator,
+                    chal,
+                    .{ .username = self.cfg.authUser(), .password = self.cfg.account.password },
+                    .invite,
+                    target,
+                    cseq,
+                ) catch {
+                    resp.deinit();
+                    self.state = .idle;
+                    return error.AuthFailed;
+                };
+                resp.deinit();
+                continue;
+            }
+
+            if (resp.status >= 300) {
+                util.err("call rejected: {d} {s}", .{ resp.status, resp.reason });
+                resp.deinit();
+                self.state = .idle;
+                return error.CallRejected;
+            }
+            if (resp.status != 200) {
+                resp.deinit();
+                self.state = .idle;
+                return error.CallFailed;
+            }
+            accepted = resp;
+            break;
+        }
+
+        var ok = accepted orelse {
+            self.state = .idle;
+            return error.CallFailed;
+        };
+
+        // Parse the answer SDP, acknowledge and start media.
+        var remote_ip: []const u8 = "";
+        var remote_port: u16 = 0;
+        var remote_video_port: ?u16 = null;
+        var dtmf_pt: u8 = 101;
+        var video_pt: ?u8 = null;
+
+        if (ok.body.len > 0) {
+            var remote_sdp = sdp.parse(self.allocator, ok.body) catch {
+                ok.deinit();
+                self.state = .idle;
+                return error.BadSdp;
+            };
+            defer sdp.deinitSession(self.allocator, &remote_sdp);
+            if (remote_sdp.audio) |a| {
+                if (a.proto == .savp) {
+                    if (a.crypto) |c| session.enableSrtp(c.inline_key);
+                }
+                if (a.port == 0) {
+                    ok.deinit();
+                    self.state = .idle;
+                    return error.MediaRejected;
+                }
+                remote_port = a.port;
+                var negotiated = false;
+                for (a.payloads[0..a.payload_count]) |p| {
+                    if (p.kind()) |k| {
+                        if (!k.available()) continue;
+                        session.kind = k;
+                        session.payload_type = p.payload_type;
+                        session.frame_samples = k.samplesPerFrame();
+                        session.frame_pcm_bytes = session.frame_samples * 2;
+                        negotiated = true;
+                        break;
+                    }
+                }
+                if (!negotiated) {
+                    ok.deinit();
+                    self.state = .idle;
+                    return error.UnsupportedCodec;
+                }
+            }
+            for (remote_sdp.all) |s| switch (s.codec) {
+                .telephone_event => |pt| dtmf_pt = pt,
+                else => {},
+            };
+            if (remote_sdp.video) |v| {
+                if (v.codec == .h264) {
+                    remote_video_port = v.port;
+                    video_pt = v.payloadType();
+                }
+            }
+            remote_ip = remote_sdp.connection_ip orelse "";
+        }
+
+        if (remote_port == 0 or remote_ip.len == 0) {
+            ok.deinit();
+            self.state = .idle;
+            return error.BadSdp;
+        }
+
+        const remote_tag = sip.headerParam(ok.get("to") orelse "", "tag") orelse "";
+        const contact = sip.Message.addressUri(&ok, "contact") orelse target;
+
+        const ack = try self.buildAck(call_id, local_tag, remote_tag, remote_uriOf(&ok) orelse target, contact, cseq);
+        defer self.allocator.free(ack);
+        self.sendRaw(ack) catch {};
+
+        const dlg_peer = try self.allocator.dupe(u8, peer);
+        const call_id_copy = try self.allocator.dupe(u8, call_id);
+        const local_tag_copy = try self.allocator.dupe(u8, local_tag);
+        const remote_tag_copy = try self.allocator.dupe(u8, remote_tag);
+        const remote_uri_copy = try self.allocator.dupe(u8, remote_uriOf(&ok) orelse target);
+        const target_uri_copy = try self.allocator.dupe(u8, contact);
+
+        self.dialog = Dialog{
+            .call_id = call_id_copy,
+            .local_tag = local_tag_copy,
+            .remote_tag = remote_tag_copy,
+            .remote_uri = remote_uri_copy,
+            .target_uri = target_uri_copy,
+            .local_cseq = cseq + 1,
+            .outbound = true,
+            .peer = dlg_peer,
+            .started_ms = util.nowMs(),
+        };
+        self.call_started_ms = util.nowMs();
+
+        session.dtmf_pt = dtmf_pt;
+        session.video_pt = video_pt;
+        session.start(remote_ip, remote_port, remote_video_port) catch |e| {
+            ok.deinit();
+            util.err("could not start media: {s}", .{@errorName(e)});
+            self.state = .idle;
+            return e;
+        };
+        ok.deinit();
+        self.session = session;
+        session_attached = true;
+        self.state = .active;
+
+        self.setCallPeer(peer);
+        self.startCallRecord("out", peer);
+
+        util.info("call connected to {s}", .{peer});
+    }
+
+    pub fn answer(self: *Endpoint) !void {
+        const raw = self.pendingInviteCopy() orelse return error.NoIncomingCall;
+        defer self.allocator.free(raw);
+        var req = try sip.parse(self.allocator, raw);
+        defer req.deinit();
+
+        var offer = sdp.parse(self.allocator, req.body) catch return error.BadSdp;
+        defer sdp.deinitSession(self.allocator, &offer);
+
+        const wants_video = self.cfg.video.enabled and offer.video != null and offer.video.?.codec == .h264;
+        const session = try Session.create(self.allocator, self, config.codecKind(self.cfg), wants_video, self.store.dir);
+        var session_attached = false;
+        errdefer if (!session_attached) session.destroy();
+
+        const answer_sdp = (try session.sdpAnswer(self.allocator, offer)) orelse return error.UnsupportedCodec;
+        defer self.allocator.free(answer_sdp.sdp);
+
+        const local_tag = try sip.newTag(self.allocator);
+        const resp = try self.buildResponse(raw, 200, "OK", "application/sdp", answer_sdp.sdp, local_tag);
+        defer self.allocator.free(resp);
+        self.sendRaw(resp) catch {};
+
+        const from_uri = sip.Message.addressUri(&req, "from") orelse "";
+        const from_user = sip.Message.addressUser(&req, "from") orelse from_uri;
+        const from_tag = sip.headerParam(req.get("from") orelse "", "tag") orelse "";
+        const contact = sip.Message.addressUri(&req, "contact") orelse from_uri;
+        const call_id = req.get("call-id") orelse "";
+
+        const remote_ip = offer.connection_ip orelse return error.BadSdp;
+        const remote_audio_port = if (offer.audio) |a| a.port else 0;
+        const remote_video_port: ?u16 = if (wants_video) offer.video.?.port else null;
+
+        var dtmf: u8 = 101;
+        for (offer.all) |s| switch (s.codec) {
+            .telephone_event => |pt| dtmf = pt,
+            else => {},
+        };
+
+        self.dialog = .{
+            .call_id = try self.allocator.dupe(u8, call_id),
+            .local_tag = local_tag,
+            .remote_tag = try self.allocator.dupe(u8, from_tag),
+            .remote_uri = try self.allocator.dupe(u8, from_uri),
+            .target_uri = try self.allocator.dupe(u8, contact),
+            .local_cseq = 1,
+            .outbound = false,
+            .peer = try self.allocator.dupe(u8, from_user),
+            .started_ms = util.nowMs(),
+        };
+        // Ownership of the tag moved into the dialog.
+        _ = &local_tag;
+        self.call_started_ms = util.nowMs();
+        session.dtmf_pt = dtmf;
+        session.video_pt = if (wants_video) offer.video.?.payloadType() else null;
+
+        session.start(remote_ip, remote_audio_port, remote_video_port) catch |e| {
+            util.err("could not start media: {s}", .{@errorName(e)});
+            if (self.dialog) |*d| d.deinit(self.allocator);
+            self.dialog = null;
+            self.state = .idle;
+            return e;
+        };
+        self.session = session;
+        session_attached = true;
+        self.state = .active;
+
+        self.setCallPeer(from_user);
+        self.startCallRecord("in", from_user);
+
+        self.clearPendingInvite();
+        util.info("call answered: {s}", .{from_user});
+    }
+
+    pub fn decline(self: *Endpoint, code: u16) void {
+        const raw = self.pendingInviteCopy() orelse return;
+        defer self.allocator.free(raw);
+        const reason = if (code == 486) "Busy Here" else "Decline";
+        const tag = sip.newTag(self.allocator) catch null;
+        defer if (tag) |t| self.allocator.free(t);
+        const resp = self.buildResponse(raw, code, reason, null, null, tag) catch {
+            self.clearPendingInvite();
+            return;
+        };
+        defer self.allocator.free(resp);
+        self.sendRaw(resp) catch {};
+        self.clearPendingInvite();
+        self.state = .idle;
+        util.info("call declined", .{});
+    }
+
+    /// Send OPTIONS and report whether the server answered at all.
+    pub fn ping(self: *Endpoint) bool {
+        const uri = std.fmt.allocPrint(self.allocator, "sip:{s}", .{self.domain}) catch return false;
+        defer self.allocator.free(uri);
+        const branch = sip.newBranch(self.allocator) catch return false;
+        defer self.allocator.free(branch);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        b.startRequest(.options, uri) catch return false;
+        b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch }) catch return false;
+        b.header("Max-Forwards", "70") catch return false;
+        b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, self.reg_tag }) catch return false;
+        b.headerFmt("To", "<sip:{s}@{s}>", .{ self.cfg.localNumber(), self.domain }) catch return false;
+        b.header("Call-ID", self.reg_call_id) catch return false;
+        self.reg_cseq +%= 1;
+        b.headerFmt("CSeq", "{d} OPTIONS", .{self.reg_cseq}) catch return false;
+        b.header("User-Agent", user_agent) catch return false;
+        const raw = b.finish() catch return false;
+
+        var resp = self.transact(raw, .options, self.reg_cseq, 3000) catch return false;
+        defer resp.deinit();
+        return resp.status < 500;
+    }
+
+    /// Hang up, persist the record and (optionally) run the AI summary.
+    pub fn hangup(self: *Endpoint, status: []const u8) void {
+        self.endCall(status, true);
+    }
+
+    /// The far end hung up (BYE received): tear down without sending BYE back.
+    pub fn remoteHangup(self: *Endpoint) void {
+        self.endCall("answered", false);
+    }
+
+    fn endCall(self: *Endpoint, status: []const u8, send_bye: bool) void {
+        if (send_bye and self.state == .active) self.sendBye();
+        self.clearPendingInvite();
+
+        const duration: u32 = if (self.call_started_ms > 0)
+            @intCast(@max(0, @divTrunc(util.nowMs() - self.call_started_ms, 1000)))
+        else
+            0;
+
+        // Copy the path: the session owns it and is destroyed below.
+        var recording: []const u8 = "";
+        if (self.session) |s| {
+            s.stop();
+            recording = self.allocator.dupe(u8, s.recordingPath()) catch "";
+        }
+        defer if (recording.len > 0) self.allocator.free(recording);
+
+        if (self.call_record_id.len > 0 and self.call_record_id[0] != 0) {
+            _ = self.store.updateCall(self.call_record_id, .{
+                .duration_s = duration,
+                .status = status,
+                .recording = recording,
+            });
+        }
+
+        if (self.session) |s| {
+            s.destroy();
+            self.session = null;
+        }
+        if (self.dialog) |*d| d.deinit(self.allocator);
+        self.dialog = null;
+        self.state = .idle;
+        self.call_started_ms = 0;
+
+        if (recording.len > 0) util.info("recording saved: {s}", .{recording});
+        self.summarizeCall(duration, recording);
+    }
+
+    fn summarizeCall(self: *Endpoint, duration: u32, recording: []const u8) void {
+        if (!self.ai_client.available() or !self.cfg.ai.auto_summarize) return;
+        if (recording.len == 0 or self.call_record_id.len == 0) return;
+
+        util.info("transcribing call audio...", .{});
+        const transcript = self.ai_client.transcribeWav(recording) catch |e| {
+            util.warn("transcription failed: {s}", .{@errorName(e)});
+            return;
+        };
+        defer self.allocator.free(transcript);
+        _ = self.store.updateCall(self.call_record_id, .{ .transcript = transcript });
+
+        if (transcript.len == 0) {
+            util.info("call ended (no speech detected)", .{});
+            return;
+        }
+
+        util.info("summarizing call...", .{});
+        const peer = if (self.call_peer.len > 0) self.call_peer else "unknown";
+        const summary = self.ai_client.summarizeTranscript(transcript, peer, duration) catch |e| {
+            util.warn("summary failed: {s}", .{@errorName(e)});
+            return;
+        };
+        defer self.allocator.free(summary);
+        _ = self.store.updateCall(self.call_record_id, .{ .summary = summary });
+        util.info("call summary:\n{s}", .{summary});
+    }
+
+    pub fn mute(self: *Endpoint) bool {
+        if (self.session) |s| return s.toggleMute();
+        return false;
+    }
+
+    /// Hold or resume with an in-dialog re-INVITE (`a=sendonly` to hold,
+    /// `a=sendrecv` to resume). Returns the new state; a rejected re-INVITE
+    /// leaves the call as it was.
+    pub fn toggleHold(self: *Endpoint) !bool {
+        const session = self.session orelse return error.NoActiveCall;
+        if (self.state != .active) return error.NoActiveCall;
+        const dlg = if (self.dialog) |*d| d else return error.NoActiveCall;
+
+        const want = !session.isHeld();
+        const offer_sdp = try session.sdpOfferDirection(self.allocator, if (want) .sendonly else .sendrecv);
+        defer self.allocator.free(offer_sdp);
+
+        dlg.local_cseq +%= 1;
+        const cseq = dlg.local_cseq;
+        const raw = try self.buildReinvite(dlg, cseq, offer_sdp);
+
+        var resp = try self.transact(raw, .invite, cseq, 8000);
+        defer resp.deinit();
+        if (resp.status != 200) {
+            util.err("{s} rejected: {d} {s}", .{ if (want) "hold" else "resume", resp.status, resp.reason });
+            return error.CallRejected;
+        }
+        const contact = sip.Message.addressUri(&resp, "contact") orelse dlg.target_uri;
+        const ack = try self.buildAck(dlg.call_id, dlg.local_tag, dlg.remote_tag, dlg.remote_uri, contact, cseq);
+        defer self.allocator.free(ack);
+        self.sendRaw(ack) catch {};
+
+        session.setHeld(want);
+        util.info("{s}", .{if (want) "call on hold" else "call resumed"});
+        return want;
+    }
+
+    /// Toggle the recording of the current call; returns the new state.
+    pub fn toggleRecording(self: *Endpoint) bool {
+        const session = self.session orelse return false;
+        if (session.isRecording()) {
+            session.stopRecording();
+            util.info("recording stopped: {s}", .{session.recordingPath()});
+            return false;
+        }
+        if (!session.startRecording(self.store.dir)) return false;
+        util.info("recording to {s}", .{session.recordingPath()});
+        return true;
+    }
+
+    pub fn sendDtmf(self: *Endpoint, digits: []const u8) void {
+        const s = self.session orelse return;
+        for (digits) |d| s.sendDtmf(d);
+    }
+
+    fn startCallRecord(self: *Endpoint, direction: []const u8, peer: []const u8) void {
+        const id = self.allocator.dupe(u8, "") catch return;
+        const dir = self.allocator.dupe(u8, direction) catch {
+            self.allocator.free(id);
+            return;
+        };
+        const peer_copy = self.allocator.dupe(u8, peer) catch {
+            self.allocator.free(id);
+            self.allocator.free(dir);
+            return;
+        };
+        const status = self.allocator.dupe(u8, "answered") catch {
+            self.allocator.free(id);
+            self.allocator.free(dir);
+            self.allocator.free(peer_copy);
+            return;
+        };
+        _ = self.store.addCall(.{
+            .id = id,
+            .direction = dir,
+            .peer = peer_copy,
+            .started_ms = util.nowMs(),
+            .status = status,
+        }) catch |e| {
+            util.warn("could not save call record: {s}", .{@errorName(e)});
+            return;
+        };
+        self.adoptLastCallId();
+    }
+
+    fn setCallPeer(self: *Endpoint, peer: []const u8) void {
+        const copy = self.allocator.dupe(u8, peer) catch return;
+        self.allocator.free(self.call_peer);
+        self.call_peer = copy;
+    }
+
+    fn adoptLastCallId(self: *Endpoint) void {
+        if (self.store.lastCall()) |rec| {
+            const copy = self.allocator.dupe(u8, rec.id) catch return;
+            self.allocator.free(self.call_record_id);
+            self.call_record_id = copy;
+        }
+    }
+
+    fn pendingInviteCopy(self: *Endpoint) ?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const raw = self.pending_invite orelse return null;
+        return self.allocator.dupe(u8, raw) catch null;
+    }
+
+    fn clearPendingInvite(self: *Endpoint) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.pending_invite) |p| self.allocator.free(p);
+        self.pending_invite = null;
+        if (self.pending_call_id) |p| self.allocator.free(p);
+        self.pending_call_id = null;
+        if (self.state == .ringing_in) self.state = .idle;
+    }
+
+    fn sendBye(self: *Endpoint) void {
+        var dlg = &(self.dialog orelse return);
+        dlg.local_cseq +%= 1;
+        const raw = self.buildBye(dlg) catch return;
+        var resp = self.transact(raw, .bye, dlg.local_cseq, 3000) catch return;
+        resp.deinit();
+    }
+
+    fn sendCancel(self: *Endpoint) void {
+        const invite_raw = self.last_invite_raw orelse return;
+        var req = sip.parse(self.allocator, invite_raw) catch return;
+        defer req.deinit();
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        b.startRequest(.cancel, req.uri) catch return;
+        for (req.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "via") or
+                std.ascii.eqlIgnoreCase(h.name, "from") or
+                std.ascii.eqlIgnoreCase(h.name, "to") or
+                std.ascii.eqlIgnoreCase(h.name, "call-id") or
+                std.ascii.eqlIgnoreCase(h.name, "cseq"))
+            {
+                b.header(h.name, h.value) catch return;
+            }
+        }
+        b.header("Max-Forwards", "70") catch return;
+        b.header("User-Agent", user_agent) catch return;
+        const raw = b.finish() catch return;
+        defer self.allocator.free(raw);
+        self.sendRaw(raw) catch {};
+        util.info("call cancelled (no answer)", .{});
+    }
+
+    // --- events -------------------------------------------------------------
+
+    pub fn waitEvent(self: *Endpoint, timeout_ms: u64) ?Event {
+        const deadline = util.monoMs() + timeout_ms;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        while (true) {
+            if (self.events.items.len > 0) {
+                return self.events.orderedRemove(0);
+            }
+            const now = util.monoMs();
+            if (now >= deadline) return null;
+            const wait_ms = @min(deadline - now, 200);
+            self.cond.timedWait(&self.mutex, @as(u64, wait_ms) * std.time.ns_per_ms) catch {};
+        }
+    }
+
+    pub fn destroyEvent(self: *Endpoint, event: Event) void {
+        switch (event) {
+            .incoming_call => |call| {
+                var c = call;
+                c.deinit(self.allocator);
+            },
+            .incoming_message => |msg| {
+                var m = msg;
+                m.deinit(self.allocator);
+            },
+            .socket_error => |e| self.allocator.free(e),
+            else => {},
+        }
+    }
+
+    fn pushEvent(self: *Endpoint, event: Event) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.events.append(event) catch return;
+        self.cond.signal();
+    }
+
+    // --- signalling internals ----------------------------------------------
+
+    fn displayName(self: *Endpoint) []const u8 {
+        if (self.cfg.account.display_name.len > 0) return self.cfg.account.display_name;
+        return self.cfg.localNumber();
+    }
+
+    fn contactUri(self: *Endpoint, allocator: std.mem.Allocator) ![]u8 {
+        if (self.transport_kind == .udp) {
+            return std.fmt.allocPrint(allocator, "sip:{s}@{s}:{d}", .{ self.cfg.localNumber(), self.local_ip, self.sip_port });
+        }
+        return std.fmt.allocPrint(allocator, "sip:{s}@{s}:{d};transport={s}", .{
+            self.cfg.localNumber(), self.local_ip, self.sip_port, self.transport_kind.uriParam(),
+        });
+    }
+
+    fn resolveTarget(self: *Endpoint, input: []const u8) ![]u8 {
+        var trimmed = std.mem.trim(u8, input, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidTarget;
+
+        const looks_like_uri = std.mem.indexOfScalar(u8, trimmed, '@') != null or
+            std.mem.startsWith(u8, trimmed, "sip:") or
+            std.mem.startsWith(u8, trimmed, "sips:") or
+            std.mem.startsWith(u8, trimmed, "tel:");
+
+        if (looks_like_uri) {
+            if (std.mem.startsWith(u8, trimmed, "sip:") or std.mem.startsWith(u8, trimmed, "sips:") or std.mem.startsWith(u8, trimmed, "tel:")) {
+                return self.allocator.dupe(u8, trimmed);
+            }
+            trimmed = std.mem.trim(u8, trimmed, "<>");
+            return std.fmt.allocPrint(self.allocator, "sip:{s}", .{trimmed});
+        }
+
+        const number = try self.cfg.formatDialTarget(self.allocator, trimmed);
+        defer self.allocator.free(number);
+        return std.fmt.allocPrint(self.allocator, "sip:{s}@{s}", .{ number, self.domain });
+    }
+
+    fn buildRegister(self: *Endpoint, cseq: u32, auth: ?[]const u8) ![]u8 {
+        return self.buildRegisterWithExpiry(cseq, auth, self.cfg.server.expiry);
+    }
+
+    fn buildRegisterWithExpiry(self: *Endpoint, cseq: u32, auth: ?[]const u8, expiry: u32) ![]u8 {
+        const uri = try std.fmt.allocPrint(self.allocator, "sip:{s}", .{self.domain});
+        defer self.allocator.free(uri);
+        const branch = try sip.newBranch(self.allocator);
+        defer self.allocator.free(branch);
+        const contact = try self.contactUri(self.allocator);
+        defer self.allocator.free(contact);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        try b.startRequest(.register, uri);
+        try b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch });
+        try b.header("Max-Forwards", "70");
+        try b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, self.reg_tag });
+        try b.headerFmt("To", "<sip:{s}@{s}>", .{ self.cfg.localNumber(), self.domain });
+        try b.header("Call-ID", self.reg_call_id);
+        try b.headerFmt("CSeq", "{d} REGISTER", .{cseq});
+        try b.headerFmt("Contact", "<{s}>;expires={d}", .{ contact, expiry });
+        try b.headerFmt("Expires", "{d}", .{expiry});
+        try b.header("Allow", allow_methods);
+        try b.header("User-Agent", user_agent);
+        if (auth) |a| try b.header("Authorization", a);
+        return b.finish();
+    }
+
+    fn buildInvite(
+        self: *Endpoint,
+        target: []const u8,
+        call_id: []const u8,
+        local_tag: []const u8,
+        cseq: u32,
+        sdp_body: []const u8,
+        auth: ?[]const u8,
+    ) ![]u8 {
+        const branch = try sip.newBranch(self.allocator);
+        defer self.allocator.free(branch);
+        const contact = try self.contactUri(self.allocator);
+        defer self.allocator.free(contact);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        try b.startRequest(.invite, target);
+        try b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch });
+        try b.header("Max-Forwards", "70");
+        try b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, local_tag });
+        try b.headerFmt("To", "<{s}>", .{target});
+        try b.header("Call-ID", call_id);
+        try b.headerFmt("CSeq", "{d} INVITE", .{cseq});
+        try b.headerFmt("Contact", "<{s}>", .{contact});
+        try b.header("Allow", allow_methods);
+        try b.header("Supported", "replaces, timer");
+        try b.header("User-Agent", user_agent);
+        if (auth) |a| try b.header("Authorization", a);
+        try b.body("application/sdp", sdp_body);
+        return b.finish();
+    }
+
+    fn buildReinvite(self: *Endpoint, dlg: *Dialog, cseq: u32, sdp_body: []const u8) ![]u8 {
+        const branch = try sip.newBranch(self.allocator);
+        defer self.allocator.free(branch);
+        const contact = try self.contactUri(self.allocator);
+        defer self.allocator.free(contact);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        try b.startRequest(.invite, dlg.target_uri);
+        try b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch });
+        try b.header("Max-Forwards", "70");
+        try b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, dlg.local_tag });
+        try b.headerFmt("To", "<{s}>;tag={s}", .{ dlg.remote_uri, dlg.remote_tag });
+        try b.header("Call-ID", dlg.call_id);
+        try b.headerFmt("CSeq", "{d} INVITE", .{cseq});
+        try b.headerFmt("Contact", "<{s}>", .{contact});
+        try b.header("Allow", allow_methods);
+        try b.header("User-Agent", user_agent);
+        try b.body("application/sdp", sdp_body);
+        return b.finish();
+    }
+
+    fn buildAck(
+        self: *Endpoint,
+        call_id: []const u8,
+        local_tag: []const u8,
+        remote_tag: []const u8,
+        remote_uri: []const u8,
+        target: []const u8,
+        cseq: u32,
+    ) ![]u8 {
+        const branch = try sip.newBranch(self.allocator);
+        defer self.allocator.free(branch);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        try b.startRequest(.ack, target);
+        try b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch });
+        try b.header("Max-Forwards", "70");
+        try b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, local_tag });
+        try b.headerFmt("To", "<{s}>;tag={s}", .{ remote_uri, remote_tag });
+        try b.header("Call-ID", call_id);
+        try b.headerFmt("CSeq", "{d} ACK", .{cseq});
+        try b.header("User-Agent", user_agent);
+        return b.finish();
+    }
+
+    fn buildBye(self: *Endpoint, dlg: *Dialog) ![]u8 {
+        const branch = try sip.newBranch(self.allocator);
+        defer self.allocator.free(branch);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        try b.startRequest(.bye, dlg.target_uri);
+        try b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch });
+        try b.header("Max-Forwards", "70");
+        try b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, dlg.local_tag });
+        try b.headerFmt("To", "<{s}>;tag={s}", .{ dlg.remote_uri, dlg.remote_tag });
+        try b.header("Call-ID", dlg.call_id);
+        try b.headerFmt("CSeq", "{d} BYE", .{dlg.local_cseq});
+        try b.header("User-Agent", user_agent);
+        return b.finish();
+    }
+
+    fn buildMessage(self: *Endpoint, target: []const u8, body: []const u8, cseq: u32, auth: ?[]const u8) ![]u8 {
+        const branch = try sip.newBranch(self.allocator);
+        defer self.allocator.free(branch);
+        const call_id = try sip.newCallId(self.allocator, self.local_ip);
+        defer self.allocator.free(call_id);
+        const tag = try sip.newTag(self.allocator);
+        defer self.allocator.free(tag);
+        const contact = try self.contactUri(self.allocator);
+        defer self.allocator.free(contact);
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        try b.startRequest(.message, target);
+        try b.headerFmt("Via", "SIP/2.0/{s} {s}:{d};branch={s};rport", .{ self.transportName(), self.local_ip, self.sip_port, branch });
+        try b.header("Max-Forwards", "70");
+        try b.headerFmt("From", "\"{s}\" <sip:{s}@{s}>;tag={s}", .{ self.displayName(), self.cfg.localNumber(), self.domain, tag });
+        try b.headerFmt("To", "<{s}>", .{target});
+        try b.header("Call-ID", call_id);
+        try b.headerFmt("CSeq", "{d} MESSAGE", .{cseq});
+        try b.headerFmt("Contact", "<{s}>", .{contact});
+        try b.header("User-Agent", user_agent);
+        if (auth) |a| try b.header("Authorization", a);
+        try b.body("text/plain;charset=utf-8", body);
+        return b.finish();
+    }
+
+    fn buildResponse(
+        self: *Endpoint,
+        req_raw: []const u8,
+        status: u16,
+        reason: []const u8,
+        content_type: ?[]const u8,
+        body: ?[]const u8,
+        to_tag: ?[]const u8,
+    ) ![]u8 {
+        var req = try sip.parse(self.allocator, req_raw);
+        defer req.deinit();
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        try b.startResponse(status, reason);
+        for (req.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "via")) try b.header("Via", h.value);
+        }
+        try b.header("From", req.get("from") orelse "");
+        var to_value: []const u8 = req.get("to") orelse "";
+        var owned_to: ?[]u8 = null;
+        defer if (owned_to) |v| self.allocator.free(v);
+        if (to_tag) |tag| {
+            if (sip.headerParam(to_value, "tag") == null) {
+                owned_to = try std.fmt.allocPrint(self.allocator, "{s};tag={s}", .{ to_value, tag });
+                to_value = owned_to.?;
+            }
+        }
+        try b.header("To", to_value);
+        try b.header("Call-ID", req.get("call-id") orelse "");
+        try b.header("CSeq", req.get("cseq") orelse "");
+        try b.header("User-Agent", user_agent);
+        if (status == 200 and req.method == .invite) {
+            const contact = try self.contactUri(self.allocator);
+            defer self.allocator.free(contact);
+            try b.headerFmt("Contact", "<{s}>", .{contact});
+            try b.header("Allow", allow_methods);
+        }
+        if (body) |data| {
+            try b.body(content_type orelse "application/sdp", data);
+            return b.finish();
+        }
+        return b.finish();
+    }
+
+    fn sendRaw(self: *Endpoint, raw: []const u8) !void {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
+
+        if (self.stream) |s| {
+            s.send(raw) catch |e| {
+                util.err("send failed: {s}", .{@errorName(e)});
+                return e;
+            };
+            return;
+        }
+        const sock = self.sip_sock orelse return error.NotConnected;
+        _ = posix.sendto(sock, raw, 0, &self.server.any, self.server.getOsSockLen()) catch |e| {
+            util.err("send failed: {s}", .{@errorName(e)});
+            return e;
+        };
+    }
+
+    /// Send a request and wait for the final response, retransmitting like a
+    /// UDP client transaction (RFC 3261 timer A/E).
+    fn transact(self: *Endpoint, raw: []u8, method: sip.Method, cseq: u32, timeout_ms: u64) !sip.Message {
+        defer self.allocator.free(raw);
+        try self.sendRaw(raw);
+
+        const deadline = util.monoMs() + timeout_ms;
+        var resend_at = util.monoMs() + 500;
+        var attempts: u8 = 1;
+
+        while (util.monoMs() < deadline) {
+            if (self.waitResponse(method, cseq, 200)) |resp_in| {
+                var resp = resp_in;
+                if (resp.status < 200) {
+                    util.debug("provisional {d} {s}", .{ resp.status, resp.reason });
+                    resp.deinit();
+                    continue;
+                }
+                return resp;
+            }
+            if (self.stream == null and util.monoMs() >= resend_at and attempts < 6) {
+                self.sendRaw(raw) catch {};
+                attempts += 1;
+                resend_at = util.monoMs() + @as(u64, 500) * attempts;
+            }
+        }
+        return error.Timeout;
+    }
+
+    fn waitResponse(self: *Endpoint, method: sip.Method, cseq: u32, timeout_ms: u64) ?sip.Message {
+        const deadline = util.monoMs() + timeout_ms;
+        while (true) {
+            self.mutex.lock();
+            var found: ?usize = null;
+            var matched: ?sip.Message = null;
+            for (self.responses.items, 0..) |raw, i| {
+                var msg = sip.parse(self.allocator, raw) catch continue;
+                if (msg.isResponseTo(method, cseq)) {
+                    found = i;
+                    matched = msg;
+                    break;
+                }
+                msg.deinit();
+            }
+            if (found) |i| {
+                const raw = self.responses.orderedRemove(i);
+                self.mutex.unlock();
+                self.allocator.free(raw);
+                return matched;
+            }
+            const now = util.monoMs();
+            if (now >= deadline) {
+                self.mutex.unlock();
+                return null;
+            }
+            self.cond.timedWait(&self.mutex, @as(u64, @min(deadline - now, 200)) * std.time.ns_per_ms) catch {};
+            self.mutex.unlock();
+        }
+    }
+
+    // --- socket thread ------------------------------------------------------
+
+    fn rxLoop(self: *Endpoint) void {
+        if (self.stream != null) {
+            self.rxLoopStream();
+            return;
+        }
+        const sock = self.sip_sock orelse return;
+        var buf: [65535]u8 = undefined;
+        while (self.running.load(.acquire)) {
+            var src: net.Address = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+            var src_len: posix.socklen_t = src.getOsSockLen();
+
+            const n = posix.recvfrom(sock, &buf, 0, &src.any, &src_len) catch |e| switch (e) {
+                error.WouldBlock => continue,
+                error.ConnectionResetByPeer, error.ConnectionRefused => continue,
+                else => {
+                    if (self.running.load(.acquire)) {
+                        util.err("socket error: {s}", .{@errorName(e)});
+                    }
+                    break;
+                },
+            };
+            if (n == 0) continue;
+            self.handleDatagram(buf[0..n], src);
+        }
+    }
+
+    fn rxLoopStream(self: *Endpoint) void {
+        while (self.running.load(.acquire)) {
+            if (self.streamIdle()) {
+                self.connectionLost("no reply to keepalives");
+                if (!self.reconnect()) return;
+                continue;
+            }
+
+            const data = self.stream.?.receive(200) catch |e| {
+                if (!self.running.load(.acquire)) return;
+                self.connectionLost(@errorName(e));
+                if (!self.reconnect()) return;
+                continue;
+            };
+            if (data) |d| {
+                self.last_rx_ms = util.monoMs();
+                self.handleDatagram(d, self.server);
+            }
+        }
+    }
+
+    /// A TCP/TLS connection can look open while the peer is long gone; treat
+    /// a few missed keepalive intervals as a dead connection.
+    fn streamIdle(self: *Endpoint) bool {
+        if (self.cfg.server.keepalive_secs == 0) return false;
+        const limit = @max(@as(u64, self.cfg.server.keepalive_secs) * 3000, 30_000);
+        return util.monoMs() - self.last_rx_ms > limit;
+    }
+
+    fn connectionLost(self: *Endpoint, reason: []const u8) void {
+        util.warn("signalling connection lost ({s}); reconnecting", .{reason});
+        self.registered.store(false, .release);
+        const message = std.fmt.allocPrint(self.allocator, "signalling connection lost ({s})", .{reason}) catch return;
+        self.pushEvent(.{ .socket_error = message });
+    }
+
+    /// Re-establish a dropped TCP/TLS signalling connection. Runs on the RX
+    /// thread; re-registration is left to pump() on the calling thread, which
+    /// avoids waiting for responses this thread has to deliver.
+    fn reconnect(self: *Endpoint) bool {
+        if (self.transport_kind == .udp) return false;
+
+        var delay_ms: u64 = 500;
+        while (self.running.load(.acquire)) {
+            if (!self.sleepWhileRunning(delay_ms)) return false;
+
+            const fresh = transport.Stream.connect(
+                self.allocator,
+                self.transport_kind,
+                self.cfg.signallingTarget().host,
+                self.server,
+                self.cfg.server.tls_verify,
+            ) catch |e| {
+                util.warn("reconnect failed: {s}; retrying", .{@errorName(e)});
+                delay_ms = @min(delay_ms * 2, 30_000);
+                continue;
+            };
+
+            self.stream_mutex.lock();
+            const old = self.stream;
+            self.stream = fresh;
+            self.sip_port = fresh.localPort();
+            if (old) |o| o.deinit();
+            self.stream_mutex.unlock();
+
+            self.last_rx_ms = util.monoMs();
+            self.registered.store(false, .release);
+            self.next_register_at = if (self.cfg.server.register) util.monoMs() else 0;
+            self.next_keepalive_at = util.monoMs() + @as(u64, self.cfg.server.keepalive_secs) * 1000;
+            util.info("signalling reconnected ({s} {s}:{d})", .{ self.transport_kind.name(), self.local_ip, self.sip_port });
+            return true;
+        }
+        return false;
+    }
+
+    fn sleepWhileRunning(self: *Endpoint, ms: u64) bool {
+        var left = ms;
+        while (left > 0) {
+            if (!self.running.load(.acquire)) return false;
+            const step: u64 = @min(left, 100);
+            std.Thread.sleep(step * std.time.ns_per_ms);
+            left -= step;
+        }
+        return self.running.load(.acquire);
+    }
+
+    fn transportName(self: *Endpoint) []const u8 {
+        return self.transport_kind.name();
+    }
+
+    fn handleDatagram(self: *Endpoint, data: []const u8, src: net.Address) void {
+        if (!looksLikeSip(data)) return;
+
+        var msg = sip.parse(self.allocator, data) catch return;
+        defer msg.deinit();
+
+        if (!msg.is_request) {
+            const copy = self.allocator.dupe(u8, data) catch return;
+            self.mutex.lock();
+            self.responses.append(copy) catch {
+                self.mutex.unlock();
+                self.allocator.free(copy);
+                return;
+            };
+            self.cond.signal();
+            self.mutex.unlock();
+            return;
+        }
+
+        switch (msg.method) {
+            .invite => self.handleInvite(data, src, &msg),
+            .ack => {},
+            .bye => {
+                self.respondSimple(&msg, 200, "OK");
+                self.pushEvent(.remote_bye);
+            },
+            .cancel => self.handleCancel(&msg),
+            .options => self.respondSimple(&msg, 200, "OK"),
+            .message => {
+                self.respondSimple(&msg, 200, "OK");
+                const from_uri = self.allocator.dupe(u8, sip.Message.addressUri(&msg, "from") orelse "") catch return;
+                errdefer self.allocator.free(from_uri);
+                const from_user = self.allocator.dupe(u8, sip.Message.addressUser(&msg, "from") orelse "") catch return;
+                errdefer self.allocator.free(from_user);
+                const body_copy = self.allocator.dupe(u8, msg.body) catch return;
+                self.pushEvent(.{ .incoming_message = .{
+                    .from_uri = from_uri,
+                    .from_user = from_user,
+                    .body = body_copy,
+                } });
+            },
+            .info => self.respondSimple(&msg, 200, "OK"),
+            else => self.respondSimple(&msg, 501, "Not Implemented"),
+        }
+    }
+
+    fn handleInvite(self: *Endpoint, raw: []const u8, src: net.Address, msg: *sip.Message) void {
+        const call_id = msg.get("call-id") orelse "";
+
+        self.mutex.lock();
+        const is_retransmission = self.pending_invite != null and
+            self.pending_call_id != null and
+            std.mem.eql(u8, self.pending_call_id.?, call_id);
+        const busy = !is_retransmission and (self.state != .idle or self.pending_invite != null);
+        self.mutex.unlock();
+
+        if (is_retransmission) {
+            // The caller retransmitted the same INVITE: repeat 180, don't reject.
+            self.respondSimple(msg, 180, "Ringing");
+            return;
+        }
+        if (busy) {
+            // A re-INVITE inside an existing dialog (e.g. hold) is a media
+            // change we don't support; a new INVITE means we're simply busy.
+            const in_dialog = sip.headerParam(msg.get("to") orelse "", "tag") != null;
+            if (in_dialog) {
+                self.respondSimple(msg, 488, "Not Acceptable Here");
+            } else {
+                self.respondSimple(msg, 486, "Busy Here");
+            }
+            return;
+        }
+
+        var offer = sdp.parse(self.allocator, msg.body) catch {
+            self.respondSimple(msg, 488, "Not Acceptable Here");
+            return;
+        };
+        defer sdp.deinitSession(self.allocator, &offer);
+
+        const audio_kind: codec.Kind = blk: {
+            if (offer.audio) |a| {
+                for ([_]codec.Kind{ config.codecKind(self.cfg), .pcmu, .pcma }) |want| {
+                    if (checkKind(want)) |k| {
+                        if (a.hasKind(k)) break :blk k;
+                    }
+                }
+            }
+            self.respondSimple(msg, 488, "Not Acceptable Here");
+            return;
+        };
+
+        // 100 Trying + 180 Ringing are sent before the user decides.
+        self.respondSimple(msg, 100, "Trying");
+        self.respondSimple(msg, 180, "Ringing");
+
+        const from_uri = sip.Message.addressUri(msg, "from") orelse "";
+        const from_user = sip.Message.addressUser(msg, "from") orelse from_uri;
+        const display = displayPart(msg.get("from") orelse "");
+
+        const remote_ip = if (offer.connection_ip) |ip|
+            self.allocator.dupe(u8, ip) catch return
+        else
+            ipv4String(self.allocator, src) catch return;
+        const remote_port: u16 = if (offer.audio) |a| a.port else 0;
+
+        self.mutex.lock();
+        if (self.pending_invite) |old| self.allocator.free(old);
+        if (self.pending_call_id) |old| self.allocator.free(old);
+        self.pending_invite = self.allocator.dupe(u8, raw) catch null;
+        self.pending_call_id = self.allocator.dupe(u8, call_id) catch null;
+        const stored = self.pending_invite != null;
+        self.mutex.unlock();
+        if (!stored) {
+            self.respondSimple(msg, 500, "Server Internal Error");
+            return;
+        }
+
+        self.state = .ringing_in;
+        self.pushEvent(.{ .incoming_call = .{
+            .raw_invite = self.allocator.dupe(u8, raw) catch return,
+            .from_uri = self.allocator.dupe(u8, from_uri) catch return,
+            .from_user = self.allocator.dupe(u8, from_user) catch return,
+            .display = self.allocator.dupe(u8, display) catch return,
+            .remote_ip = remote_ip,
+            .remote_port = remote_port,
+            .audio_kind = audio_kind,
+        } });
+    }
+
+    fn handleCancel(self: *Endpoint, msg: *sip.Message) void {
+        self.respondSimple(msg, 200, "OK");
+        const call_id = msg.get("call-id") orelse "";
+
+        self.mutex.lock();
+        var copy: ?[]u8 = null;
+        if (self.pending_invite != null and self.pending_call_id != null and
+            std.mem.eql(u8, self.pending_call_id.?, call_id))
+        {
+            copy = self.allocator.dupe(u8, self.pending_invite.?) catch null;
+        }
+        self.mutex.unlock();
+
+        if (copy) |raw| {
+            const resp = self.buildResponse(raw, 487, "Request Terminated", null, null, null) catch null;
+            if (resp) |r| {
+                defer self.allocator.free(r);
+                self.sendRaw(r) catch {};
+            }
+            self.allocator.free(raw);
+            self.clearPendingInvite();
+            self.state = .idle;
+            util.info("incoming call cancelled by caller", .{});
+        }
+        self.pushEvent(.remote_cancel);
+    }
+
+    fn respondSimple(self: *Endpoint, msg: *sip.Message, status: u16, reason: []const u8) void {
+        // Rebuild from the original datagram; sip.Message keeps it in `raw`.
+        const resp = self.buildResponse(msg.raw, status, reason, null, null, null) catch return;
+        defer self.allocator.free(resp);
+        self.sendRaw(resp) catch {};
+    }
+};
+
+// --- helpers ----------------------------------------------------------------
+
+fn looksLikeSip(data: []const u8) bool {
+    if (std.mem.startsWith(u8, data, "SIP/2.0")) return true;
+    const methods = [_][]const u8{
+        "INVITE ", "ACK ", "BYE ", "CANCEL ", "REGISTER ", "OPTIONS ", "MESSAGE ", "INFO ", "NOTIFY ", "PRACK ", "UPDATE ", "REFER ",
+    };
+    for (methods) |m| {
+        if (std.mem.startsWith(u8, data, m)) return true;
+    }
+    return false;
+}
+
+fn displayPart(from_value: []const u8) []const u8 {
+    const quote_open = std.mem.indexOfScalar(u8, from_value, '"') orelse return "";
+    const rest = from_value[quote_open + 1 ..];
+    const quote_close = std.mem.indexOfScalar(u8, rest, '"') orelse return "";
+    return rest[0..quote_close];
+}
+
+fn remote_uriOf(msg: *sip.Message) ?[]const u8 {
+    return sip.Message.addressUri(msg, "to");
+}
+
+fn ipv4String(allocator: std.mem.Allocator, addr: net.Address) ![]u8 {
+    const bytes = std.mem.asBytes(&addr.in.sa.addr);
+    return std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+}
+
+pub fn resolveAddress(allocator: std.mem.Allocator, host: []const u8, port: u16) !net.Address {
+    if (net.Address.parseIp(host, port)) |addr| return addr else |_| {}
+
+    var list = try net.getAddressList(allocator, host, port);
+    defer list.deinit();
+
+    for (list.addrs) |addr| {
+        if (addr.any.family == posix.AF.INET) return addr;
+    }
+    if (list.addrs.len > 0) return list.addrs[0];
+    return error.UnknownHost;
+}
+
+fn detectLocalIp(allocator: std.mem.Allocator, server: net.Address) ![]u8 {
+    const sock = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    defer posix.close(sock);
+
+    posix.connect(sock, &server.any, server.getOsSockLen()) catch return error.NetworkUnreachable;
+
+    var bound = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
+    var len: posix.socklen_t = bound.getOsSockLen();
+    try posix.getsockname(sock, &bound.any, &len);
+    return ipv4String(allocator, bound);
+}
+
+test "sip detection heuristic" {
+    try std.testing.expect(looksLikeSip("SIP/2.0 200 OK\r\n"));
+    try std.testing.expect(looksLikeSip("INVITE sip:a@b SIP/2.0\r\n"));
+    try std.testing.expect(!looksLikeSip("\x80\x00\x01\x02"));
+    try std.testing.expect(!looksLikeSip("hello"));
+}
+
+test "display name extraction" {
+    try std.testing.expectEqualStrings("Alice", displayPart("\"Alice\" <sip:alice@example.com>;tag=1"));
+    try std.testing.expectEqualStrings("", displayPart("<sip:alice@example.com>"));
+}
+
+test "address helpers" {
+    const addr = try resolveAddress(std.testing.allocator, "127.0.0.1", 5060);
+    const s = try ipv4String(std.testing.allocator, addr);
+    defer std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("127.0.0.1", s);
+    try std.testing.expectEqual(@as(u16, 5060), addr.getPort());
+}

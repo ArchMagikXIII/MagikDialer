@@ -1,0 +1,90 @@
+# voipdialer configuration
+#
+# Works with any standard SIP server over UDP, TCP or TLS: Asterisk/FreePBX,
+# 3CX, Kamailio, Twilio/Telnyx SIP trunks, or a hosted SIP switch (XBS or
+# similar). Use the SIP server / registrar / domain and the credentials your
+# provider issued.
+
+[server]
+# SIP server hostname or IP (what your provider calls "SIP server", "SIP proxy"
+# or "registrar").
+host = "sip.example.com"
+port = 5060
+# Domain used in SIP URIs. Leave empty to reuse `host`.
+domain = ""
+transport = "udp"          # udp | tcp | tls (tls defaults to port 5061)
+# Verify the server certificate. Set false only for a self-signed PBX cert.
+tls_verify = true
+# Optional outbound proxy, "host:port". Leave empty for direct signalling.
+outbound_proxy = ""
+# Local SIP port; 0 picks a free port. Set a fixed port if your provider or
+# router needs one, or if you want inbound calls to reach you reliably.
+local_port = 0
+# Public/local IP to advertise in Contact and SDP. Leave empty to auto-detect.
+local_ip = ""
+register = true
+expiry = 300               # registration expiry, seconds
+keepalive_secs = 30        # NAT keepalive OPTIONS interval
+
+[account]
+# Usually the extension / SIP username the provider assigned.
+username = "1001"
+# Only set this when the provider uses a separate authentication name.
+auth_id = ""
+password = "change-me"
+display_name = "Desk Phone"
+# Number to use in the From/Contact URI. Defaults to username when empty.
+number = ""
+
+[audio]
+enabled = true
+capture = true             # spawn `parec` for the microphone
+playback = true            # spawn `pacat` for the speaker
+# PipeWire/PulseAudio device names. Empty = system default.
+# List them with: pactl list short sources / pactl list short sinks
+capture_device = ""
+playback_device = ""
+codec = "ulaw"             # ulaw | alaw | g722 | opus
+                           # g722/opus need libspandsp/libopus at runtime
+record = true              # write every call to storage.dir/recordings/*.wav
+# Encrypt audio with SRTP, using SDES keys in SDP (AES_CM_128_HMAC_SHA1_80).
+# Enable it when your PBX or provider requires or offers SRTP.
+srtp = false
+
+[video]
+# Experimental. Needs ffmpeg (send) and ffplay (display).
+enabled = false
+source = "testsrc"         # testsrc | v4l2 | x11grab | pipewire
+device = ""                # /dev/video0, :0.0 for X11, or a pipewire node id
+width = 640
+height = 480
+fps = 15
+display = true             # open an ffplay window for received video
+
+[ai]
+# Any OpenAI-compatible API: /chat/completions for summaries and
+# /audio/transcriptions for speech-to-text.
+enabled = false
+base_url = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4o-mini"
+transcribe_model = "whisper-1"
+language = "en"
+max_tokens = 400
+auto_summarize = true      # summarize as soon as a recorded call ends
+
+[dial]
+auto_answer = false        # answer incoming calls without asking
+ring_timeout_secs = 45     # give up after this long
+strip_prefix = ""          # e.g. "0" to drop a leading trunk prefix
+dial_prefix = ""           # e.g. "9" to reach an outside line
+
+[contacts]
+# Optional phone book (JSON, HTML or CSV from the PBX/provider).
+# `voipdialer contacts sync` caches it; `voipdialer call Alice` then dials her.
+url = ""
+# Set false only for a self-signed certificate (common on PBX web UIs).
+tls_verify = true
+
+[storage]
+dir = "~/.local/share/voipdialer"

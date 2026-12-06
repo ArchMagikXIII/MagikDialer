@@ -1,0 +1,1959 @@
+// Quickshell frontend for voipdialer.
+//
+//   voipdialer gui                 # normal way in (after ./install.sh)
+//   qs -p gui                      # from the repository
+//   qs -c voipdialer               # installed quickshell config
+//
+// The panel is a thin client: it runs `voipdialer ipc` and exchanges one JSON
+// object per line over stdin/stdout, so all SIP, audio and recording work stays
+// in the Zig binary. Set VOIPDIALER_BIN to point at a different build.
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+
+ShellRoot {
+  id: root
+
+  readonly property color bg: "#ee1e1e2e"
+  readonly property color surface: "#313244"
+  readonly property color surfaceHover: "#45475a"
+  readonly property color inset: "#1a1a2e"
+  readonly property color text: "#cdd6f4"
+  readonly property color subtext: "#a6adc8"
+  readonly property color accent: "#89b4fa"
+  readonly property color green: "#a6e3a1"
+  readonly property color red: "#f38ba8"
+
+  // Replaced with the install prefix by install.sh; until then, and for
+  // `qs -p gui`, fall back to the usual location or $VOIPDIALER_BIN. The
+  // placeholder is detected by its leading '@' so sed can rewrite every
+  // occurrence without breaking this check.
+  readonly property string packagedBin: "@BIN@"
+  readonly property string binPath: {
+    var override = Quickshell.env("VOIPDIALER_BIN")
+    if (override && override.length > 0) return override
+    if (packagedBin.charAt(0) === "@")
+      return (Quickshell.env("HOME") || "") + "/.local/bin/voipdialer"
+    return packagedBin
+  }
+
+  // Dialer state, mirrored from `state` lines.
+  property bool registered: false
+  property string callState: "idle"
+  property string peer: ""
+  property int duration: 0
+  property bool muted: false
+  property bool held: false
+  property bool recording: false
+  property int unread: 0
+  property bool incoming: false
+  property string caller: ""
+  property string number: ""
+  property string notice: ""
+  property string account: ""
+  property string domain: ""
+
+  // Panel placement, in screen pixels. Saved to the state file when a drag
+  // ends, loaded back on start so the panel reappears where it was left.
+  property int panelX: 24
+  property int panelY: 24
+  property bool panelPositionLoaded: false
+  readonly property string stateHome: (Quickshell.env("XDG_STATE_HOME") || "")
+    || ((Quickshell.env("HOME") || "") + "/.local/state")
+
+  // Panel state.
+  property string tab: "dial"
+  property string search: ""
+  property var contactsList: []
+  property var threads: []
+  property var history: []
+  property string openPeer: ""
+  property var threadItems: []
+  property string draft: ""
+  // New-conversation composer: the thread list only shows peers that already
+  // have messages, so this is how a number with none gets its first one.
+  property bool composing: false
+  property string composePeer: ""
+  property int restarts: 0
+  // Set once the user closed the panel, so the dialer exiting is not treated
+  // as a crash to recover from.
+  property bool quitting: false
+  // Messages handed to the dialer but not yet answered by the server.
+  property var pendingSms: []
+  property bool syncing: false
+  property bool summarising: false
+  property string summaryText: ""
+
+  readonly property bool inCall: callState === "active"
+  readonly property bool dialing: callState === "dialing" || callState === "ringing_out"
+  readonly property bool busy: callState !== "idle"
+
+  // Setup tab. The dialer owns the config file, so the panel asks it for the
+  // settings as one object of dotted keys and sends the edited object back;
+  // nothing here parses or writes TOML.
+  property var settingsValues: ({})
+  property int settingsGeneration: 0
+  property bool settingsLoaded: false
+  property string configPath: ""
+  // Audio nodes `pactl` knows about, sent with the settings object. Empty when
+  // there is no sound server, in which case the device fields stay typable.
+  property var captureDevices: []
+  property var playbackDevices: []
+  // Set while a save restarts the dialer on purpose, so that restart is not
+  // reported as a crash.
+  property bool reloading: false
+
+  // The Setup tab's rows, in order. `section` starts a group; every other row
+  // is one setting with a `kind`: text, number, bool or choice. A `devices`
+  // field (capture/playback) adds the detected-device picker under the field.
+  readonly property var settingRows: [
+    { section: "Server" },
+    { key: "server.host", label: "Host", kind: "text" },
+    { key: "server.port", label: "Port", kind: "number" },
+    { key: "server.transport", label: "Transport", kind: "choice", choices: ["udp", "tcp", "tls"] },
+    { key: "server.register", label: "Register", kind: "bool" },
+    { key: "server.tls_verify", label: "Verify TLS", kind: "bool" },
+    { key: "server.outbound_proxy", label: "Outbound proxy", kind: "text" },
+    { key: "server.local_ip", label: "Local IP", kind: "text" },
+    { key: "server.local_port", label: "Local port", kind: "number" },
+    { key: "server.expiry", label: "Expiry (s)", kind: "number" },
+    { key: "server.keepalive_secs", label: "Keepalive (s)", kind: "number" },
+    { section: "Account" },
+    { key: "account.username", label: "Username", kind: "text" },
+    { key: "account.auth_id", label: "Auth ID", kind: "text" },
+    { key: "account.password", label: "Password", kind: "text", secret: true },
+    { key: "account.display_name", label: "Display name", kind: "text" },
+    { key: "account.number", label: "Number", kind: "text" },
+    { section: "Audio" },
+    { key: "audio.enabled", label: "Audio", kind: "bool" },
+    { key: "audio.capture", label: "Microphone", kind: "bool" },
+    { key: "audio.playback", label: "Speaker", kind: "bool" },
+    { key: "audio.codec", label: "Codec", kind: "choice", choices: ["ulaw", "alaw", "g722", "opus"] },
+    { key: "audio.capture_device", label: "Input device", kind: "text", devices: "capture" },
+    { key: "audio.playback_device", label: "Output device", kind: "text", devices: "playback" },
+    { key: "audio.record", label: "Record calls", kind: "bool" },
+    { key: "audio.srtp", label: "SRTP", kind: "bool" },
+    { section: "Video" },
+    { key: "video.enabled", label: "Video calls", kind: "bool" },
+    { key: "video.source", label: "Source", kind: "choice", choices: ["testsrc", "v4l2", "x11grab", "pipewire"] },
+    { key: "video.device", label: "Camera", kind: "text" },
+    { key: "video.width", label: "Width", kind: "number" },
+    { key: "video.height", label: "Height", kind: "number" },
+    { key: "video.fps", label: "FPS", kind: "number" },
+    { key: "video.display", label: "Show remote video", kind: "bool" },
+    { section: "AI" },
+    { key: "ai.enabled", label: "AI", kind: "bool" },
+    { key: "ai.base_url", label: "API base URL", kind: "text" },
+    { key: "ai.api_key", label: "API key", kind: "text", secret: true },
+    { key: "ai.model", label: "Model", kind: "text" },
+    { key: "ai.transcribe_model", label: "Transcribe model", kind: "text" },
+    { key: "ai.language", label: "Language", kind: "text" },
+    { key: "ai.max_tokens", label: "Max tokens", kind: "number" },
+    { key: "ai.auto_summarize", label: "Summarise calls", kind: "bool" },
+    { section: "Dialling" },
+    { key: "dial.auto_answer", label: "Auto answer", kind: "bool" },
+    { key: "dial.ring_timeout_secs", label: "Ring timeout (s)", kind: "number" },
+    { key: "dial.strip_prefix", label: "Strip prefix", kind: "text" },
+    { key: "dial.dial_prefix", label: "Dial prefix", kind: "text" },
+    { section: "Contacts" },
+    { key: "contacts.url", label: "Phone book URL", kind: "text" },
+    { key: "contacts.tls_verify", label: "Verify TLS", kind: "bool" },
+    { section: "Storage" },
+    { key: "storage.dir", label: "Data directory", kind: "text" }
+  ]
+
+  readonly property var shownContacts: {
+    var q = search.toLowerCase()
+    if (q.length === 0) return contactsList
+    return contactsList.filter(function (c) {
+      return c.name.toLowerCase().indexOf(q) >= 0 || c.number.toLowerCase().indexOf(q) >= 0
+    })
+  }
+
+  function send(cmd) {
+    if (proc.running) proc.write(cmd + "\n")
+  }
+
+  function settingValue(key) {
+    var value = settingsValues[key]
+    return value === undefined || value === null ? "" : String(value)
+  }
+
+  // "system default" first, then whatever the sound server reported.
+  function deviceChoices(kind) {
+    return [{ name: "", description: "system default" }].concat(
+      kind === "playback" ? playbackDevices : captureDevices)
+  }
+
+  // The map is replaced rather than mutated so a row's bindings notice.
+  function setSetting(key, value) {
+    var next = {}
+    for (var k in settingsValues) next[k] = settingsValues[k]
+    next[key] = value
+    settingsValues = next
+  }
+
+  function toggleSetting(key) {
+    setSetting(key, settingValue(key) === "true" ? "false" : "true")
+  }
+
+  function cycleSetting(key, choices) {
+    var index = choices.indexOf(settingValue(key))
+    setSetting(key, choices[(index + 1) % choices.length])
+  }
+
+  function saveSettings() {
+    if (!settingsLoaded) return
+    send("save-settings " + JSON.stringify(settingsValues))
+    notice = "saving settings..."
+  }
+
+  function quitPanel() {
+    if (quitting) return
+    quitting = true
+    // Ask the dialer to hang up and unregister before the shell goes away.
+    send("quit")
+    quitTimer.restart()
+  }
+
+  function refresh() {
+    send("contacts")
+    send("threads")
+    send("history")
+  }
+
+  function switchTab(next) {
+    tab = next
+    if (next === "setup") send("settings")
+    else if (next !== "dial") refresh()
+  }
+
+  function press(key) {
+    if (inCall) send("dtmf " + key)
+    else number += key
+  }
+
+  function backspace() {
+    if (number.length > 0) number = number.slice(0, -1)
+  }
+
+  function dial() {
+    if (number.length === 0) return
+    notice = ""
+    send("call " + number)
+  }
+
+  function hangup() {
+    send("hangup")
+  }
+
+  function openThread(p) {
+    openPeer = p
+    composing = false
+    composePeer = ""
+    threadItems = []
+    summaryText = ""
+    summarising = false
+    pendingSms = []
+    send("thread " + p)
+  }
+
+  function startCompose() {
+    composePeer = ""
+    composing = true
+  }
+
+  // What was typed becomes a peer. An exact contact name (or number) resolves
+  // to the number messages are stored under, so a thread started by name does
+  // not end up under a different key than the reply does.
+  function resolveComposed(p) {
+    var q = p.trim().toLowerCase()
+    for (var i = 0; i < contactsList.length; i++) {
+      var c = contactsList[i]
+      if (String(c.name).toLowerCase() === q || String(c.number) === p.trim())
+        return String(c.number)
+    }
+    return p.trim()
+  }
+
+  function openComposed() {
+    if (composePeer.trim().length === 0) return
+    openThread(resolveComposed(composePeer))
+  }
+
+  function sendSms() {
+    if (openPeer.length === 0 || draft.length === 0) return
+    pendingSms = pendingSms.concat([{ text: draft }])
+    send("sms " + openPeer + " " + draft)
+    draft = ""
+    bubbleList.positionViewAtEnd()
+  }
+
+  function dropPending(text) {
+    pendingSms = pendingSms.filter(function (p) { return p.text !== text })
+  }
+
+  function requestSummary() {
+    if (openPeer.length === 0 || summarising) return
+    summarising = true
+    notice = "summarising " + openPeer + "..."
+    send("summary " + openPeer)
+  }
+
+  function clock(seconds) {
+    var m = Math.floor(seconds / 60)
+    var s = seconds % 60
+    return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return ""
+    return Qt.formatTime(new Date(ms), "hh:mm")
+  }
+
+  function fmtDay(ms) {
+    if (!ms) return ""
+    var d = new Date(ms)
+    var today = new Date()
+    if (d.toDateString() === today.toDateString()) return Qt.formatTime(d, "hh:mm")
+    return Qt.formatDate(d, "MMM d") + " " + Qt.formatTime(d, "hh:mm")
+  }
+
+  function fmtDuration(seconds) {
+    if (!seconds) return ""
+    return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s"
+  }
+
+  // The card never leaves the screen, whichever monitor it was last left on.
+  function clampPanelX(value) {
+    return Math.max(0, Math.min(Math.max(0, window.width - card.width),
+      Math.round(Number(value) || 0)))
+  }
+
+  function clampPanelY(value) {
+    return Math.max(0, Math.min(Math.max(0, window.height - card.height),
+      Math.round(Number(value) || 0)))
+  }
+
+  function loadPanelPosition(raw) {
+    if (panelPositionLoaded) return
+    panelPositionLoaded = true
+    var saved
+    try {
+      saved = JSON.parse(raw)
+    } catch (e) {
+      return // first run, or a file someone else mangled: stay in the corner
+    }
+    // Not clamped here: the saved spot may come from a larger monitor, and
+    // the window has no size yet for the clamp to work with. The card clamps
+    // itself when it lays out.
+    if (typeof saved.x === "number") panelX = Math.round(saved.x)
+    if (typeof saved.y === "number") panelY = Math.round(saved.y)
+  }
+
+  function savePanelPosition() {
+    if (!panelPositionLoaded) return
+    panelPositionFile.setText(JSON.stringify({ x: panelX, y: panelY }) + "\n")
+  }
+
+  // panelX/panelY are the truth for where the card sits; a drag writes them
+  // and the card follows through its binding.
+  function commitPanelPosition() {
+    savePanelPosition()
+  }
+
+  function handleLine(line) {
+    var raw = String(line).trim()
+    if (raw.length === 0) return
+
+    var msg
+    try {
+      msg = JSON.parse(raw)
+    } catch (e) {
+      console.log("voipdialer: unparsed line:", raw)
+      return
+    }
+
+    if (msg.type === "state") {
+      var previous = callState
+      registered = !!msg.registered
+      callState = String(msg.state || "idle")
+      peer = String(msg.peer || "")
+      duration = Number(msg.duration || 0)
+      muted = !!msg.muted
+      held = !!msg.held
+      recording = !!msg.recording
+      unread = Number(msg.unread || 0)
+      if (incoming && callState !== "ringing_in") incoming = false
+      // A finished call changes the history and the recordings list.
+      if (previous !== "idle" && callState === "idle") refresh()
+      return
+    }
+    if (msg.type === "settings") {
+      settingsValues = msg.settings || {}
+      configPath = String(msg.path || "")
+      captureDevices = msg.capture_devices || []
+      playbackDevices = msg.playback_devices || []
+      settingsLoaded = true
+      settingsGeneration += 1
+      return
+    }
+    if (msg.type === "contacts") {
+      contactsList = msg.items || []
+      return
+    }
+    if (msg.type === "threads") {
+      threads = msg.items || []
+      return
+    }
+    if (msg.type === "history") {
+      history = msg.items || []
+      return
+    }
+    if (msg.type === "thread") {
+      threadItems = msg.items || []
+      if (openPeer.length === 0) openPeer = String(msg.peer || "")
+      // Anything the dialer already stored is no longer pending.
+      if (String(msg.peer) === openPeer) {
+        var stored = {}
+        for (var i = 0; i < threadItems.length; i++)
+          if (threadItems[i].dir === "out") stored[threadItems[i].text] = true
+        pendingSms = pendingSms.filter(function (p) { return !stored[p.text] })
+      }
+      return
+    }
+    if (msg.type === "sms") return
+    if (msg.type === "sync") {
+      if (msg.state === "started") {
+        syncing = true
+        notice = "syncing contacts..."
+      } else {
+        syncing = false
+        if (msg.state === "done") {
+          notice = "contacts updated (" + Number(msg.count || 0) + ")"
+          send("contacts")
+        } else {
+          notice = "sync failed: " + String(msg.message || "?")
+        }
+      }
+      return
+    }
+    if (msg.type === "summary") {
+      summarising = false
+      if (msg.state === "done") {
+        summaryText = String(msg.text || "")
+        notice = ""
+      } else if (msg.state === "started") {
+        summarising = true
+      } else {
+        summaryText = ""
+        notice = "summary failed: " + String(msg.message || "?")
+      }
+      return
+    }
+    if (msg.type !== "event") return
+
+    switch (msg.event) {
+    case "ready":
+      account = String(msg.account || "")
+      domain = String(msg.domain || "")
+      notice = ""
+      reloading = false
+      send("settings")
+      refresh()
+      break
+    case "settings_applied":
+      // The dialer rebuilt its endpoint from the saved file and is still
+      // running, so the panel only refreshes what it shows.
+      reloading = false
+      account = String(msg.account || "")
+      domain = String(msg.domain || "")
+      notice = "settings applied"
+      send("settings")
+      refresh()
+      break
+    case "settings_saved":
+      // Only sent when the new values could not be opened in place: the
+      // dialer exits and the panel starts it again with the saved file.
+      reloading = true
+      notice = "settings saved - restarting the dialer"
+      break
+    case "incoming_call":
+      caller = String(msg.display || msg.from || "unknown")
+      incoming = true
+      notice = ""
+      break
+    case "message":
+      notice = String(msg.from) + ": " + String(msg.text)
+      refresh()
+      if (openPeer === String(msg.from)) send("thread " + openPeer)
+      break
+    case "message_sent":
+      dropPending(String(msg.text || ""))
+      notice = "sent to " + String(msg.peer)
+      refresh()
+      if (openPeer === String(msg.peer)) send("thread " + openPeer)
+      break
+    case "message_failed":
+      dropPending(String(msg.text || ""))
+      notice = "not sent: " + String(msg.message || "?")
+      break
+    case "busy":
+      notice = "line busy - " + String(msg.from) + " is calling"
+      break
+    case "remote_hangup":
+      notice = "call ended by the other side"
+      break
+    case "registered":
+      notice = ""
+      break
+    case "register_failed":
+      notice = "registration failed"
+      break
+    case "error":
+      notice = String(msg.message)
+      break
+    }
+  }
+
+  Process {
+    id: proc
+    command: [root.binPath, "ipc"]
+    running: true
+    stdinEnabled: true
+    stdout: SplitParser {
+      onRead: line => root.handleLine(line)
+    }
+    stderr: SplitParser {
+      onRead: line => console.log("[voipdialer]", line)
+    }
+    onRunningChanged: {
+      if (running) {
+        root.refresh()
+        // A dialer that stays up refills the restart budget; one that dies
+        // straight away does not, so a crash loop still runs out of tries.
+        healthyTimer.restart()
+        return
+      }
+      healthyTimer.stop()
+      root.registered = false
+      root.callState = "idle"
+      root.incoming = false
+      if (root.quitting) return
+      if (root.reloading) {
+        // A save restarted the dialer on purpose: reboot it right away
+        // without spending the crash budget or showing a warning. The flag is
+        // cleared here, so a restart that fails afterwards is treated as a
+        // real crash.
+        root.reloading = false
+        root.restarts = 0
+        restartTimer.restart()
+        return
+      }
+      // Restart a dialer that died; stop after five consecutive tries so a
+      // crash loop, a missing binary or `kill` on the child cannot spin
+      // forever.
+      root.restarts += 1
+      if (root.restarts <= 5) {
+        root.notice = "dialer stopped - restarting"
+        restartTimer.restart()
+      } else {
+        root.notice = "dialer keeps exiting - gave up (" + root.binPath + ")"
+      }
+    }
+  }
+
+  // The launcher exports its own pid; when it disappears the panel has no
+  // parent left to close it (SIGKILL cannot be forwarded), so it exits itself.
+  // A shell loop compares the launcher's executable every 5 s instead of a
+  // QML timer, so nothing runs while it is alive; it only starts when the
+  // panel was opened by `voipdialer gui`.
+  Process {
+    id: launcherWatch
+    readonly property string launcher: Quickshell.env("VOIPDIALER_LAUNCHER_PID") || ""
+    running: launcher.length > 0
+    command: ["sh", "-c",
+      "want=$(basename \"$VOIPDIALER_BIN\")\n" +
+      "while [ \"$(basename \"$(readlink /proc/" + launcher + "/exe 2>/dev/null)\" 2>/dev/null)\" = \"$want\" ]; do sleep 5; done\n" +
+      "echo gone"]
+    stdout: SplitParser {
+      onRead: line => {
+        if (String(line).trim() === "gone" && !root.quitting) {
+          root.notice = "launcher exited - closing the panel"
+          root.quitPanel()
+        }
+      }
+    }
+  }
+
+  Timer {
+    id: restartTimer
+    interval: 1500
+    repeat: false
+    onTriggered: {
+      if (!proc.running) proc.running = true
+    }
+  }
+
+  Timer {
+    id: healthyTimer
+    interval: 10000
+    repeat: false
+    onTriggered: root.restarts = 0
+  }
+
+  Timer {
+    id: quitTimer
+    interval: 200
+    repeat: false
+    onTriggered: Qt.quit()
+  }
+
+  // Where the panel was left last time. The directory is made first because
+  // FileView only writes into one that already exists.
+  FileView {
+    id: panelPositionFile
+    path: root.stateHome + "/voipdialer/panel.json"
+    atomicWrites: true
+    printErrors: false
+    onLoaded: root.loadPanelPosition(text())
+    onLoadFailed: root.panelPositionLoaded = true
+  }
+
+  Process {
+    id: stateDirProcess
+    command: ["mkdir", "-p", root.stateHome + "/voipdialer"]
+    onExited: panelPositionFile.reload()
+  }
+
+  Component.onCompleted: stateDirProcess.running = true
+
+  // The panel is a layer-shell surface, and wlr-layer-shell has no move
+  // request: a surface's place is its anchors plus margins, and margin writes
+  // are double-buffered with no "applied" signal, so dragging one while
+  // reading item-local pointer coordinates fights its own pending writes and
+  // the panel orbits the cursor. This surface is therefore full-screen and
+  // never moves; the card inside it is an ordinary Item, dragged in Qt's own
+  // scene coordinates, and `mask` keeps everything but the card click-through.
+  PanelWindow {
+    id: window
+    anchors {
+      top: true
+      left: true
+      right: true
+      bottom: true
+    }
+    color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
+    focusable: true
+    mask: Region {
+      x: card.x
+      y: card.y
+      width: card.width
+      height: card.height
+    }
+
+    Rectangle {
+      id: card
+      x: Math.max(0, Math.min(window.width - width, root.panelX))
+      y: Math.max(0, Math.min(window.height - height, root.panelY))
+      width: 380
+      height: 600
+      radius: 18
+      color: root.bg
+      border.width: 1
+      border.color: "#22ffffff"
+
+      // Drag the panel by any bare patch of the card: press, move, release.
+      // Controls above it keep their own presses. The card moves inside a
+      // surface that never moves, so the pointer offset taken at press time
+      // stays true for the whole gesture: Wayland reports item-local
+      // coordinates against the transform it had when the grab began, so the
+      // frame origin is snapshotted on press and never re-read.
+      MouseArea {
+        id: cardDrag
+        anchors.fill: parent
+        cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+
+        property real originX: 0
+        property real originY: 0
+        property real grabX: 0
+        property real grabY: 0
+
+        onPressed: mouse => {
+          originX = card.x
+          originY = card.y
+          grabX = mouse.x
+          grabY = mouse.y
+        }
+
+        onPositionChanged: mouse => {
+          if (!pressed) return
+          root.panelX = root.clampPanelX(originX + mouse.x - grabX)
+          root.panelY = root.clampPanelY(originY + mouse.y - grabY)
+        }
+
+        onReleased: root.commitPanelPosition()
+      }
+
+      Item {
+        id: panel
+        anchors.fill: parent
+        anchors.margins: 18
+        focus: true
+
+        // Keyboard: digits dial, Enter calls, Escape closes a thread, Ctrl+Q
+        // closes the panel. Fields that have focus handle their own keys
+        // first.
+        Keys.onPressed: event => {
+          if ((event.key === Qt.Key_Q || event.key === Qt.Key_W) &&
+              (event.modifiers & Qt.ControlModifier)) {
+            root.quitPanel()
+            event.accepted = true
+            return
+          }
+          if (event.key === Qt.Key_Escape) {
+            if (root.tab === "messages" && root.openPeer.length > 0) {
+              root.openPeer = ""
+              event.accepted = true
+            }
+            return
+          }
+          if (root.tab !== "dial" || root.inCall) return
+          if (event.key === Qt.Key_Backspace) {
+            root.backspace()
+            event.accepted = true
+          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            root.dial()
+            event.accepted = true
+          } else if (event.text.length === 1 && "0123456789*#".indexOf(event.text) >= 0) {
+            root.press(event.text)
+            event.accepted = true
+          }
+        }
+
+        ColumnLayout {
+          anchors.fill: parent
+          spacing: 10
+
+          // Header: connection dot, title, account.
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Rectangle {
+              width: 8
+              height: 8
+              radius: 4
+              color: root.registered ? root.green : root.red
+            }
+
+            Text {
+              text: "voipdialer"
+              color: root.text
+              font.pixelSize: 13
+              font.weight: Font.DemiBold
+            }
+
+            Item {
+              Layout.fillWidth: true
+              Layout.preferredHeight: 1
+            }
+
+            Text {
+              text: root.registered ? (root.account || "registered") : "offline"
+              color: root.registered ? root.subtext : root.red
+              font.pixelSize: 11
+            }
+
+            // Close: hands the dialer a `quit`, then exits this shell, which is
+            // what makes the panel (and `voipdialer gui`) actually go away.
+            Text {
+              text: "×"
+              color: root.subtext
+              font.pixelSize: 15
+
+              MouseArea {
+                anchors.fill: parent
+                anchors.margins: -6
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.quitPanel()
+              }
+            }
+          }
+
+          // Tabs.
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+
+            Repeater {
+              model: [
+                { key: "dial", label: "Dial" },
+                { key: "contacts", label: "Contacts" },
+                { key: "messages", label: "Msgs" + (root.unread > 0 ? " " + root.unread : "") },
+                { key: "calls", label: "Calls" },
+                { key: "setup", label: "Setup" }
+              ]
+
+              Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 28
+                radius: 9
+                color: root.tab === modelData.key ? root.surface : "transparent"
+                border.width: 1
+                border.color: root.tab === modelData.key ? "#00000000" : "#2a2a3e"
+
+                Text {
+                  anchors.centerIn: parent
+                  text: modelData.label
+                  color: root.tab === modelData.key ? root.text : root.subtext
+                  font.pixelSize: 11
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  onClicked: root.switchTab(modelData.key)
+                }
+              }
+            }
+          }
+
+          Text {
+            Layout.fillWidth: true
+            visible: root.notice.length > 0
+            text: root.notice
+            color: root.accent
+            font.pixelSize: 11
+            elide: Text.ElideRight
+          }
+
+          Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            // --- dial ------------------------------------------------------
+            ColumnLayout {
+              anchors.fill: parent
+              spacing: 10
+              visible: !root.incoming && root.tab === "dial"
+
+              Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 46
+                radius: 12
+                color: root.inset
+                border.width: 1
+                border.color: "#2a2a3e"
+
+                TextInput {
+                  id: numberInput
+                  anchors.fill: parent
+                  anchors.leftMargin: 12
+                  anchors.rightMargin: 12
+                  verticalAlignment: TextInput.AlignVCenter
+                  horizontalAlignment: TextInput.AlignHCenter
+                  text: root.number
+                  color: root.text
+                  font.pixelSize: 24
+                  font.family: "monospace"
+                  font.letterSpacing: 1
+                  selectByMouse: true
+                  onTextChanged: if (root.number !== text) root.number = text
+                  onAccepted: root.dial()
+                  Keys.onEscapePressed: root.number = ""
+
+                  Connections {
+                    target: root
+                    function onNumberChanged() {
+                      if (numberInput.text !== root.number) numberInput.text = root.number
+                    }
+                  }
+                }
+
+                Text {
+                  anchors.centerIn: parent
+                  visible: root.number.length === 0
+                  text: "enter a number"
+                  color: root.subtext
+                  font.pixelSize: 22
+                  font.family: "monospace"
+                }
+              }
+
+              Grid {
+                Layout.alignment: Qt.AlignHCenter
+                columns: 3
+                rowSpacing: 8
+                columnSpacing: 8
+
+                Repeater {
+                  model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]
+
+                  Rectangle {
+                    width: 104
+                    height: 46
+                    radius: 12
+                    color: mouse.pressed ? root.surfaceHover : root.surface
+
+                    Text {
+                      anchors.centerIn: parent
+                      text: modelData
+                      color: root.text
+                      font.pixelSize: 19
+                      font.family: "monospace"
+                    }
+
+                    MouseArea {
+                      id: mouse
+                      anchors.fill: parent
+                      onClicked: root.press(modelData)
+                    }
+                  }
+                }
+              }
+
+              // Hold and recording, only while a call is up.
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: root.inCall
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 38
+                  radius: 11
+                  color: root.held ? root.accent : root.surface
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.held ? "resume" : "hold"
+                    color: root.held ? "#1e1e2e" : root.text
+                    font.pixelSize: 12
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: root.send("hold")
+                  }
+                }
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 38
+                  radius: 11
+                  color: root.recording ? root.red : root.surface
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.recording ? "stop rec" : "record"
+                    color: root.recording ? "#1e1e2e" : root.text
+                    font.pixelSize: 12
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: root.send("record")
+                  }
+                }
+              }
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                // Backspace (idle) or mute (in call).
+                Rectangle {
+                  Layout.preferredWidth: 62
+                  Layout.preferredHeight: 44
+                  radius: 12
+                  color: root.muted && root.inCall ? root.accent : root.surface
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.inCall ? (root.muted ? "unmute" : "mute") : "del"
+                    color: root.muted && root.inCall ? "#1e1e2e" : root.text
+                    font.pixelSize: 12
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: {
+                      if (root.inCall) root.send("mute")
+                      else root.backspace()
+                    }
+                  }
+                }
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 44
+                  radius: 12
+                  color: root.busy ? root.red : (root.number.length > 0 ? root.green : root.surface)
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.busy ? "end call" : "call"
+                    color: "#1e1e2e"
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: root.busy ? root.hangup() : root.dial()
+                  }
+                }
+              }
+
+              Item {
+                Layout.fillHeight: true
+              }
+            }
+
+            // --- contacts --------------------------------------------------
+            ColumnLayout {
+              anchors.fill: parent
+              spacing: 8
+              visible: !root.incoming && root.tab === "contacts"
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+              Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 38
+                radius: 11
+                color: root.inset
+                border.width: 1
+                border.color: "#2a2a3e"
+
+                TextInput {
+                  id: searchInput
+                  anchors.fill: parent
+                  anchors.leftMargin: 10
+                  anchors.rightMargin: 10
+                  verticalAlignment: TextInput.AlignVCenter
+                  color: root.text
+                  font.pixelSize: 13
+                  onTextChanged: root.search = text
+                }
+
+                Text {
+                  anchors.left: parent.left
+                  anchors.leftMargin: 10
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: root.search.length === 0
+                  text: "search contacts"
+                  color: root.subtext
+                  font.pixelSize: 13
+                }
+              }
+
+                // Downloads contacts.url in the dialer, off the UI thread.
+                Rectangle {
+                  Layout.preferredWidth: 52
+                  Layout.preferredHeight: 38
+                  radius: 11
+                  color: root.syncing ? root.accent : root.surface
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.syncing ? "..." : "sync"
+                    color: root.syncing ? "#1e1e2e" : root.text
+                    font.pixelSize: 12
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: if (!root.syncing) root.send("sync")
+                  }
+                }
+              }
+
+              ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 4
+                model: root.shownContacts
+
+                delegate: Rectangle {
+                  width: ListView.view.width
+                  height: 46
+                  radius: 10
+                  color: contactMouse.pressed ? root.surfaceHover : "transparent"
+
+                  RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 8
+                    spacing: 8
+
+                    Text {
+                      Layout.fillWidth: true
+                      text: modelData.name
+                      color: root.text
+                      font.pixelSize: 13
+                      elide: Text.ElideRight
+                    }
+
+                    Text {
+                      text: modelData.number
+                      color: root.subtext
+                      font.pixelSize: 12
+                      font.family: "monospace"
+                    }
+                  }
+
+                  MouseArea {
+                    id: contactMouse
+                    anchors.fill: parent
+                    onClicked: {
+                      root.number = modelData.number
+                      root.switchTab("dial")
+                    }
+                  }
+                }
+              }
+
+              Text {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                visible: root.contactsList.length === 0
+                text: "no contacts cached - run 'voipdialer contacts sync'"
+                color: root.subtext
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+              }
+            }
+
+            // --- messages --------------------------------------------------
+            Item {
+              anchors.fill: parent
+              visible: !root.incoming && root.tab === "messages"
+
+              // New conversation. Collapsed it is one wide "+ new message"
+              // button; open it asks for a number or contact name and opens
+              // (or starts) that thread.
+              RowLayout {
+                id: composeRow
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: 34
+                spacing: 6
+                visible: root.openPeer.length === 0
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 34
+                  visible: root.composing
+                  radius: 10
+                  color: root.inset
+                  border.width: 1
+                  border.color: composeInput.activeFocus ? root.accent : "#2a2a3e"
+
+                  TextInput {
+                    id: composeInput
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    verticalAlignment: TextInput.AlignVCenter
+                    color: root.text
+                    font.pixelSize: 12
+                    font.family: "monospace"
+                    onTextChanged: root.composePeer = text
+                    onAccepted: root.openComposed()
+                    onVisibleChanged: if (visible) forceActiveFocus()
+                    Keys.onEscapePressed: root.composing = false
+                  }
+
+                  Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: root.composePeer.length === 0
+                    text: "number or contact"
+                    color: root.subtext
+                    font.pixelSize: 12
+                  }
+                }
+
+                Rectangle {
+                  Layout.fillWidth: !root.composing
+                  Layout.preferredWidth: root.composing ? 50 : -1
+                  Layout.preferredHeight: 34
+                  radius: 10
+                  color: newMouse.pressed ? root.surfaceHover : root.surface
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.composing ? "open" : "+ new message"
+                    color: root.text
+                    font.pixelSize: 11
+                  }
+
+                  MouseArea {
+                    id: newMouse
+                    anchors.fill: parent
+                    onClicked: root.composing ? root.openComposed() : root.startCompose()
+                  }
+                }
+              }
+
+              // Conversation list.
+              ListView {
+                anchors.top: composeRow.bottom
+                anchors.topMargin: 8
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                visible: root.openPeer.length === 0
+                clip: true
+                spacing: 4
+                model: root.threads
+
+                delegate: Rectangle {
+                  width: ListView.view.width
+                  height: 56
+                  radius: 10
+                  color: threadMouse.pressed ? root.surfaceHover : root.surface
+
+                  ColumnLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    anchors.topMargin: 8
+                    anchors.bottomMargin: 8
+                    spacing: 2
+
+                    RowLayout {
+                      Layout.fillWidth: true
+                      spacing: 6
+
+                      Text {
+                        Layout.fillWidth: true
+                        text: modelData.peer
+                        color: root.text
+                        font.pixelSize: 13
+                        font.family: "monospace"
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        visible: modelData.unread > 0
+                        text: modelData.unread + " new"
+                        color: root.accent
+                        font.pixelSize: 10
+                      }
+
+                      Text {
+                        text: root.fmtDay(modelData.at)
+                        color: root.subtext
+                        font.pixelSize: 10
+                        font.family: "monospace"
+                      }
+                    }
+
+                    Text {
+                      Layout.fillWidth: true
+                      text: modelData.last
+                      color: root.subtext
+                      font.pixelSize: 11
+                      elide: Text.ElideRight
+                    }
+                  }
+
+                  MouseArea {
+                    id: threadMouse
+                    anchors.fill: parent
+                    onClicked: root.openThread(modelData.peer)
+                  }
+                }
+              }
+
+              Text {
+                anchors.centerIn: parent
+                visible: root.openPeer.length === 0 && root.threads.length === 0
+                text: "no conversations yet"
+                color: root.subtext
+                font.pixelSize: 11
+              }
+
+              // One conversation.
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: 8
+                visible: root.openPeer.length > 0
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: 8
+
+                  Rectangle {
+                    Layout.preferredWidth: 26
+                    Layout.preferredHeight: 26
+                    radius: 8
+                    color: backMouse.pressed ? root.surfaceHover : root.surface
+
+                    Text {
+                      anchors.centerIn: parent
+                      text: "<"
+                      color: root.text
+                      font.pixelSize: 13
+                    }
+
+                    MouseArea {
+                      id: backMouse
+                      anchors.fill: parent
+                      onClicked: root.openPeer = ""
+                    }
+                  }
+
+                  Text {
+                    Layout.fillWidth: true
+                    text: root.openPeer
+                    color: root.text
+                    font.pixelSize: 13
+                    font.family: "monospace"
+                    elide: Text.ElideRight
+                  }
+
+                  // AI summary of this conversation, produced off the UI thread.
+                  Rectangle {
+                    Layout.preferredWidth: 30
+                    Layout.preferredHeight: 26
+                    radius: 8
+                    color: root.summarising ? root.accent : root.surface
+
+                    Text {
+                      anchors.centerIn: parent
+                      text: "ai"
+                      color: root.summarising ? "#1e1e2e" : root.text
+                      font.pixelSize: 11
+                    }
+
+                    MouseArea {
+                      anchors.fill: parent
+                      onClicked: root.requestSummary()
+                    }
+                  }
+
+                  Rectangle {
+                    Layout.preferredWidth: 44
+                    Layout.preferredHeight: 26
+                    radius: 8
+                    color: callMouse.pressed ? root.surfaceHover : root.surface
+
+                    Text {
+                      anchors.centerIn: parent
+                      text: "call"
+                      color: root.text
+                      font.pixelSize: 11
+                    }
+
+                    MouseArea {
+                      id: callMouse
+                      anchors.fill: parent
+                      onClicked: {
+                        root.number = root.openPeer
+                        root.switchTab("dial")
+                        root.dial()
+                      }
+                    }
+                  }
+                }
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: Math.min(140, summaryBody.implicitHeight + 16)
+                  visible: root.summaryText.length > 0
+                  radius: 10
+                  color: "#1fa6e3a1"
+                  border.width: 1
+                  border.color: "#44a6e3a1"
+
+                  Text {
+                    id: summaryBody
+                    anchors.fill: parent
+                    anchors.margins: 7
+                    text: root.summaryText
+                    color: root.text
+                    font.pixelSize: 11
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                    maximumLineCount: 6
+                    elide: Text.ElideRight
+                  }
+                }
+
+                ListView {
+                  id: bubbleList
+                  Layout.fillWidth: true
+                  Layout.fillHeight: true
+                  clip: true
+                  spacing: 6
+                  model: root.threadItems
+                  onCountChanged: positionViewAtEnd()
+
+                  // Queued messages, shown until the server answers.
+                  footer: Column {
+                    width: bubbleList.width
+                    spacing: 6
+
+                    Repeater {
+                      model: root.pendingSms
+
+                      Item {
+                        width: parent.width
+                        height: pendingBubble.height + 4
+
+                        Rectangle {
+                          id: pendingBubble
+                          width: pendingLabel.width + 16
+                          height: pendingLabel.height + 12
+                          x: parent.width - width
+                          radius: 10
+                          color: Qt.rgba(0.537, 0.706, 0.980, 0.45)
+
+                          Text {
+                            id: pendingLabel
+                            x: 8
+                            y: 6
+                            width: Math.min(implicitWidth, Math.floor(parent.parent.width * 0.76))
+                            text: modelData.text
+                            color: "#1e1e2e"
+                            font.pixelSize: 12
+                            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                          }
+                        }
+                      }
+                    }
+                  }
+                  onFooterChanged: positionViewAtEnd()
+
+                  delegate: Item {
+                    id: bubbleRow
+                    width: ListView.view.width
+                    height: bubble.height + 4
+
+                    Rectangle {
+                      id: bubble
+                      width: bubbleText.width + 16
+                      height: bubbleText.height + 12
+                      x: modelData.dir === "out" ? bubbleRow.width - width : 0
+                      radius: 10
+                      color: modelData.dir === "out" ? root.accent : root.surface
+
+                      Text {
+                        id: bubbleText
+                        x: 8
+                        y: 6
+                        width: Math.min(implicitWidth, Math.floor(bubbleRow.width * 0.76))
+                        text: modelData.text
+                        color: modelData.dir === "out" ? "#1e1e2e" : root.text
+                        font.pixelSize: 12
+                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                      }
+                    }
+                  }
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: 8
+
+                  Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 38
+                    radius: 11
+                    color: root.inset
+                    border.width: 1
+                    border.color: draftInput.activeFocus ? root.accent : "#2a2a3e"
+
+                    TextInput {
+                      id: draftInput
+                      anchors.fill: parent
+                      anchors.leftMargin: 10
+                      anchors.rightMargin: 10
+                      verticalAlignment: TextInput.AlignVCenter
+                      color: root.text
+                      font.pixelSize: 13
+                      onTextChanged: root.draft = text
+                      onAccepted: root.sendSms()
+
+                      Connections {
+                        target: root
+                        function onDraftChanged() {
+                          if (draftInput.text !== root.draft) draftInput.text = root.draft
+                        }
+                      }
+                    }
+
+                    Text {
+                      anchors.left: parent.left
+                      anchors.leftMargin: 10
+                      anchors.verticalCenter: parent.verticalCenter
+                      visible: root.draft.length === 0
+                      text: "message " + root.openPeer
+                      color: root.subtext
+                      font.pixelSize: 13
+                    }
+                  }
+
+                  Rectangle {
+                    Layout.preferredWidth: 54
+                    Layout.preferredHeight: 38
+                    radius: 11
+                    color: sendMouse.pressed ? root.surfaceHover : root.accent
+
+                    Text {
+                      anchors.centerIn: parent
+                      text: "send"
+                      color: "#1e1e2e"
+                      font.pixelSize: 12
+                      font.weight: Font.DemiBold
+                    }
+
+                    MouseArea {
+                      id: sendMouse
+                      anchors.fill: parent
+                      onClicked: root.sendSms()
+                    }
+                  }
+                }
+              }
+            }
+
+            // --- call history ----------------------------------------------
+            ListView {
+              anchors.fill: parent
+              visible: !root.incoming && root.tab === "calls"
+              clip: true
+              spacing: 4
+              model: root.history
+
+              delegate: Rectangle {
+                width: ListView.view.width
+                height: modelData.summary.length > 0 ? 62 : 46
+                radius: 10
+                color: root.surface
+
+                ColumnLayout {
+                  anchors.fill: parent
+                  anchors.leftMargin: 10
+                  anchors.rightMargin: 10
+                  anchors.topMargin: 6
+                  anchors.bottomMargin: 6
+                  spacing: 2
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Text {
+                      text: modelData.dir === "in" ? "in " : "out"
+                      color: modelData.dir === "in" ? root.green : root.subtext
+                      font.pixelSize: 10
+                      font.family: "monospace"
+                    }
+
+                    Text {
+                      Layout.fillWidth: true
+                      text: modelData.peer
+                      color: root.text
+                      font.pixelSize: 13
+                      font.family: "monospace"
+                      elide: Text.ElideRight
+                    }
+
+                    Text {
+                      text: modelData.status
+                      color: modelData.status === "answered" ? root.subtext : root.red
+                      font.pixelSize: 10
+                    }
+
+                    Text {
+                      text: root.fmtDay(modelData.at)
+                      color: root.subtext
+                      font.pixelSize: 10
+                      font.family: "monospace"
+                    }
+                  }
+
+                  Text {
+                    Layout.fillWidth: true
+                    visible: modelData.summary.length > 0
+                    text: modelData.summary
+                    color: root.subtext
+                    font.pixelSize: 10
+                    elide: Text.ElideRight
+                  }
+                }
+              }
+            }
+
+            Text {
+              anchors.centerIn: parent
+              visible: !root.incoming && root.tab === "calls" && root.history.length === 0
+              text: "no calls yet"
+              color: root.subtext
+              font.pixelSize: 11
+            }
+
+            // --- setup ------------------------------------------------------
+            //
+            // The whole working configuration. Saving rewrites the file and
+            // restarts the dialer child, so server, account and audio changes
+            // all take effect together.
+            Flickable {
+              id: setupView
+              anchors.fill: parent
+              visible: !root.incoming && root.tab === "setup"
+              clip: true
+              contentWidth: width
+              contentHeight: setupColumn.implicitHeight
+              boundsBehavior: Flickable.StopAtBounds
+
+              ColumnLayout {
+                id: setupColumn
+                width: setupView.width
+                spacing: 8
+
+                Text {
+                  Layout.fillWidth: true
+                  text: root.settingsLoaded
+                    ? "saved to " + root.configPath
+                    : "reading configuration..."
+                  color: root.subtext
+                  font.pixelSize: 10
+                  elide: Text.ElideMiddle
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  Layout.bottomMargin: 8
+                  text: "Saving rewrites the config file and reconnects with the new settings, so it ends any call in progress."
+                  color: root.subtext
+                  font.pixelSize: 10
+                  wrapMode: Text.WordWrap
+                }
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 30
+                  radius: 9
+                  color: root.accent
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: "save and reconnect"
+                    color: root.bg
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.saveSettings()
+                  }
+                }
+
+
+                Repeater {
+                  model: root.settingRows
+
+                  ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    Text {
+                      Layout.fillWidth: true
+                      visible: modelData.section !== undefined
+                      text: modelData.section || ""
+                      color: root.accent
+                      font.pixelSize: 10
+                      font.weight: Font.DemiBold
+                    }
+
+                    RowLayout {
+                      Layout.fillWidth: true
+                      visible: modelData.section === undefined
+                      spacing: 8
+
+                      Text {
+                        Layout.preferredWidth: 112
+                        text: modelData.label || ""
+                        color: root.subtext
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                      }
+
+                      // Free text and numbers.
+                      Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 24
+                        visible: modelData.kind === "text" || modelData.kind === "number"
+                        radius: 7
+                        color: root.inset
+                        border.width: 1
+                        border.color: "#2a2a3e"
+
+                        TextInput {
+                          id: setupInput
+                          anchors.fill: parent
+                          anchors.leftMargin: 8
+                          anchors.rightMargin: 8
+                          verticalAlignment: TextInput.AlignVCenter
+                          color: root.text
+                          font.pixelSize: 11
+                          selectByMouse: true
+                          echoMode: modelData.secret ? TextInput.Password : TextInput.Normal
+                          inputMethodHints: modelData.kind === "number"
+                            ? Qt.ImhDigitsOnly : Qt.ImhNone
+
+                          // Filled once from the dialer and then edited in
+                          // place: no binding back to the map, so typing never
+                          // fights a property update.
+                          property string fieldKey: modelData.key || ""
+                          Component.onCompleted: text = root.settingValue(fieldKey)
+                          Connections {
+                            target: root
+                            function onSettingsGenerationChanged() {
+                              setupInput.text = root.settingValue(setupInput.fieldKey)
+                            }
+                            // The device picker below writes the same setting;
+                            // typing already matches, so this only fires then.
+                            function onSettingsValuesChanged() {
+                              if (setupInput.text !== root.settingValue(setupInput.fieldKey))
+                                setupInput.text = root.settingValue(setupInput.fieldKey)
+                            }
+                          }
+                          onTextChanged: {
+                            if (root.settingValue(fieldKey) !== text)
+                              root.setSetting(fieldKey, text)
+                          }
+                        }
+                      }
+
+                      // on / off.
+                      Rectangle {
+                        Layout.preferredWidth: 52
+                        Layout.preferredHeight: 24
+                        visible: modelData.kind === "bool"
+                        radius: 7
+                        color: root.settingValue(modelData.key) === "true"
+                          ? root.accent : root.surface
+                        border.width: 1
+                        border.color: "#2a2a3e"
+
+                        Text {
+                          anchors.centerIn: parent
+                          text: root.settingValue(modelData.key) === "true" ? "on" : "off"
+                          color: root.settingValue(modelData.key) === "true"
+                            ? root.bg : root.subtext
+                          font.pixelSize: 10
+                        }
+
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.toggleSetting(modelData.key)
+                        }
+                      }
+
+                      // Cycle through the allowed values.
+                      Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 24
+                        visible: modelData.kind === "choice"
+                        radius: 7
+                        color: root.surface
+                        border.width: 1
+                        border.color: "#2a2a3e"
+
+                        Text {
+                          anchors.centerIn: parent
+                          text: root.settingValue(modelData.key) || "?"
+                          color: root.text
+                          font.pixelSize: 10
+                          font.family: "monospace"
+                        }
+
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.cycleSetting(modelData.key, modelData.choices)
+                        }
+                      }
+                    }
+
+                    // Detected audio nodes; clicking one fills the field.
+                    ColumnLayout {
+                      id: deviceList
+                      Layout.fillWidth: true
+                      Layout.leftMargin: 120
+                      spacing: 2
+                      visible: modelData.devices !== undefined
+
+                      readonly property string fieldKey: modelData.key || ""
+                      readonly property var options: root.deviceChoices(modelData.devices)
+
+                      Repeater {
+                        model: deviceList.options
+
+                        Rectangle {
+                          Layout.fillWidth: true
+                          Layout.preferredHeight: 21
+                          radius: 6
+                          color: root.settingValue(deviceList.fieldKey) === modelData.name
+                            ? root.accent : root.inset
+                          border.width: 1
+                          border.color: "#2a2a3e"
+
+                          Text {
+                            anchors.fill: parent
+                            anchors.leftMargin: 7
+                            anchors.rightMargin: 7
+                            verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideRight
+                            text: modelData.description || modelData.name || "system default"
+                            color: root.settingValue(deviceList.fieldKey) === modelData.name
+                              ? root.bg : root.text
+                            font.pixelSize: 10
+                          }
+
+                          MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.setSetting(deviceList.fieldKey, modelData.name)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+
+              }
+            }
+
+            // --- incoming call ---------------------------------------------
+            ColumnLayout {
+              anchors.fill: parent
+              spacing: 14
+              visible: root.incoming
+
+              Item {
+                Layout.fillHeight: true
+              }
+
+              Text {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: "incoming call"
+                color: root.subtext
+                font.pixelSize: 12
+                font.letterSpacing: 1
+              }
+
+              Text {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: root.caller
+                color: root.text
+                font.pixelSize: 26
+                font.family: "monospace"
+                elide: Text.ElideRight
+              }
+
+              Item {
+                Layout.fillHeight: true
+              }
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 46
+                  radius: 12
+                  color: root.red
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: "decline"
+                    color: "#1e1e2e"
+                    font.pixelSize: 13
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: {
+                      root.send("decline")
+                      root.incoming = false
+                    }
+                  }
+                }
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: 46
+                  radius: 12
+                  color: root.green
+
+                  Text {
+                    anchors.centerIn: parent
+                    text: "answer"
+                    color: "#1e1e2e"
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: {
+                      root.send("answer")
+                      root.incoming = false
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Footer: call detail, or plain account state.
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Text {
+              text: root.inCall
+                ? (root.peer + "  " + root.clock(root.duration)
+                   + (root.held ? "  held" : "")
+                   + (root.muted ? "  muted" : "")
+                   + (root.recording ? "  rec" : ""))
+                : (root.dialing ? "calling " + root.peer + "..." : (root.callState === "ringing_in" ? "ringing" : "ready"))
+              color: root.subtext
+              font.pixelSize: 11
+              font.family: "monospace"
+              elide: Text.ElideRight
+              Layout.fillWidth: true
+            }
+
+            Text {
+              visible: root.unread > 0
+              text: root.unread + " unread"
+              color: root.accent
+              font.pixelSize: 11
+            }
+          }
+        }
+      }
+    }
+  }
+}

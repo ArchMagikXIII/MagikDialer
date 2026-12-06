@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Minimal SIP-over-TCP/TLS server used by tests/tcp_test.sh.
+
+Handles REGISTER (with a digest challenge), OPTIONS, INVITE/ACK/BYE and
+MESSAGE, and streams a G.711 tone to the caller's RTP port.
+"""
+
+import base64
+import ctypes
+import hashlib
+import hmac
+import math
+import os
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 25060
+TLS = os.environ.get("TLS", "0") == "1"
+CERT = os.environ.get("CERT", "/tmp/voipdialer-cert.pem")
+KEY = os.environ.get("KEY", "/tmp/voipdialer-key.pem")
+MEDIA_PORT = int(os.environ.get("MEDIA_PORT", "26000"))
+LOG_PATH = os.environ.get("LOG", "/tmp/fake_sip_tcp.log")
+CODEC = os.environ.get("CODEC", "pcmu").lower()  # pcmu | opus
+SRTP = os.environ.get("SRTP", "0") == "1"
+DROP_AFTER = float(os.environ.get("DROP_AFTER", "0"))
+SRTP_LOCAL_INLINE = None
+
+_log = open(LOG_PATH, "w", buffering=1)
+
+
+def log(*args):
+    print(*args, file=_log, flush=True)
+
+
+def header(msg, name):
+    for line in msg.split(b"\r\n")[1:]:
+        if b":" in line:
+            k, v = line.split(b":", 1)
+            if k.strip().lower() == name.lower().encode():
+                return v.strip().decode(errors="replace")
+    return None
+
+
+def response(req, code, reason, body=b"", extra=()):
+    lines = [f"SIP/2.0 {code} {reason}"]
+    for h in ("Via", "From", "To", "Call-ID", "CSeq"):
+        v = header(req, h)
+        if v:
+            if h == "To" and "tag=" not in v:
+                v += ";tag=srv1"
+            lines.append(f"{h}: {v}")
+    for e in extra:
+        lines.append(e)
+    if body:
+        lines.append("Content-Type: application/sdp")
+    lines.append(f"Content-Length: {len(body)}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+_SRTP_SUITE = "AES_CM_128_HMAC_SHA1_80"
+_crypto = ctypes.CDLL("libcrypto.so.3")
+
+
+class _AesKey(ctypes.Structure):
+    _fields_ = [("rd_key", ctypes.c_uint * 60), ("rounds", ctypes.c_int)]
+
+
+def _aes_block(key, block):
+    """One AES-128 block, straight from libcrypto."""
+    ks = _AesKey()
+    if _crypto.AES_set_encrypt_key(key, 128, ctypes.byref(ks)) != 0:
+        raise RuntimeError("AES_set_encrypt_key failed")
+    out = ctypes.create_string_buffer(16)
+    _crypto.AES_encrypt(block, out, ctypes.byref(ks))
+    return out.raw
+
+
+class SrtpContext:
+    """Minimal SRTP (AES_CM_128_HMAC_SHA1_80) for the test peer."""
+
+    def __init__(self, keymat):
+        if len(keymat) != 30:
+            raise ValueError("key material must be 30 bytes")
+        master, salt = keymat[:16], keymat[16:]
+        self.key = self._prf(master, salt, 0x00, 16)
+        self.auth = self._prf(master, salt, 0x01, 20)
+        self.salt = self._prf(master, salt, 0x02, 14)
+        self.roc = 0
+        self.last_seq = None
+
+    @staticmethod
+    def _prf(master, salt, label, size):
+        x = bytearray(salt)
+        x[7] ^= label
+        block = int.from_bytes(bytes(x) + b"\x00\x00", "big")
+        out = b""
+        while len(out) < size:
+            out += _aes_block(master, (block % (1 << 128)).to_bytes(16, "big"))
+            block += 1
+        return out[:size]
+
+    def _crypt(self, ssrc, index, payload):
+        iv = (int.from_bytes(self.salt, "big") << 16) ^ (ssrc << 64) ^ (index << 16)
+        out = bytearray(payload)
+        for off in range(0, len(out), 16):
+            ks = _aes_block(self.key, (iv % (1 << 128)).to_bytes(16, "big"))
+            for i in range(min(16, len(out) - off)):
+                out[off + i] ^= ks[i]
+            iv += 1
+        return bytes(out)
+
+    def protect(self, pkt):
+        seq = int.from_bytes(pkt[2:4], "big")
+        if self.last_seq is not None and seq < self.last_seq and self.last_seq - seq > 0x8000:
+            self.roc += 1
+        self.last_seq = seq
+        body = pkt[:12] + self._crypt(int.from_bytes(pkt[8:12], "big"), (self.roc << 16) | seq, pkt[12:])
+        tag = hmac.new(self.auth, body + self.roc.to_bytes(4, "big"), hashlib.sha1).digest()[:10]
+        return body + tag
+
+    def unprotect(self, pkt):
+        if len(pkt) < 22:
+            return None
+        body, tag = pkt[:-10], pkt[-10:]
+        index = int.from_bytes(body[2:4], "big")  # no rollover in these short calls
+        want = hmac.new(self.auth, body + (index >> 16).to_bytes(4, "big"), hashlib.sha1).digest()[:10]
+        if not hmac.compare_digest(want, tag):
+            return None
+        return body[:12] + self._crypt(int.from_bytes(body[8:12], "big"), index, body[12:])
+
+
+def parse_crypto(msg):
+    """Return (suite, base64 key) from the offer's a=crypto line."""
+    for line in msg.split(b"\r\n"):
+        if line.lower().startswith(b"a=crypto:"):
+            parts = line.decode(errors="replace").split()
+            suite = parts[1] if len(parts) > 1 else ""
+            for part in parts[1:]:
+                if part.startswith("inline:"):
+                    return suite, part[len("inline:"):].split("|")[0]
+    return None, None
+
+
+def client_media(msg):
+    ip, port = None, 0
+    for line in msg.split(b"\r\n"):
+        if line.startswith(b"c=IN IP4 "):
+            ip = line.split()[-1].decode()
+        if line.startswith(b"m=audio "):
+            port = int(line.split()[1].split(b"/")[0])
+    return ip or "127.0.0.1", port
+
+
+def answer_sdp():
+    proto = "RTP/SAVP" if SRTP_LOCAL_INLINE else "RTP/AVP"
+    crypto = (
+        f"a=crypto:1 {_SRTP_SUITE} inline:{SRTP_LOCAL_INLINE}\r\n" if SRTP_LOCAL_INLINE else ""
+    )
+    if CODEC == "opus":
+        media = (
+            f"m=audio {MEDIA_PORT} {proto} 111 101\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n"
+            "a=fmtp:111 stereo=0;sprop-stereo=0;useinbandfec=1\r\n"
+            "a=rtpmap:101 telephone-event/8000\r\n" + crypto +
+            "a=sendrecv\r\n"
+        )
+    else:
+        media = (
+            f"m=audio {MEDIA_PORT} {proto} 0 101\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=rtpmap:101 telephone-event/8000\r\n" + crypto +
+            "a=sendrecv\r\n"
+        )
+    return (
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=fake\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n" + media
+    ).encode()
+
+
+def opus_tone():
+    """Encode one 20 ms 440 Hz frame with libopus (48 kHz mono)."""
+    lib = ctypes.CDLL("libopus.so.0")
+    lib.opus_encoder_create.restype = ctypes.c_void_p
+    lib.opus_encoder_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    lib.opus_encode.restype = ctypes.c_int32
+    lib.opus_encode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int16), ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int32]
+
+    err = ctypes.c_int(0)
+    enc = lib.opus_encoder_create(48000, 1, 2048, ctypes.byref(err))
+    if not enc or err.value != 0:
+        raise RuntimeError(f"opus_encoder_create failed: {err.value}")
+    pcm = (ctypes.c_int16 * 960)()
+    for i in range(960):
+        pcm[i] = int(9000 * math.sin(2 * math.pi * 440 * i / 48000))
+    out = (ctypes.c_ubyte * 4000)()
+    n = lib.opus_encode(enc, pcm, 960, out, 4000)
+    if n < 0:
+        raise RuntimeError(f"opus_encode failed: {n}")
+    return bytes(out[:n])
+
+
+def lin2ulaw(sample):
+    BIAS, CLIP = 0x84, 32635
+    sign = 0x80 if sample < 0 else 0
+    s = min(abs(sample), CLIP) + BIAS
+    exp = 7
+    mask = 0x4000
+    while exp > 0 and not (s & mask):
+        exp -= 1
+        mask >>= 1
+    mant = (s >> (exp + 3)) & 0x0F
+    return (~(sign | (exp << 4) | mant)) & 0xFF
+
+
+TONE = bytes(
+    lin2ulaw(int(9000 * math.sin(2 * 3.14159265 * 440 * i / 8000)))
+    for i in range(160)
+)
+OPUS_TONE = opus_tone() if CODEC == "opus" else b""
+
+
+class Media:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", MEDIA_PORT))
+        self.sock.settimeout(0.2)
+        self.target = None
+        self.seq = 0
+        self.ts = 0
+        self.recv_count = 0
+        self.energy = 0
+        self.streaming = False
+        self.srtp_tx = None
+        self.srtp_rx = None
+        self.running = True
+        threading.Thread(target=self._rx, daemon=True).start()
+        threading.Thread(target=self._tx, daemon=True).start()
+
+    def _rx(self):
+        while self.running:
+            try:
+                data, _ = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if self.srtp_rx is not None:
+                data = self.srtp_rx.unprotect(data)
+                if data is None:
+                    log("srtp: dropped an unauthenticated packet")
+                    continue
+            if len(data) > 12:
+                self.recv_count += 1
+                if self.recv_count == 1:
+                    log(f"first rtp pt {data[1] & 0x7f} len {len(data) - 12}")
+                payload = data[12:]
+                self.energy += sum(abs(b - 128) for b in payload)
+
+    def _tx(self):
+        payload = OPUS_TONE if CODEC == "opus" else TONE
+        pt = 111 if CODEC == "opus" else 0
+        step = 960 if CODEC == "opus" else 160
+        while self.running:
+            if self.streaming and self.target:
+                hdr = struct.pack("!BBHII", 0x80, pt, self.seq & 0xFFFF, self.ts & 0xFFFFFFFF, 0x1234)
+                data = hdr + payload
+                if self.srtp_tx is not None:
+                    data = self.srtp_tx.protect(data)
+                try:
+                    self.sock.sendto(data, self.target)
+                except OSError:
+                    pass
+                self.seq += 1
+                self.ts += step
+            time.sleep(0.02)
+
+    def stop(self):
+        self.running = False
+        self.sock.close()
+
+
+MEDIA = None
+
+
+def handle(msg, send, state):
+    first = msg.split(b"\r\n")[0].decode(errors="replace")
+    log("<-", first)
+
+    if first.startswith("SIP/2.0"):
+        return
+
+    method = first.split()[0]
+
+    if method == "REGISTER":
+        if header(msg, "Authorization") or header(msg, "Proxy-Authorization"):
+            log("digest accepted")
+            send(response(msg, 200, "OK"))
+        else:
+            send(
+                response(
+                    msg,
+                    401,
+                    "Unauthorized",
+                    extra=['WWW-Authenticate: Digest realm="test", nonce="abc123", qop="auth"'],
+                )
+            )
+    elif method == "OPTIONS":
+        send(response(msg, 200, "OK"))
+    elif method == "INVITE":
+        global SRTP_LOCAL_INLINE
+        SRTP_LOCAL_INLINE = None
+        if SRTP:
+            suite, remote_key = parse_crypto(msg)
+            if remote_key:
+                try:
+                    our = os.urandom(16) + os.urandom(14)
+                    SRTP_LOCAL_INLINE = base64.b64encode(our).decode()
+                    MEDIA.srtp_rx = SrtpContext(our)  # decrypt what the caller sends
+                    MEDIA.srtp_tx = SrtpContext(base64.b64decode(remote_key))  # encrypt to the caller
+                    log(f"srtp negotiated {suite}")
+                except Exception as exc:
+                    log("srtp error:", exc)
+                    SRTP_LOCAL_INLINE = None
+            else:
+                log("srtp: invite had no inline key")
+        send(response(msg, 100, "Trying"))
+        send(response(msg, 180, "Ringing"))
+        ip, port = client_media(msg)
+        MEDIA.target = (ip, port)
+        MEDIA.streaming = True
+        log(f"media target {ip}:{port}")
+        send(response(msg, 200, "OK", body=answer_sdp()))
+        state["in_call"] = True
+    elif method == "ACK":
+        log("ACK received")
+    elif method == "BYE":
+        MEDIA.streaming = False
+        send(response(msg, 200, "OK"))
+        state["in_call"] = False
+    elif method == "MESSAGE":
+        body = msg.split(b"\r\n\r\n", 1)[-1]
+        log("MESSAGE", body.decode(errors="replace"))
+        send(response(msg, 200, "OK"))
+    elif method == "CANCEL":
+        send(response(msg, 200, "OK"))
+    else:
+        send(response(msg, 200, "OK"))
+
+
+def serve(conn, state):
+    buf = b""
+    lock = threading.Lock()
+
+    def send(data):
+        with lock:
+            conn.sendall(data)
+
+    while True:
+        try:
+            chunk = conn.recv(4096)
+        except (ConnectionResetError, OSError):
+            return
+        if not chunk:
+            return
+        buf += chunk
+        while True:
+            end = buf.find(b"\r\n\r\n")
+            if end < 0:
+                break
+            head = buf[: end + 4]
+            length = 0
+            for line in head.split(b"\r\n"):
+                if line.lower().startswith(b"content-length:"):
+                    try:
+                        length = int(line.split(b":", 1)[1].strip() or 0)
+                    except ValueError:
+                        length = 0
+            total = end + 4 + length
+            if len(buf) < total:
+                break
+            msg, buf = buf[:total], buf[total:]
+            if msg.strip(b"\r\n"):
+                try:
+                    handle(msg, send, state)
+                except Exception as exc:  # keep the server alive
+                    log("error:", exc)
+
+
+def main():
+    global MEDIA
+    MEDIA = Media()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", PORT))
+    srv.listen(4)
+
+    if TLS:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(CERT, KEY)
+        srv = ctx.wrap_socket(srv, server_side=True)
+
+    log(f"listening on {PORT} tls={TLS}")
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            break
+        log("TLS handshake ok" if TLS else "TCP connected")
+        if DROP_AFTER > 0:
+            def dropper(c=conn, delay=DROP_AFTER):
+                time.sleep(delay)
+                log(f"dropping connection after {delay}s")
+                try:
+                    c.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            threading.Thread(target=dropper, daemon=True).start()
+        try:
+            serve(conn, {})
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        log("connection closed", "rtp received:", MEDIA.recv_count)
+
+
+if __name__ == "__main__":
+    main()

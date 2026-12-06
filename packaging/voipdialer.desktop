@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=VoIP Dialer
+GenericName=SIP Softphone
+Comment=Call, text and read AI call summaries over SIP
+Exec=@EXEC@ gui
+Icon=voipdialer
+Terminal=false
+Categories=Network;Telephony;
+Keywords=sip;voip;phone;dialer;call;softphone;panel;quickshell;
+StartupNotify=true

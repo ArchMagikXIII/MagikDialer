@@ -1,0 +1,2405 @@
+//! Command line interface and interactive shell.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const config = @import("config.zig");
+const store_mod = @import("store.zig");
+const endpoint = @import("endpoint.zig");
+const settings = @import("settings.zig");
+const devices = @import("devices.zig");
+const codec = @import("codec.zig");
+const ai = @import("ai.zig");
+const contacts_mod = @import("contacts.zig");
+const http = @import("http.zig");
+const util = @import("util.zig");
+const sip = @import("sip.zig");
+const win_audio = @import("win_audio.zig");
+
+const Endpoint = endpoint.Endpoint;
+const Store = store_mod.Store;
+const Config = config.Config;
+
+const version = "0.1.0";
+
+pub fn run(allocator: std.mem.Allocator) !u8 {
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+
+    var config_path: ?[]const u8 = null;
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
+            index += 1;
+            if (index >= args.len) {
+                util.err("--config needs a path", .{});
+                return 2;
+            }
+            config_path = args[index];
+        } else if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
+            util.verbose = true;
+        } else if (std.mem.eql(u8, arg, "--no-color")) {
+            util.use_color = false;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try printUsage();
+            return 0;
+        } else {
+            break;
+        }
+    }
+
+    const command = if (index < args.len) args[index] else "shell";
+    const rest = if (index + 1 < args.len) args[index + 1 ..] else &[_][]const u8{};
+
+    if (std.mem.eql(u8, command, "init")) return cmdInit(allocator, config_path, rest);
+    if (std.mem.eql(u8, command, "version") or std.mem.eql(u8, command, "--version")) {
+        std.debug.print("voipdialer {s}\n", .{version});
+        return 0;
+    }
+    if (std.mem.eql(u8, command, "help")) {
+        try printUsage();
+        return 0;
+    }
+
+    var cfg = config.load(allocator, config_path) catch |e| switch (e) {
+        error.ConfigNotFound => {
+            util.err("no dialer.toml found.", .{});
+            std.debug.print(
+                \\
+                \\Create one with:
+                \\  voipdialer init --host pbx.example.com --user 1001 --password secret
+                \\
+                \\Or copy dialer.toml.example to dialer.toml and fill in your SIP server.
+                \\
+            , .{});
+            return 2;
+        },
+        error.InvalidConfig => return 2,
+        else => return e,
+    };
+
+    var store = Store.init(allocator, cfg.storage.dir) catch |e| {
+        util.err("cannot open data directory '{s}': {s}", .{ cfg.storage.dir, @errorName(e) });
+        return 1;
+    };
+
+    if (std.mem.eql(u8, command, "doctor")) return cmdDoctor(allocator, &cfg, &store);
+    if (std.mem.eql(u8, command, "audio-test")) return cmdAudioTest(allocator, &cfg, rest);
+    if (std.mem.eql(u8, command, "register")) return cmdRegister(allocator, &cfg, &store);
+    if (std.mem.eql(u8, command, "call") or std.mem.eql(u8, command, "dial")) {
+        if (rest.len == 0) {
+            util.err("usage: voipdialer call <number|sip:user@domain> [--video]", .{});
+            return 2;
+        }
+        var video = false;
+        var target: []const u8 = "";
+        for (rest) |arg| {
+            if (std.mem.eql(u8, arg, "--video")) video = true else target = arg;
+        }
+        if (target.len == 0) {
+            util.err("no target given", .{});
+            return 2;
+        }
+        return cmdCall(allocator, &cfg, &store, target, video);
+    }
+    if (std.mem.eql(u8, command, "video")) {
+        if (rest.len == 0) {
+            util.err("usage: voipdialer video <number|sip:user@domain>", .{});
+            return 2;
+        }
+        return cmdCall(allocator, &cfg, &store, rest[0], true);
+    }
+    if (std.mem.eql(u8, command, "sms") or std.mem.eql(u8, command, "text")) {
+        if (rest.len == 0) {
+            util.err("usage: voipdialer sms <number> [message]", .{});
+            return 2;
+        }
+        return cmdSms(allocator, &cfg, &store, rest[0], rest[1..]);
+    }
+    if (std.mem.eql(u8, command, "contacts") or std.mem.eql(u8, command, "phonebook")) {
+        return cmdContacts(allocator, &cfg, rest);
+    }
+    if (std.mem.eql(u8, command, "inbox")) return cmdInbox(allocator, &cfg, &store, rest);
+    if (std.mem.eql(u8, command, "calls")) return cmdCalls(allocator, &cfg, &store, rest);
+    if (std.mem.eql(u8, command, "summarize")) return cmdSummarize(allocator, &cfg, &store, rest);
+    if (std.mem.eql(u8, command, "shell")) return cmdShell(allocator, &cfg, &store);
+    if (std.mem.eql(u8, command, "ipc")) return cmdIpc(allocator, &cfg, &store);
+    if (std.mem.eql(u8, command, "gui") or std.mem.eql(u8, command, "panel")) return cmdGui(allocator, &cfg);
+
+    util.err("unknown command '{s}'", .{command});
+    try printUsage();
+    return 2;
+}
+
+fn printUsage() !void {
+    std.debug.print(
+        \\voipdialer {s} - SIP dialer, SMS and AI call summaries
+        \\
+        \\Usage: voipdialer [--config PATH] [-v] <command> [args]
+        \\
+        \\Commands:
+        \\  init [--host H] [--port P] [--user U] [--password P] [--domain D]
+        \\                        write a starter dialer.toml
+        \\  register              register with the SIP server and exit
+        \\  call <target> [--video]
+        \\                        place an audio (or video) call
+        \\  sms <target> [text]   send a SIP text message
+        \\  contacts [list]       show the cached phone book
+        \\  contacts sync         download it from contacts.url
+        \\  contacts find <name>  search the phone book
+        \\  inbox [--peer P] [--summarize]
+        \\                        list text messages, optionally summarized by AI
+        \\  calls [--limit N]     show call history with summaries
+        \\  summarize <id|last>   transcribe + summarize a recorded call
+        \\  doctor                check config, tools, codecs, server and AI settings
+        \\  audio-test [--seconds N]
+        \\                        record from the mic and play a test tone
+        \\  shell                 interactive mode (default)
+        \\  gui                   open the Quickshell panel (needs quickshell)
+        \\  ipc                   JSON-lines control channel (used by the panel)
+        \\  version | help
+        \\
+        \\Config: ./dialer.toml, $VOIPDIALER_CONFIG or ~/.config/voipdialer/dialer.toml
+        \\
+    , .{version});
+}
+
+// --- init -------------------------------------------------------------------
+
+fn cmdInit(allocator: std.mem.Allocator, config_path: ?[]const u8, args: []const []const u8) !u8 {
+    var host: []const u8 = "pbx.example.com";
+    var port: u16 = 5060;
+    var user: []const u8 = "1001";
+    var password: []const u8 = "";
+    var domain: []const u8 = "";
+    var number: []const u8 = "";
+    var force = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--host") and i + 1 < args.len) {
+            host = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--port") and i + 1 < args.len) {
+            port = std.fmt.parseInt(u16, args[i + 1], 10) catch 5060;
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--user") and i + 1 < args.len) {
+            user = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--password") and i + 1 < args.len) {
+            password = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--domain") and i + 1 < args.len) {
+            domain = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--number") and i + 1 < args.len) {
+            number = args[i + 1];
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--force")) {
+            force = true;
+        } else {
+            util.warn("ignoring unknown option '{s}'", .{a});
+        }
+    }
+    if (password.len == 0) {
+        util.warn("no --password given; edit the generated file before registering", .{});
+    }
+    if (domain.len == 0) domain = host;
+    if (number.len == 0) number = user;
+
+    const out_path = config_path orelse "dialer.toml";
+    if (!force) {
+        if (std.fs.cwd().access(out_path, .{})) |_| {
+            util.err("{s} already exists (use --force to overwrite)", .{out_path});
+            return 1;
+        } else |_| {}
+    }
+
+    const text = try std.fmt.allocPrint(allocator,
+        \\# voipdialer configuration
+        \\# Works with any standard SIP server: Asterisk/FreePBX, 3CX, Twilio,
+        \\# Telnyx, or a hosted XBS/ISP SIP trunk. Fill in your provider details.
+        \\
+        \\[server]
+        \\host = "{s}"
+        \\port = {d}
+        \\# domain defaults to host when left empty
+        \\domain = "{s}"
+        \\transport = "udp"        # udp | tcp | tls (tls uses port 5061 by default)
+        \\# For TLS, set false only for a PBX with a self-signed certificate
+        \\tls_verify = true
+        \\# Optional: send everything through an outbound proxy ("host:port")
+        \\outbound_proxy = ""
+        \\# Leave 0 to pick a free local port
+        \\local_port = 0
+        \\register = true
+        \\expiry = 300
+        \\keepalive_secs = 30
+        \\
+        \\[account]
+        \\username = "{s}"
+        \\# auth_id defaults to username; set it if your provider uses a separate auth name
+        \\auth_id = ""
+        \\password = "{s}"
+        \\display_name = "{s}"
+        \\number = "{s}"
+        \\
+        \\[audio]
+        \\enabled = true
+        \\capture = true
+        \\playback = true
+        \\# PipeWire/Pulse device names, e.g. "alsa_input.usb-..." or leave empty for default
+        \\capture_device = ""
+        \\playback_device = ""
+        \\codec = "ulaw"          # ulaw, alaw, g722 or opus (last two need system libraries)
+        \\record = true
+        \\
+        \\[video]
+        \\enabled = false         # experimental; needs ffmpeg and ffplay
+        \\source = "testsrc"      # testsrc | v4l2 | x11grab | pipewire
+        \\device = ""             # /dev/video0, :0.0, or a pipewire node id
+        \\width = 640
+        \\height = 480
+        \\fps = 15
+        \\display = true
+        \\
+        \\[ai]
+        \\enabled = false
+        \\base_url = "https://api.openai.com/v1"
+        \\api_key = ""
+        \\model = "gpt-4o-mini"
+        \\transcribe_model = "whisper-1"
+        \\language = "en"
+        \\max_tokens = 400
+        \\auto_summarize = true
+        \\
+        \\[dial]
+        \\auto_answer = false
+        \\ring_timeout_secs = 45
+        \\strip_prefix = ""
+        \\dial_prefix = ""
+        \\
+        \\[contacts]
+        \\# Optional phone book; `contacts sync` downloads and caches it.
+        \\url = ""
+        \\tls_verify = true
+        \\
+        \\[storage]
+        \\dir = "~/.local/share/voipdialer"
+        \\
+    , .{ host, port, domain, user, password, user, number });
+
+    util.writeFileAtomic(out_path, text) catch |e| {
+        util.err("cannot write {s}: {s}", .{ out_path, @errorName(e) });
+        return 1;
+    };
+    util.info("wrote {s}", .{out_path});
+    std.debug.print("Next: edit the file, then run `voipdialer doctor` and `voipdialer register`.\n", .{});
+    return 0;
+}
+
+// --- doctor -----------------------------------------------------------------
+
+fn commandExists(allocator: std.mem.Allocator, name: []const u8) bool {
+    const path_env = util.envVar(allocator, "PATH") orelse return false;
+    // ':' on POSIX, ';' on Windows.
+    var it = std.mem.splitScalar(u8, path_env, std.fs.path.delimiter);
+    while (it.next()) |dir| {
+        const candidate = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name }) catch continue;
+        defer allocator.free(candidate);
+        std.fs.cwd().access(candidate, .{}) catch continue;
+        return true;
+    }
+    return false;
+}
+
+fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
+    var ok = true;
+    std.debug.print("\nvoipdialer doctor\n-----------------\n", .{});
+
+    std.debug.print("config: {s}\n", .{cfg.path});
+
+    var problems = std.ArrayList([]const u8).init(allocator);
+    defer {
+        for (problems.items) |p| allocator.free(p);
+        problems.deinit();
+    }
+    defer _ = 0;
+    try config.problems(cfg, &problems);
+    if (problems.items.len > 0) {
+        ok = false;
+        for (problems.items) |p| std.debug.print("  [x] {s}\n", .{p});
+    } else {
+        std.debug.print("  [ok] configuration looks complete\n", .{});
+    }
+
+    std.debug.print("\nnetwork\n", .{});
+    const target = cfg.signallingTarget();
+    const resolved = endpoint.resolveAddress(allocator, target.host, target.port) catch null;
+    if (resolved) |addr| {
+        if (cfg.outboundProxy() != null) {
+            std.debug.print("  [ok] outbound proxy {s} -> {}\n", .{ target.host, addr });
+        } else {
+            std.debug.print("  [ok] resolved {s} -> {}\n", .{ target.host, addr });
+        }
+    } else {
+        ok = false;
+        std.debug.print("  [x] cannot resolve {s}\n", .{target.host});
+    }
+
+    std.debug.print("\ntools\n", .{});
+    const tools = [_][]const u8{ "parec", "pacat", "ffmpeg", "ffplay" };
+    if (comptime win_audio.enabled) {
+        std.debug.print("  [ok] audio: WASAPI shared mode (built in, default devices)\n", .{});
+    }
+    for (tools) |tool| {
+        const present = commandExists(allocator, tool);
+        const required = std.mem.eql(u8, tool, "parec") or std.mem.eql(u8, tool, "pacat");
+        // Windows gets its audio from WASAPI, so the PulseAudio tools are not
+        // part of the picture there.
+        if (comptime win_audio.enabled) {
+            if (required) continue;
+        }
+        if (present) {
+            std.debug.print("  [ok] {s}\n", .{tool});
+        } else if (required and cfg.audio.enabled) {
+            std.debug.print("  [ ] {s} missing - audio in/out will be skipped\n", .{tool});
+        } else {
+            std.debug.print("  [ ] {s} missing - video unavailable\n", .{tool});
+        }
+    }
+
+    std.debug.print("\ncodecs\n", .{});
+    const configured = codec.Kind.fromName(cfg.audio.codec);
+    for ([_]codec.Kind{ .pcmu, .pcma, .g722, .opus }) |k| {
+        const is_configured = configured != null and configured.? == k;
+        const available = k.available();
+        if (available) {
+            std.debug.print("  [ok] {s}{s}\n", .{ k.label(), if (is_configured) " (configured)" else "" });
+        } else {
+            std.debug.print("  [ ] {s} unavailable{s} (missing runtime library)\n", .{ k.label(), if (is_configured) " - configured, will fall back to PCMU" else "" });
+        }
+    }
+
+    std.debug.print("\nmedia encryption\n", .{});
+    if (cfg.audio.srtp) {
+        std.debug.print("  [ok] SRTP enabled (SDES, AES_CM_128_HMAC_SHA1_80)\n", .{});
+    } else {
+        std.debug.print("  [ ] SRTP disabled (set audio.srtp = true to encrypt audio)\n", .{});
+    }
+
+    std.debug.print("\nstorage\n", .{});
+    std.debug.print("  [ok] {s}\n", .{cfg.storage.dir});
+
+    std.debug.print("\ncontacts\n", .{});
+    if (cfg.contacts.url.len == 0) {
+        std.debug.print("  [ ] no contacts.url set (optional phone book)\n", .{});
+    } else {
+        std.debug.print("  [ok] {s}{s}\n", .{
+            cfg.contacts.url,
+            if (cfg.contacts.tls_verify) "" else " (certificate not verified)",
+        });
+        var book: ?contacts_mod.Book = contacts_mod.Book.init(allocator, cfg.storage.dir) catch null;
+        defer if (book) |*b| b.deinit();
+        if (book) |*b| {
+            if (b.count() == 0) {
+                std.debug.print("  [ ] no cached contacts - run 'voipdialer contacts sync'\n", .{});
+            } else {
+                std.debug.print("  [ok] {d} contacts cached\n", .{b.count()});
+            }
+        }
+    }
+
+    std.debug.print("\nAI\n", .{});
+    if (!cfg.ai.enabled) {
+        std.debug.print("  [ ] disabled (set ai.enabled = true to summarize calls)\n", .{});
+    } else if (cfg.ai.api_key.len == 0) {
+        ok = false;
+        std.debug.print("  [x] ai.enabled but ai.api_key is empty\n", .{});
+    } else {
+        std.debug.print("  [ok] {s} ({s})\n", .{ cfg.ai.base_url, cfg.ai.model });
+    }
+
+    if (resolved != null and target.host.len > 0) {
+        std.debug.print("\nserver\n", .{});
+        const ep = Endpoint.init(allocator, cfg, store) catch |e| {
+            std.debug.print("  [x] cannot start endpoint: {s}\n", .{@errorName(e)});
+            return if (ok) 0 else 1;
+        };
+        defer ep.deinit();
+        if (ep.ping()) {
+            std.debug.print("  [ok] {s}:{d} answered OPTIONS\n", .{ target.host, target.port });
+        } else {
+            std.debug.print("  [ ] no response to OPTIONS (firewall, wrong port, or UDP blocked)\n", .{});
+        }
+        if (cfg.server.register) {
+            if (ep.register() catch false) {
+                std.debug.print("  [ok] registration succeeded\n", .{});
+            } else {
+                std.debug.print("  [x] registration failed - check account.username/password\n", .{});
+                ok = false;
+            }
+        }
+    }
+
+    std.debug.print("\n{s}\n", .{if (ok) "all good" else "some checks need attention"});
+    return if (ok) 0 else 1;
+}
+
+// --- audio test --------------------------------------------------------------
+
+/// Record from the microphone, report the signal level, then play a tone.
+fn cmdAudioTest(allocator: std.mem.Allocator, cfg: *Config, args: []const []const u8) !u8 {
+    var seconds: u32 = 3;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--seconds") and i + 1 < args.len) {
+            seconds = std.fmt.parseInt(u32, args[i + 1], 10) catch 3;
+            i += 1;
+        }
+    }
+    if (seconds == 0) seconds = 1;
+    if (seconds > 30) seconds = 30;
+
+    // Windows has no parec/pacat; the same check runs on WASAPI instead.
+    if (comptime win_audio.enabled) return audioTestWasapi(cfg, seconds);
+
+    const rate: u32 = 16000;
+    std.debug.print("\nvoipdialer audio-test\n--------------------\n", .{});
+    std.debug.print("microphone: {s}\n", .{if (cfg.audio.capture_device.len == 0) "system default" else cfg.audio.capture_device});
+    std.debug.print("speaker:    {s}\n", .{if (cfg.audio.playback_device.len == 0) "system default" else cfg.audio.playback_device});
+
+    var ok = true;
+
+    // --- capture -----------------------------------------------------------
+    var rec_argv = std.ArrayList([]const u8).init(allocator);
+    const rec_rate = try std.fmt.allocPrint(allocator, "--rate={d}", .{rate});
+    try rec_argv.appendSlice(&.{ "parec", "--format=s16le", rec_rate, "--channels=1", "--latency-msec=20" });
+    if (cfg.audio.capture_device.len > 0) {
+        try rec_argv.append(try std.fmt.allocPrint(allocator, "--device={s}", .{cfg.audio.capture_device}));
+    }
+
+    var rec = std.process.Child.init(rec_argv.items, allocator);
+    rec.stdin_behavior = .Ignore;
+    rec.stdout_behavior = .Pipe;
+    rec.stderr_behavior = .Ignore;
+    rec.spawn() catch |e| {
+        util.err("cannot start parec: {s}", .{@errorName(e)});
+        return 1;
+    };
+
+    const frame_bytes = @as(usize, rate / 50) * 2;
+    var buf: [2048]u8 = undefined;
+    var level = Level{};
+    var frames: u32 = 0;
+    while (frames < seconds * 50) : (frames += 1) {
+        readFully(rec.stdout.?, buf[0..frame_bytes]) catch break;
+        level.add(buf[0..frame_bytes]);
+    }
+    _ = rec.kill() catch {};
+    _ = rec.wait() catch {};
+
+    if (!reportMicrophone(level, seconds)) ok = false;
+
+    // --- playback ----------------------------------------------------------
+    var play_argv = std.ArrayList([]const u8).init(allocator);
+    const play_rate = try std.fmt.allocPrint(allocator, "--rate={d}", .{rate});
+    try play_argv.appendSlice(&.{ "pacat", "--format=s16le", play_rate, "--channels=1", "--latency-msec=40" });
+    if (cfg.audio.playback_device.len > 0) {
+        try play_argv.append(try std.fmt.allocPrint(allocator, "--device={s}", .{cfg.audio.playback_device}));
+    }
+
+    var play = std.process.Child.init(play_argv.items, allocator);
+    play.stdin_behavior = .Pipe;
+    play.stdout_behavior = .Ignore;
+    play.stderr_behavior = .Ignore;
+    play.spawn() catch |e| {
+        util.err("cannot start pacat: {s}", .{@errorName(e)});
+        return 1;
+    };
+
+    const stdin = play.stdin orelse {
+        util.err("pacat has no stdin", .{});
+        _ = play.kill() catch {};
+        return 1;
+    };
+    var tone: [frame_bytes]u8 = undefined;
+    var t: usize = 0;
+    var write_ok = true;
+    while (t < rate) : (t += rate / 50) {
+        var j: usize = 0;
+        while (j < rate / 50) : (j += 1) {
+            const phase = 2.0 * std.math.pi * 440.0 * @as(f64, @floatFromInt(t + j)) / @as(f64, @floatFromInt(rate));
+            const sample: i16 = @intFromFloat(6000.0 * @sin(phase));
+            std.mem.writeInt(i16, tone[j * 2 ..][0..2], sample, .little);
+        }
+        stdin.writeAll(&tone) catch {
+            write_ok = false;
+            break;
+        };
+    }
+    stdin.close();
+    play.stdin = null;
+    _ = play.wait() catch {};
+
+    if (write_ok) {
+        std.debug.print("  [ok] speaker: played a 1s 440 Hz tone\n", .{});
+    } else {
+        ok = false;
+        std.debug.print("  [x] speaker: pacat rejected the audio (device busy or wrong --device?)\n", .{});
+    }
+
+    std.debug.print("\n{s}\n", .{if (ok) "audio path looks usable" else "audio path needs attention"});
+    return if (ok) 0 else 1;
+}
+
+/// Signal statistics for the microphone check, shared by both backends.
+const Level = struct {
+    samples: u64 = 0,
+    sum_sq: f64 = 0,
+    peak: i32 = 0,
+
+    fn add(self: *Level, pcm: []const u8) void {
+        var j: usize = 0;
+        while (j + 1 < pcm.len) : (j += 2) {
+            const v: i32 = std.mem.readInt(i16, pcm[j..][0..2], .little);
+            const magnitude: i32 = if (v < 0) -v else v;
+            if (magnitude > self.peak) self.peak = magnitude;
+            self.sum_sq += @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(v));
+            self.samples += 1;
+        }
+    }
+
+    fn rms(self: Level) f64 {
+        if (self.samples == 0) return 0;
+        return std.math.sqrt(self.sum_sq / @as(f64, @floatFromInt(self.samples)));
+    }
+};
+
+/// Print what the microphone delivered. False when nothing arrived at all.
+fn reportMicrophone(level: Level, seconds: u32) bool {
+    if (level.samples == 0) {
+        std.debug.print("  [x] microphone: no audio data (device busy or wrong --device?)\n", .{});
+        return false;
+    }
+
+    const rms = level.rms();
+    if (rms < 30) {
+        std.debug.print("  [!] microphone: silent (rms {d:.0}, peak {d}) - check the input is unmuted\n", .{ rms, level.peak });
+    } else {
+        std.debug.print("  [ok] microphone: rms {d:.0}, peak {d} over {d}s\n", .{ rms, level.peak, seconds });
+        if (level.peak >= 32760) {
+            std.debug.print("  [!] input is clipping - lower the microphone level for cleaner calls\n", .{});
+        }
+    }
+    return true;
+}
+
+/// Windows: the same check through WASAPI instead of parec/pacat. Only
+/// reachable when `win_audio.enabled`, so it is not analysed elsewhere.
+fn audioTestWasapi(cfg: *Config, seconds: u32) !u8 {
+    const rate: u32 = 16000;
+    std.debug.print("\nvoipdialer audio-test\n--------------------\n", .{});
+    std.debug.print("backend:    WASAPI shared mode, default devices\n", .{});
+    if (cfg.audio.capture_device.len > 0 or cfg.audio.playback_device.len > 0) {
+        std.debug.print("  [!] audio.capture_device/playback_device are ignored on Windows\n", .{});
+    }
+
+    var ok = true;
+
+    // --- capture -----------------------------------------------------------
+    var capture: ?win_audio.Capture = win_audio.Capture.open(rate) catch |e| blk: {
+        ok = false;
+        std.debug.print("  [x] microphone: cannot open the default device ({s})\n", .{@errorName(e)});
+        break :blk null;
+    };
+    if (capture != null) {
+        const cap = &capture.?;
+        var buf: [640]u8 = undefined; // 20 ms at 16 kHz mono
+        var level = Level{};
+        var frames: u32 = 0;
+        while (frames < seconds * 50) : (frames += 1) {
+            cap.read(&buf) catch break;
+            level.add(&buf);
+        }
+        cap.close();
+        capture = null;
+        if (!reportMicrophone(level, seconds)) ok = false;
+    }
+
+    // --- playback ----------------------------------------------------------
+    var render: ?win_audio.Render = win_audio.Render.open(rate) catch |e| blk: {
+        ok = false;
+        std.debug.print("  [x] speaker: cannot open the default device ({s})\n", .{@errorName(e)});
+        break :blk null;
+    };
+    if (render != null) {
+        const play = &render.?;
+        var tone: [640]u8 = undefined;
+        var t: usize = 0;
+        var write_ok = true;
+        while (t < rate) : (t += rate / 50) {
+            var j: usize = 0;
+            while (j < rate / 50) : (j += 1) {
+                const phase = 2.0 * std.math.pi * 440.0 * @as(f64, @floatFromInt(t + j)) / @as(f64, @floatFromInt(rate));
+                const sample: i16 = @intFromFloat(6000.0 * @sin(phase));
+                std.mem.writeInt(i16, tone[j * 2 ..][0..2], sample, .little);
+            }
+            play.write(&tone) catch {
+                write_ok = false;
+                break;
+            };
+        }
+        play.close();
+        render = null;
+
+        if (write_ok) {
+            std.debug.print("  [ok] speaker: played a 1s 440 Hz tone\n", .{});
+        } else {
+            ok = false;
+            std.debug.print("  [x] speaker: the device rejected the audio\n", .{});
+        }
+    }
+
+    std.debug.print("\n{s}\n", .{if (ok) "audio path looks usable" else "audio path needs attention"});
+    return if (ok) 0 else 1;
+}
+
+fn readFully(file: std.fs.File, buf: []u8) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = try file.read(buf[off..]);
+        if (n == 0) return error.EndOfStream;
+        off += n;
+    }
+}
+
+// --- register ---------------------------------------------------------------
+
+fn cmdRegister(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
+    const ep = try Endpoint.init(allocator, cfg, store);
+    defer ep.deinit();
+    if (!cfg.server.register) {
+        util.warn("server.register is false; sending one registration anyway", .{});
+    }
+    const registered = ep.register() catch false;
+    if (!registered) {
+        util.err("registration failed", .{});
+        return 1;
+    }
+    std.debug.print("Registered. Local socket: {s}:{d}\n", .{ ep.localUri(), ep.sip_port });
+    return 0;
+}
+
+// --- calls ------------------------------------------------------------------
+
+fn cmdCall(allocator: std.mem.Allocator, cfg: *Config, store: *Store, target: []const u8, video: bool) !u8 {
+    const ep = try Endpoint.init(allocator, cfg, store);
+    defer ep.deinit();
+
+    if (cfg.server.register) _ = ep.register() catch false;
+
+    const number = try resolveTarget(allocator, cfg, target);
+    defer allocator.free(number);
+
+    util.info("calling {s}...", .{number});
+    ep.placeCall(number, video) catch |e| {
+        util.err("call failed: {s}", .{errorText(e)});
+        return 1;
+    };
+
+    const reader = try LineReader.start(allocator);
+    defer reader.stop();
+    try callLoop(allocator, ep, store, reader);
+    return 0;
+}
+
+fn errorText(e: anyerror) []const u8 {
+    return switch (e) {
+        error.Timeout => "no answer",
+        error.CallRejected => "call rejected by the far end",
+        error.CallFailed => "call failed",
+        error.AuthFailed => "authentication failed",
+        error.BadSdp => "incompatible media (SDP)",
+        error.MediaRejected => "far end rejected the media stream",
+        error.MessageRejected => "message rejected",
+        error.NoActiveCall => "no active call",
+        error.Busy => "already in a call",
+        error.InvalidTarget => "invalid number or SIP address",
+        else => @errorName(e),
+    };
+}
+
+fn cmdSms(allocator: std.mem.Allocator, cfg: *Config, store: *Store, target: []const u8, words: []const []const u8) !u8 {
+    var body = try joinWords(allocator, words);
+    defer allocator.free(body);
+
+    if (body.len == 0) {
+        std.debug.print("Message to {s}: ", .{target});
+        const line = readLine(allocator, 4096) catch null;
+        if (line) |l| {
+            allocator.free(body);
+            body = l;
+        }
+    }
+    if (body.len == 0) {
+        util.err("empty message", .{});
+        return 2;
+    }
+
+    const ep = try Endpoint.init(allocator, cfg, store);
+    defer ep.deinit();
+    if (cfg.server.register) _ = ep.register() catch false;
+
+    const number = try resolveTarget(allocator, cfg, target);
+    defer allocator.free(number);
+
+    ep.sendMessage(number, body) catch |e| {
+        util.err("could not send message: {s}", .{errorText(e)});
+        return 1;
+    };
+
+    saveMessage(store, "out", peerOf(number), body, true);
+
+    std.debug.print("sent to {s}: {s}\n", .{ number, body });
+    return 0;
+}
+
+fn joinWords(allocator: std.mem.Allocator, words: []const []const u8) ![]u8 {
+    var out = std.ArrayList(u8).init(allocator);
+    for (words, 0..) |w, i| {
+        if (i > 0) try out.append(' ');
+        try out.appendSlice(w);
+    }
+    return out.toOwnedSlice();
+}
+
+fn peerOf(target: []const u8) []const u8 {
+    const uri = sip.parseUri(target) catch return target;
+    return uri.user orelse target;
+}
+
+/// Persist a message, ignoring storage failures (the call/message already went out).
+fn saveMessage(store: *Store, direction: []const u8, peer: []const u8, body: []const u8, read: bool) void {
+    const dir = store.allocator.dupe(u8, direction) catch return;
+    const peer_copy = store.allocator.dupe(u8, peer) catch {
+        store.allocator.free(dir);
+        return;
+    };
+    const body_copy = store.allocator.dupe(u8, body) catch {
+        store.allocator.free(dir);
+        store.allocator.free(peer_copy);
+        return;
+    };
+    const id = store.allocator.dupe(u8, "") catch {
+        store.allocator.free(dir);
+        store.allocator.free(peer_copy);
+        store.allocator.free(body_copy);
+        return;
+    };
+    _ = store.addMessage(.{
+        .id = id,
+        .direction = dir,
+        .peer = peer_copy,
+        .body = body_copy,
+        .ts_ms = util.nowMs(),
+        .read = read,
+    }) catch {};
+}
+
+fn cmdInbox(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []const []const u8) !u8 {
+    var peer: ?[]const u8 = null;
+    var summarize = false;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--summarize")) summarize = true else if (!std.mem.startsWith(u8, a, "--")) peer = a;
+    }
+
+    const peers = try store.peers(allocator);
+    defer {
+        for (peers) |p| allocator.free(p);
+        allocator.free(peers);
+    }
+
+    if (peers.len == 0) {
+        std.debug.print("No messages yet.\n", .{});
+        return 0;
+    }
+
+    if (peer == null) {
+        std.debug.print("\nConversations ({d}):\n", .{peers.len});
+        for (peers) |p| {
+            const msgs = try store.messagesWith(p);
+            defer {
+                for (msgs) |*m| m.deinit(allocator);
+                allocator.free(msgs);
+            }
+            var unread: usize = 0;
+            for (msgs) |m| {
+                if (m.direction.len > 0 and m.direction[0] == 'i' and !m.read) unread += 1;
+            }
+            std.debug.print("  {s:<20} {d} message(s)", .{ p, msgs.len });
+            if (unread > 0) std.debug.print(", {d} unread", .{unread});
+            if (msgs.len > 0) std.debug.print("   last: {s}", .{msgs[msgs.len - 1].body});
+            std.debug.print("\n", .{});
+        }
+        std.debug.print("\nView one with: voipdialer inbox <number>\n", .{});
+        return 0;
+    }
+
+    const msgs = try store.messagesWith(peer.?);
+    defer {
+        for (msgs) |*m| m.deinit(allocator);
+        allocator.free(msgs);
+    }
+    if (msgs.len == 0) {
+        std.debug.print("No messages with {s}.\n", .{peer.?});
+        return 0;
+    }
+
+    std.debug.print("\nMessages with {s}\n", .{peer.?});
+    for (msgs) |m| {
+        const when = try util.isoTime(allocator, m.ts_ms);
+        defer allocator.free(when);
+        const who = if (m.direction.len > 0 and m.direction[0] == 'i') "them" else "me  ";
+        std.debug.print("{s} [{s}] {s}\n", .{ when, who, m.body });
+    }
+    store.markAllRead();
+
+    if (summarize) {
+        var client = ai.Client.init(allocator, cfg);
+        if (!client.available()) {
+            std.debug.print("\nAI is not configured. Set ai.enabled and ai.api_key in dialer.toml.\n", .{});
+            return 0;
+        }
+        var transcript = std.ArrayList(u8).init(allocator);
+        defer transcript.deinit();
+        for (msgs) |m| {
+            const who = if (m.direction.len > 0 and m.direction[0] == 'i') "them" else "me";
+            try transcript.writer().print("[{s}] {s}\n", .{ who, m.body });
+        }
+        std.debug.print("\nSummarizing...\n", .{});
+        const summary = client.summarizeConversation(peer.?, transcript.items) catch |e| {
+            util.err("summary failed: {s}", .{@errorName(e)});
+            return 1;
+        };
+        defer allocator.free(summary);
+        std.debug.print("\n{s}\n", .{summary});
+    }
+    return 0;
+}
+
+fn cmdCalls(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []const []const u8) !u8 {
+    _ = cfg;
+    var limit: usize = 20;
+    for (args, 0..) |a, i| {
+        if (std.mem.eql(u8, a, "--limit") and i + 1 < args.len) {
+            limit = std.fmt.parseInt(usize, args[i + 1], 10) catch 20;
+        }
+    }
+
+    if (store.calls.items.len == 0) {
+        std.debug.print("No calls recorded yet.\n", .{});
+        return 0;
+    }
+
+    var shown: usize = 0;
+    var i = store.calls.items.len;
+    std.debug.print("\n{s:<6} {s:<17} {s:<12} {s:<10} {s}\n", .{ "id", "when", "peer", "duration", "status" });
+    while (i > 0 and shown < limit) {
+        i -= 1;
+        const rec = store.calls.items[i];
+        shown += 1;
+        const when = try util.isoTime(allocator, rec.started_ms);
+        defer allocator.free(when);
+
+        var dur = std.ArrayList(u8).init(allocator);
+        defer dur.deinit();
+        try util.writeDuration(dur.writer(), rec.duration_s);
+
+        std.debug.print("{s:<6} {s:<17} {s:<12} {s:<10} {s}\n", .{
+            rec.id[0..@min(rec.id.len, 6)],
+            when,
+            rec.peer,
+            dur.items,
+            rec.status,
+        });
+        if (rec.summary.len > 0) {
+            var lines = std.mem.splitScalar(u8, rec.summary, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                std.debug.print("        {s}\n", .{line});
+                break;
+            }
+        }
+    }
+    std.debug.print("\nFull summary: voipdialer summarize <id|last>\n", .{});
+    return 0;
+}
+
+fn cmdSummarize(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []const []const u8) !u8 {
+    const which = if (args.len > 0) args[0] else "last";
+
+    var rec: ?store_mod.CallRecord = null;
+    if (std.mem.eql(u8, which, "last")) {
+        rec = store.lastCall();
+    } else {
+        for (store.calls.items) |r| {
+            if (std.mem.startsWith(u8, r.id, which)) {
+                rec = r;
+                break;
+            }
+        }
+    }
+    const call = rec orelse {
+        util.err("no such call '{s}'", .{which});
+        return 1;
+    };
+
+    if (call.summary.len > 0 and !std.mem.eql(u8, which, "last")) {
+        std.debug.print("{s}\n", .{call.summary});
+        return 0;
+    }
+
+    var client = ai.Client.init(allocator, cfg);
+    if (!client.available()) {
+        util.err("AI is not configured (ai.enabled / ai.api_key)", .{});
+        return 1;
+    }
+    if (call.recording.len == 0) {
+        util.err("call {s} has no recording to transcribe", .{call.id});
+        return 1;
+    }
+
+    util.info("transcribing {s}...", .{call.recording});
+    const transcript = client.transcribeWav(call.recording) catch |e| {
+        util.err("transcription failed: {s}", .{@errorName(e)});
+        return 1;
+    };
+    defer allocator.free(transcript);
+    _ = store.updateCall(call.id, .{ .transcript = transcript });
+
+    util.info("summarizing...", .{});
+    const summary = client.summarizeTranscript(transcript, call.peer, call.duration_s) catch |e| {
+        util.err("summary failed: {s}", .{@errorName(e)});
+        return 1;
+    };
+    defer allocator.free(summary);
+    _ = store.updateCall(call.id, .{ .summary = summary });
+
+    std.debug.print("\nTranscript:\n{s}\n\nSummary:\n{s}\n", .{ transcript, summary });
+    return 0;
+}
+
+// --- contacts ---------------------------------------------------------------
+
+fn cmdContacts(allocator: std.mem.Allocator, cfg: *Config, args: []const []const u8) !u8 {
+    const action = if (args.len > 0) args[0] else "list";
+
+    var book = contacts_mod.Book.init(allocator, cfg.storage.dir) catch |e| {
+        util.err("cannot open the contact cache: {s}", .{@errorName(e)});
+        return 1;
+    };
+    defer book.deinit();
+
+    if (std.mem.eql(u8, action, "sync") or std.mem.eql(u8, action, "import") or std.mem.eql(u8, action, "refresh")) {
+        if (cfg.contacts.url.len == 0) {
+            util.err("contacts.url is not set; add it to [contacts] in {s}", .{cfg.path});
+            return 2;
+        }
+        util.info("fetching {s}...", .{cfg.contacts.url});
+        var response = http.get(allocator, cfg.contacts.url, .{ .verify_tls = cfg.contacts.tls_verify }) catch return 1;
+        defer response.deinit(allocator);
+        if (!response.ok()) {
+            util.err("server returned HTTP {d}", .{response.status});
+            return 1;
+        }
+
+        const entries = contacts_mod.parse(allocator, response.body) catch |e| {
+            util.err("cannot parse contacts: {s}", .{@errorName(e)});
+            return 1;
+        };
+        defer allocator.free(entries);
+        if (entries.len == 0) {
+            util.err("no contacts found in the {d}-byte response", .{response.body.len});
+            const preview = std.mem.trim(u8, response.body[0..@min(response.body.len, 120)], " \t\r\n");
+            std.debug.print("  starts with: {s}\n", .{preview});
+            return 1;
+        }
+
+        book.replace(entries);
+        book.save() catch |e| {
+            util.err("cannot save the contact cache: {s}", .{@errorName(e)});
+            return 1;
+        };
+        util.info("imported {d} contacts", .{book.count()});
+        return 0;
+    }
+
+    if (std.mem.eql(u8, action, "find")) {
+        const query = if (args.len > 1) args[1] else "";
+        if (query.len == 0) {
+            util.err("usage: voipdialer contacts find <name>", .{});
+            return 2;
+        }
+        var found: usize = 0;
+        for (book.entries.items) |entry| {
+            if (contacts_mod.nameMatches(entry.name, query) or std.mem.eql(u8, entry.number, query)) {
+                std.debug.print("{s:<28} {s}\n", .{ entry.name, entry.number });
+                found += 1;
+            }
+        }
+        if (found == 0) util.warn("no contact matches '{s}'", .{query});
+        return 0;
+    }
+
+    if (!std.mem.eql(u8, action, "list") and !std.mem.eql(u8, action, "ls")) {
+        util.err("usage: voipdialer contacts [list | sync | find <name>]", .{});
+        return 2;
+    }
+
+    if (book.count() == 0) {
+        std.debug.print("No contacts cached. Run `voipdialer contacts sync`.\n", .{});
+        return 0;
+    }
+    for (book.entries.items) |entry| {
+        std.debug.print("{s:<28} {s}\n", .{ entry.name, entry.number });
+    }
+    return 0;
+}
+
+/// Turn a contact name into its number; anything dialable passes through.
+/// The caller owns the returned string.
+fn resolveTarget(allocator: std.mem.Allocator, cfg: *Config, target: []const u8) ![]u8 {
+    if (looksLikeDialTarget(target)) return allocator.dupe(u8, target);
+
+    var book = contacts_mod.Book.init(allocator, cfg.storage.dir) catch
+        return allocator.dupe(u8, target);
+    defer book.deinit();
+    if (book.find(target)) |entry| {
+        util.info("{s}: dialling {s}", .{ target, entry.number });
+        return allocator.dupe(u8, entry.number);
+    }
+    return allocator.dupe(u8, target);
+}
+
+fn looksLikeDialTarget(target: []const u8) bool {
+    if (target.len == 0) return true;
+    for (target) |c| {
+        if (std.ascii.isDigit(c)) return true;
+    }
+    if (std.mem.indexOfScalar(u8, target, '@') != null) return true;
+    if (std.ascii.startsWithIgnoreCase(target, "sip:")) return true;
+    if (std.ascii.startsWithIgnoreCase(target, "sips:")) return true;
+    return false;
+}
+
+// --- shell ------------------------------------------------------------------
+
+fn cmdShell(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
+    const ep = try Endpoint.init(allocator, cfg, store);
+    defer ep.deinit();
+
+    if (cfg.server.register) _ = ep.register() catch false;
+
+    const reader = try LineReader.start(allocator);
+    defer reader.stop();
+
+    std.debug.print(
+        \\
+        \\voipdialer {s} - type 'help' for commands
+        \\SIP {s}@{s} from {s}:{d}{s}
+        \\
+        \\
+    , .{
+        version,
+        cfg.localNumber(),
+        cfg.sipDomain(),
+        ep.localUri(),
+        ep.sip_port,
+        if (ep.isRegistered()) " (registered)" else "",
+    });
+
+    var prompted = false;
+
+    while (true) {
+        ep.pump();
+
+        // While a call is running, callLoop consumes events instead.
+        if (ep.waitEvent(120)) |event| {
+            switch (event) {
+                .incoming_call => |call| {
+                    const ev = event;
+                    std.debug.print("\nIncoming call from {s}{s}\n", .{
+                        if (call.display.len > 0) call.display else call.from_user,
+                        if (call.from_user.len > 0 and call.display.len > 0) "" else "",
+                    });
+                    const auto = cfg.dial.auto_answer;
+                    if (auto) {
+                        ep.answer() catch |e| util.err("cannot answer: {s}", .{errorText(e)});
+                        if (ep.info().state == .active) {
+                            ep.destroyEvent(ev);
+                            try callLoop(allocator, ep, store, reader);
+                            prompted = false;
+                            continue;
+                        }
+                    } else {
+                        std.debug.print("  type 'answer' or 'decline'\n", .{});
+                    }
+                    ep.destroyEvent(ev);
+                    prompted = false;
+                },
+                .incoming_message => |msg| {
+                    const ev = event;
+                    saveMessage(store, "in", msg.from_user, msg.body, false);
+                    ep.destroyEvent(ev);
+                    std.debug.print("\nSMS from {s}: {s}\n", .{ msg.from_user, msg.body });
+                    prompted = false;
+                },
+                .remote_bye, .remote_cancel => {
+                    ep.destroyEvent(event);
+                },
+                .dtmf => |d| {
+                    ep.destroyEvent(event);
+                    std.debug.print("\nDTMF from peer: {c}\n", .{d});
+                    prompted = false;
+                },
+                .socket_error => |e| {
+                    ep.destroyEvent(event);
+                    util.err("socket: {s}", .{e});
+                },
+            }
+        }
+
+        if (!prompted) {
+            std.debug.print("voipdialer> ", .{});
+            prompted = true;
+        }
+
+        const line = reader.next(60) orelse continue;
+        defer allocator.free(line);
+        if (line.len == 0) {
+            prompted = false;
+            continue;
+        }
+        prompted = false;
+
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const cmd = words.next() orelse continue;
+
+        if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit")) {
+            if (ep.info().state != .idle) ep.hangup("answered");
+            break;
+        } else if (std.mem.eql(u8, cmd, "help")) {
+            printShellHelp();
+        } else if (std.mem.eql(u8, cmd, "status")) {
+            printStatus(ep, store);
+        } else if (std.mem.eql(u8, cmd, "calls")) {
+            _ = try cmdCalls(allocator, cfg, store, &.{});
+        } else if (std.mem.eql(u8, cmd, "contacts") or std.mem.eql(u8, cmd, "phonebook")) {
+            var rest_buf: [2][]const u8 = undefined;
+            var n: usize = 0;
+            while (words.next()) |w| {
+                if (n >= rest_buf.len) break;
+                rest_buf[n] = w;
+                n += 1;
+            }
+            _ = try cmdContacts(allocator, cfg, rest_buf[0..n]);
+        } else if (std.mem.eql(u8, cmd, "inbox")) {
+            var rest_buf: [4][]const u8 = undefined;
+            var n: usize = 0;
+            while (words.next()) |w| {
+                if (n >= rest_buf.len) break;
+                rest_buf[n] = w;
+                n += 1;
+            }
+            _ = try cmdInbox(allocator, cfg, store, rest_buf[0..n]);
+        } else if (std.mem.eql(u8, cmd, "register")) {
+            if (ep.register() catch false) {
+                std.debug.print("registered\n", .{});
+            } else {
+                std.debug.print("registration failed\n", .{});
+            }
+        } else if (std.mem.eql(u8, cmd, "sms") or std.mem.eql(u8, cmd, "text")) {
+            const target = words.next() orelse {
+                std.debug.print("usage: sms <number> <message>\n", .{});
+                continue;
+            };
+            var rest = std.ArrayList([]const u8).init(allocator);
+            defer rest.deinit();
+            while (words.next()) |w| try rest.append(w);
+
+            var body = try joinWords(allocator, rest.items);
+            defer allocator.free(body);
+            if (body.len == 0) {
+                std.debug.print("message: ", .{});
+                if (reader.next(60_000)) |typed| {
+                    allocator.free(body);
+                    body = typed;
+                }
+            }
+            if (body.len == 0) continue;
+
+            const number = try resolveTarget(allocator, cfg, target);
+            defer allocator.free(number);
+            ep.sendMessage(number, body) catch |e| {
+                std.debug.print("send failed: {s}\n", .{errorText(e)});
+                continue;
+            };
+            saveMessage(store, "out", peerOf(number), body, true);
+            std.debug.print("sent\n", .{});
+        } else if (std.mem.eql(u8, cmd, "call") or std.mem.eql(u8, cmd, "video") or std.mem.eql(u8, cmd, "dial")) {
+            const with_video = std.mem.eql(u8, cmd, "video");
+            var target: ?[]const u8 = null;
+            while (words.next()) |w| {
+                if (std.mem.eql(u8, w, "--video")) continue;
+                target = w;
+            }
+            if (target == null) {
+                std.debug.print("usage: call <number|sip:user@domain>\n", .{});
+                continue;
+            }
+            std.debug.print("calling {s}...\n", .{target.?});
+            const number = try resolveTarget(allocator, cfg, target.?);
+            defer allocator.free(number);
+            ep.placeCall(number, with_video) catch |e| {
+                std.debug.print("call failed: {s}\n", .{errorText(e)});
+                continue;
+            };
+            try callLoop(allocator, ep, store, reader);
+        } else if (std.mem.eql(u8, cmd, "answer")) {
+            ep.answer() catch |e| std.debug.print("cannot answer: {s}\n", .{errorText(e)});
+            if (ep.info().state == .active) {
+                try callLoop(allocator, ep, store, reader);
+            }
+        } else if (std.mem.eql(u8, cmd, "decline")) {
+            ep.decline(486);
+        } else if (std.mem.eql(u8, cmd, "hangup")) {
+            ep.hangup("answered");
+        } else if (std.mem.eql(u8, cmd, "summarize")) {
+            const which = words.next() orelse "last";
+            _ = try cmdSummarize(allocator, cfg, store, &.{which});
+        } else {
+            std.debug.print("unknown command '{s}' (try 'help')\n", .{cmd});
+        }
+    }
+
+    if (ep.isRegistered()) ep.unregister();
+    return 0;
+}
+
+// --- GUI (Quickshell panel) -------------------------------------------------
+
+/// Start the panel. The GUI itself is `gui/shell.qml`, a Quickshell config that
+/// keeps a `voipdialer ipc` child alive, so this only has to find the QML, hand
+/// quickshell the path, and tell the child which binary and config to use.
+fn cmdGui(allocator: std.mem.Allocator, cfg: *Config) !u8 {
+    const exe = std.fs.selfExePathAlloc(allocator) catch |e| {
+        util.err("cannot locate the voipdialer binary: {s}", .{@errorName(e)});
+        return 1;
+    };
+    defer allocator.free(exe);
+
+    const gui_dir = findGuiDir(allocator, exe) catch |e| switch (e) {
+        error.GuiNotFound => {
+            util.err("GUI not found: run ./install.sh, or set VOIPDIALER_GUI to the gui directory", .{});
+            return 1;
+        },
+        else => return e,
+    };
+    defer allocator.free(gui_dir);
+
+    var env = try std.process.getEnvMap(allocator);
+    defer env.deinit();
+    try env.put("VOIPDIALER_BIN", exe);
+    try env.put("VOIPDIALER_CONFIG", cfg.path);
+    // The panel exits when this pid is gone: SIGKILL cannot be forwarded, so a
+    // launcher killed that way would otherwise leave it orphaned with nothing
+    // left to close it. POSIX only - there is no quickshell on Windows.
+    if (builtin.os.tag != .windows) {
+        var pid_buf: [24]u8 = undefined;
+        try env.put("VOIPDIALER_LAUNCHER_PID", try std.fmt.bufPrint(&pid_buf, "{d}", .{std.os.linux.getpid()}));
+    }
+
+    var child = std.process.Child.init(&[_][]const u8{ "qs", "-p", gui_dir }, allocator);
+    child.env_map = &env;
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Inherit;
+    child.stderr_behavior = .Inherit;
+
+    // Quickshell is this process's child: when `voipdialer gui` is killed, the
+    // panel would be reparented to init and outlive its launcher, keeping the
+    // dialer (and its respawns) alive. Catch the catchable termination signals
+    // and pass them on so closing the launcher closes the panel.
+    // POSIX only: std.posix.Sigaction is `void` on Windows. The condition is
+    // comptime-known, so this block is not analysed for a Windows target.
+    if (builtin.os.tag != .windows) {
+        const act = std.posix.Sigaction{
+            .handler = .{ .handler = forwardToPanel },
+            .mask = std.posix.empty_sigset,
+            .flags = 0,
+        };
+        for ([_]u6{ std.posix.SIG.TERM, std.posix.SIG.INT, std.posix.SIG.HUP }) |sig| {
+            std.posix.sigaction(sig, &act, null);
+        }
+    }
+
+    util.info("opening the panel from {s}", .{gui_dir});
+    child.spawn() catch |e| switch (e) {
+        error.FileNotFound => {
+            util.err("quickshell (qs) is not installed - use 'voipdialer shell' for the terminal UI", .{});
+            return 1;
+        },
+        else => {
+            util.err("cannot start quickshell: {s}", .{@errorName(e)});
+            return 1;
+        },
+    };
+    // `Child.id` is a pid on POSIX and a process HANDLE on Windows; either fits
+    // in the usize the atomic holds.
+    panel_pid.store(if (builtin.os.tag == .windows) @intFromPtr(child.id) else @intCast(child.id), .release);
+
+    const term = child.wait() catch |e| {
+        panel_pid.store(0, .release);
+        util.err("cannot wait for quickshell: {s}", .{@errorName(e)});
+        return 1;
+    };
+    panel_pid.store(0, .release);
+
+    const forwarded = panel_signal.load(.acquire);
+    if (forwarded != 0) return 128 + forwarded;
+
+    return switch (term) {
+        .Exited => |code| code,
+        else => 0,
+    };
+}
+
+/// Quickshell's pid while it runs, and the signal this process was asked to
+/// die with, for `forwardToPanel`. Written from a signal handler, so both are
+/// plain atomics and the handler only calls async-signal-safe code.
+var panel_pid = std.atomic.Value(usize).init(0);
+var panel_signal = std.atomic.Value(u8).init(0);
+
+fn forwardToPanel(sig: i32) callconv(.c) void {
+    panel_signal.store(@intCast(sig), .release);
+    const pid = panel_pid.load(.acquire);
+    if (pid > 0) std.posix.kill(@intCast(pid), @intCast(sig)) catch {};
+}
+
+/// Directories to look for `shell.qml` in: $VOIPDIALER_GUI, the installed
+/// share directory beside the binary (`<prefix>/bin` -> `<prefix>/share`), the
+/// checkout (`zig-out/bin` -> `../../gui`), then a `gui/` next to the binary.
+fn findGuiDir(allocator: std.mem.Allocator, exe: []const u8) ![]u8 {
+    if (util.envVar(allocator, "VOIPDIALER_GUI")) |dir| {
+        const expanded = try util.expandHome(allocator, dir);
+        if (hasGui(expanded)) return expanded;
+        allocator.free(expanded);
+    }
+
+    const exe_dir = std.fs.path.dirname(exe) orelse ".";
+    const suffixes = [_][]const u8{
+        "../share/voipdialer/gui", // <prefix>/bin -> <prefix>/share
+        "../../gui", // zig-out/bin -> <checkout>/gui
+        "gui",
+    };
+    for (suffixes) |suffix| {
+        const dir = try std.fs.path.join(allocator, &.{ exe_dir, suffix });
+        if (hasGui(dir)) return dir;
+        allocator.free(dir);
+    }
+    return error.GuiNotFound;
+}
+
+fn hasGui(dir: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/shell.qml", .{dir}) catch return false;
+    std.fs.cwd().access(path, .{}) catch return false;
+    return true;
+}
+
+test "gui config is found in the checkout and next to an installed binary" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("gui");
+    try tmp.dir.writeFile(.{ .sub_path = "gui/shell.qml", .data = "// panel" });
+    try tmp.dir.makePath("zig-out/bin");
+    try tmp.dir.makePath("prefix/bin");
+    try tmp.dir.makePath("prefix/share/voipdialer/gui");
+    try tmp.dir.writeFile(.{ .sub_path = "prefix/share/voipdialer/gui/shell.qml", .data = "// panel" });
+
+    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(root);
+
+    const checkout_exe = try std.fs.path.join(std.testing.allocator, &.{ root, "zig-out", "bin", "voipdialer" });
+    defer std.testing.allocator.free(checkout_exe);
+    const checkout = try findGuiDir(std.testing.allocator, checkout_exe);
+    defer std.testing.allocator.free(checkout);
+    try std.testing.expect(std.mem.endsWith(u8, checkout, "/gui"));
+    try std.testing.expect(!std.mem.endsWith(u8, checkout, "zig-out/gui"));
+
+    const installed_exe = try std.fs.path.join(std.testing.allocator, &.{ root, "prefix", "bin", "voipdialer" });
+    defer std.testing.allocator.free(installed_exe);
+    const installed = try findGuiDir(std.testing.allocator, installed_exe);
+    defer std.testing.allocator.free(installed);
+    try std.testing.expect(std.mem.endsWith(u8, installed, "share/voipdialer/gui"));
+}
+
+// --- IPC (GUI frontend) -----------------------------------------------------
+
+/// Machine-readable control loop for the Quickshell frontend: one JSON object
+/// per line on stdout, one command per line on stdin. Human-readable logging
+/// still goes to stderr through `util`.
+fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
+    // Strings applied from the panel's Setup tab live here, so `cfg` never owns
+    // memory it would have to free one field at a time.
+    var edit_arena = std.heap.ArenaAllocator.init(allocator);
+    defer edit_arena.deinit();
+
+    var ep = try Endpoint.init(allocator, cfg, store);
+    // Saving settings rebuilds the endpoint in place, so the deferred cleanup
+    // has to know whether `ep` currently points at a live one.
+    var ep_live = true;
+    defer if (ep_live) ep.deinit();
+
+    if (cfg.server.register) _ = ep.register() catch false;
+
+    const reader = try LineReader.start(allocator);
+    defer reader.stop();
+
+    const out = std.io.getStdOut().writer();
+    try ipcEvent2(out, "ready", "account", cfg.localNumber(), "domain", cfg.sipDomain());
+
+    // Only state changes are written, so the GUI repaints instead of polling.
+    var last_state: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(last_state);
+    var force_state = false;
+    var job: ?*Job = null;
+
+    while (true) {
+        if (reader.isClosed()) break;
+        ep.pump();
+
+        // Queued messages finish inside pump(); tell the panel each verdict.
+        while (ep.nextOutboxReport()) |report_in| {
+            var report = report_in;
+            defer report.deinit(allocator);
+            switch (report) {
+                .sent => |s| {
+                    saveMessage(store, "out", s.peer, s.body, true);
+                    try ipcEvent2(out, "message_sent", "peer", s.peer, "text", s.body);
+                    try ipcThreads(allocator, store, out);
+                },
+                .failed => |f| {
+                    try out.writeAll("{\"type\":\"event\",\"event\":\"message_failed\",\"peer\":");
+                    try writeJsonString(out, f.peer);
+                    try out.writeAll(",\"message\":");
+                    try writeJsonString(out, f.message);
+                    try out.writeAll(",\"text\":");
+                    try writeJsonString(out, f.body);
+                    try out.writeAll("}\n");
+                },
+            }
+        }
+
+        if (job) |j| {
+            if (j.done.load(.acquire)) {
+                try emitJobResult(out, j);
+                j.destroy();
+                job = null;
+            }
+        }
+
+        while (ep.waitEvent(0)) |event| {
+            switch (event) {
+                .incoming_call => |call| {
+                    const ev = event;
+                    if (ep.info().state != .idle) {
+                        ep.decline(486);
+                        try ipcEventField(out, "busy", "from", call.from_user);
+                    } else {
+                        try ipcEvent2(out, "incoming_call", "from", call.from_user, "display", call.display);
+                        if (cfg.dial.auto_answer) ep.answer() catch {};
+                    }
+                    ep.destroyEvent(ev);
+                },
+                .incoming_message => |msg| {
+                    const ev = event;
+                    saveMessage(store, "in", msg.from_user, msg.body, false);
+                    try ipcEvent2(out, "message", "from", msg.from_user, "text", msg.body);
+                    ep.destroyEvent(ev);
+                },
+                .remote_bye, .remote_cancel => {
+                    ep.destroyEvent(event);
+                    if (ep.info().state != .idle) {
+                        ep.remoteHangup();
+                        try ipcEvent(out, "remote_hangup");
+                    }
+                },
+                .dtmf => |digit| {
+                    ep.destroyEvent(event);
+                    var buf: [1]u8 = .{if (digit < 10) '0' + digit else if (digit == 10) '*' else '#'};
+                    try ipcEventField(out, "dtmf", "digit", &buf);
+                },
+                .socket_error => |message| {
+                    ep.destroyEvent(event);
+                    try ipcEventField(out, "error", "message", message);
+                },
+            }
+        }
+
+        const state = try ipcState(allocator, ep, store);
+        defer allocator.free(state);
+        if (force_state or !std.mem.eql(u8, state, last_state)) {
+            force_state = false;
+            allocator.free(last_state);
+            last_state = try allocator.dupe(u8, state);
+            try out.writeAll(state);
+            try out.writeByte('\n');
+        }
+
+        const line = reader.next(50) orelse continue;
+        defer allocator.free(line);
+
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const cmd = words.next() orelse continue;
+
+        if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit")) break;
+        if (std.mem.eql(u8, cmd, "call") or std.mem.eql(u8, cmd, "dial")) {
+            const target = words.next() orelse {
+                try ipcEventField(out, "error", "message", "usage: call <number|sip:user@domain>");
+                continue;
+            };
+            const number = try resolveTarget(allocator, cfg, target);
+            defer allocator.free(number);
+            ep.placeCall(number, false) catch |e| {
+                try ipcEventField(out, "error", "message", errorText(e));
+                continue;
+            };
+        } else if (std.mem.eql(u8, cmd, "answer")) {
+            ep.answer() catch |e| try ipcEventField(out, "error", "message", errorText(e));
+        } else if (std.mem.eql(u8, cmd, "decline")) {
+            ep.decline(486);
+        } else if (std.mem.eql(u8, cmd, "hangup")) {
+            ep.hangup("answered");
+        } else if (std.mem.eql(u8, cmd, "mute")) {
+            _ = ep.mute();
+        } else if (std.mem.eql(u8, cmd, "hold")) {
+            if (ep.toggleHold()) |_| {
+                force_state = true;
+            } else |e| {
+                try ipcEventField(out, "error", "message", errorText(e));
+            }
+        } else if (std.mem.eql(u8, cmd, "record")) {
+            if (ep.info().state == .active) {
+                _ = ep.toggleRecording();
+                force_state = true;
+            } else {
+                try ipcEventField(out, "error", "message", "no active call");
+            }
+        } else if (std.mem.eql(u8, cmd, "dtmf") or
+            (cmd.len > 1 and cmd[0] == 'd' and std.ascii.isDigit(cmd[1])))
+        {
+            const digits = if (std.mem.eql(u8, cmd, "dtmf"))
+                (words.next() orelse "")
+            else
+                cmd[1..];
+            if (digits.len > 0) ep.sendDtmf(digits);
+        } else if (std.mem.eql(u8, cmd, "register")) {
+            if (ep.register() catch false) {
+                try ipcEvent(out, "registered");
+            } else {
+                try ipcEvent(out, "register_failed");
+            }
+        } else if (std.mem.eql(u8, cmd, "status")) {
+            force_state = true;
+        } else if (std.mem.eql(u8, cmd, "contacts")) {
+            try ipcContacts(allocator, cfg, out, ipcRest(line, cmd));
+        } else if (std.mem.eql(u8, cmd, "threads")) {
+            try ipcThreads(allocator, store, out);
+        } else if (std.mem.eql(u8, cmd, "thread")) {
+            const peer = words.next() orelse {
+                try ipcEventField(out, "error", "message", "usage: thread <peer>");
+                continue;
+            };
+            try ipcThread(allocator, store, out, peer);
+        } else if (std.mem.eql(u8, cmd, "sms")) {
+            const rest = ipcRest(line, cmd);
+            const split = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+            const peer = rest[0..split];
+            const body = std.mem.trim(u8, rest[split..], " \t");
+            if (peer.len == 0 or body.len == 0) {
+                try ipcEventField(out, "error", "message", "usage: sms <peer> <text>");
+                continue;
+            }
+            const number = try resolveTarget(allocator, cfg, peer);
+            defer allocator.free(number);
+            // Queued: the panel keeps working while the server answers. The
+            // message is stored when `message_sent` comes back.
+            ep.queueMessage(number, body) catch |e| {
+                try ipcEventField(out, "error", "message", errorText(e));
+                continue;
+            };
+            try out.writeAll("{\"type\":\"sms\",\"peer\":");
+            try writeJsonString(out, peerOf(number));
+            try out.writeAll("}\n");
+        } else if (std.mem.eql(u8, cmd, "settings")) {
+            const json = settings.toJson(allocator, cfg) catch |e| {
+                try ipcEventField(out, "error", "message", @errorName(e));
+                continue;
+            };
+            defer allocator.free(json);
+            // The picker's device lists travel with the settings, so opening
+            // the tab is one round trip and a rescan is just asking again.
+            var capture = devices.detect(allocator, true);
+            defer capture.deinit();
+            var playback = devices.detect(allocator, false);
+            defer playback.deinit();
+            try out.writeAll("{\"type\":\"settings\",\"path\":");
+            try writeJsonString(out, cfg.path);
+            try out.writeAll(",\"settings\":");
+            try out.writeAll(json);
+            try out.writeAll(",\"capture_devices\":");
+            try ipcDeviceList(out, capture.items);
+            try out.writeAll(",\"playback_devices\":");
+            try ipcDeviceList(out, playback.items);
+            try out.writeAll("}\n");
+        } else if (std.mem.eql(u8, cmd, "save-settings")) {
+            // Apply onto a copy first: a rejected object must leave both the
+            // running config and the file untouched.
+            var next = cfg.*;
+            settings.apply(&next, edit_arena.allocator(), ipcRest(line, cmd)) catch |e| {
+                const message = if (e == error.InvalidSettings)
+                    "settings rejected - check the values"
+                else
+                    @errorName(e);
+                try ipcEventField(out, "error", "message", message);
+                continue;
+            };
+            settings.save(&next) catch |e| {
+                try ipcEventField(out, "error", "message", @errorName(e));
+                continue;
+            };
+            // The message store holds the old data directory open, so moving
+            // it is the one change only a new process can make.
+            const moved_data = !std.mem.eql(u8, cfg.storage.dir, next.storage.dir);
+            cfg.* = next;
+            if (moved_data) {
+                try ipcEvent(out, "settings_saved");
+                break;
+            }
+            // The file and the running config now agree. The endpoint is torn
+            // down and rebuilt from the new values, so the panel keeps its
+            // connection instead of restarting the dialer child.
+            ep.deinit();
+            ep_live = false;
+            ep = Endpoint.init(allocator, cfg, store) catch |e| {
+                // Something about the new values cannot be opened (an
+                // unresolvable host, say). The file is saved, so fall back to
+                // the old behaviour: report it and let the panel restart us.
+                try ipcEventField(out, "error", "message", errorText(e));
+                try ipcEvent(out, "settings_saved");
+                break;
+            };
+            ep_live = true;
+            if (cfg.server.register) _ = ep.register() catch false;
+            force_state = true;
+            try ipcEvent2(out, "settings_applied", "account", cfg.localNumber(), "domain", cfg.sipDomain());
+        } else if (std.mem.eql(u8, cmd, "history")) {
+            const limit = std.fmt.parseInt(usize, ipcRest(line, cmd), 10) catch 20;
+            try ipcHistory(store, out, limit);
+        } else if (std.mem.eql(u8, cmd, "sync")) {
+            if (job != null) {
+                try ipcEventField(out, "error", "message", "a background job is already running");
+                continue;
+            }
+            job = startJob(cfg, .contacts, "", "") catch |e| {
+                try ipcEventField(out, "error", "message", @errorName(e));
+                continue;
+            };
+            try out.writeAll("{\"type\":\"sync\",\"state\":\"started\"}\n");
+        } else if (std.mem.eql(u8, cmd, "summary") or std.mem.eql(u8, cmd, "summarize")) {
+            const peer = words.next() orelse {
+                try ipcEventField(out, "error", "message", "usage: summary <peer>");
+                continue;
+            };
+            if (job != null) {
+                try ipcEventField(out, "error", "message", "a background job is already running");
+                continue;
+            }
+            const transcript = threadTranscript(allocator, store, peer) catch |e| {
+                try ipcEventField(out, "error", "message", @errorName(e));
+                continue;
+            };
+            defer allocator.free(transcript);
+            if (transcript.len == 0) {
+                try ipcEventField(out, "error", "message", "no messages in that conversation");
+                continue;
+            }
+            job = startJob(cfg, .summary, peer, transcript) catch |e| {
+                try ipcEventField(out, "error", "message", @errorName(e));
+                continue;
+            };
+            try out.writeAll("{\"type\":\"summary\",\"peer\":");
+            try writeJsonString(out, peer);
+            try out.writeAll(",\"state\":\"started\"}\n");
+        } else {
+            try ipcEventField(out, "error", "message", "unknown command (try call, answer, decline, hangup, mute, hold, record, dtmf, register, contacts, threads, thread, sms, history, sync, summary)");
+        }
+    }
+
+    if (ep.isRegistered()) ep.unregister();
+    return 0;
+}
+
+/// One state line: written only when the rendering differs from the last one.
+fn ipcState(allocator: std.mem.Allocator, ep: *Endpoint, store: *Store) ![]u8 {
+    const info = ep.info();
+    var buf = std.ArrayList(u8).init(allocator);
+    errdefer buf.deinit();
+    const w = buf.writer();
+    try w.print("{{\"type\":\"state\",\"state\":\"{s}\",\"registered\":{s},\"peer\":", .{
+        @tagName(info.state),
+        if (info.registered) "true" else "false",
+    });
+    try writeJsonString(w, info.peer);
+    try w.print(",\"duration\":{d},\"muted\":{s},\"held\":{s},\"recording\":{s},\"unread\":{d}}}", .{
+        info.duration_s,
+        if (info.muted) "true" else "false",
+        if (info.held) "true" else "false",
+        if (info.recording.len > 0) "true" else "false",
+        store.unreadCount(),
+    });
+    return buf.toOwnedSlice();
+}
+
+fn ipcDeviceList(w: anytype, items: []const devices.Device) !void {
+    try w.writeByte('[');
+    for (items, 0..) |device, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, device.name);
+        try w.writeAll(",\"description\":");
+        try writeJsonString(w, device.description);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
+
+fn ipcEvent(w: anytype, name: []const u8) !void {
+    try w.print("{{\"type\":\"event\",\"event\":\"{s}\"}}\n", .{name});
+}
+
+fn ipcEventField(w: anytype, name: []const u8, field: []const u8, value: []const u8) !void {
+    try w.print("{{\"type\":\"event\",\"event\":\"{s}\",\"{s}\":", .{ name, field });
+    try writeJsonString(w, value);
+    try w.writeAll("}\n");
+}
+
+fn ipcEvent2(w: anytype, name: []const u8, k1: []const u8, v1: []const u8, k2: []const u8, v2: []const u8) !void {
+    try w.print("{{\"type\":\"event\",\"event\":\"{s}\",\"{s}\":", .{ name, k1 });
+    try writeJsonString(w, v1);
+    try w.print(",\"{s}\":", .{k2});
+    try writeJsonString(w, v2);
+    try w.writeAll("}\n");
+}
+
+/// Everything after the command word, trimmed: `sms 1001 see you` -> `1001 see you`.
+fn ipcRest(line: []const u8, cmd: []const u8) []const u8 {
+    const start = @intFromPtr(cmd.ptr) - @intFromPtr(line.ptr) + cmd.len;
+    if (start >= line.len) return "";
+    return std.mem.trim(u8, line[start..], " \t");
+}
+
+/// Snapshot of the cached phone book, optionally filtered by name or number.
+/// The GUI filters locally; the query form is there for scripting.
+fn ipcContacts(allocator: std.mem.Allocator, cfg: *Config, out: anytype, query: []const u8) !void {
+    var book = contacts_mod.Book.init(allocator, cfg.storage.dir) catch {
+        try out.writeAll("{\"type\":\"contacts\",\"items\":[]}\n");
+        return;
+    };
+    defer book.deinit();
+
+    try out.writeAll("{\"type\":\"contacts\",\"items\":[");
+    var shown: usize = 0;
+    for (book.entries.items) |entry| {
+        if (query.len > 0 and !contacts_mod.nameMatches(entry.name, query) and
+            std.mem.indexOf(u8, entry.number, query) == null) continue;
+        if (shown > 0) try out.writeByte(',');
+        try out.writeAll("{\"name\":");
+        try writeJsonString(out, entry.name);
+        try out.writeAll(",\"number\":");
+        try writeJsonString(out, entry.number);
+        try out.writeByte('}');
+        shown += 1;
+        if (shown >= 500) break;
+    }
+    try out.writeAll("]}\n");
+}
+
+/// One row per conversation, most recent first.
+fn ipcThreads(allocator: std.mem.Allocator, store: *Store, out: anytype) !void {
+    const peers = try store.peers(allocator);
+    defer {
+        for (peers) |p| allocator.free(p);
+        allocator.free(peers);
+    }
+
+    try out.writeAll("{\"type\":\"threads\",\"items\":[");
+    var first = true;
+    for (peers) |peer| {
+        const msgs = store.messagesWith(peer) catch continue;
+        defer {
+            for (msgs) |*m| m.deinit(allocator);
+            allocator.free(msgs);
+        }
+        var unread: usize = 0;
+        for (msgs) |m| {
+            if (m.direction.len > 0 and m.direction[0] == 'i' and !m.read) unread += 1;
+        }
+        if (!first) try out.writeByte(',');
+        first = false;
+        try out.writeAll("{\"peer\":");
+        try writeJsonString(out, peer);
+        try out.print(",\"unread\":{d},\"count\":{d},\"last\":", .{ unread, msgs.len });
+        try writeJsonString(out, if (msgs.len > 0) msgs[msgs.len - 1].body else "");
+        try out.print(",\"at\":{d}}}", .{if (msgs.len > 0) msgs[msgs.len - 1].ts_ms else 0});
+    }
+    try out.writeAll("]}\n");
+}
+
+/// Full conversation with one peer, oldest first, and mark it read.
+fn ipcThread(allocator: std.mem.Allocator, store: *Store, out: anytype, peer: []const u8) !void {
+    const msgs = try store.messagesWith(peer);
+    defer {
+        for (msgs) |*m| m.deinit(allocator);
+        allocator.free(msgs);
+    }
+
+    try out.writeAll("{\"type\":\"thread\",\"peer\":");
+    try writeJsonString(out, peer);
+    try out.writeAll(",\"items\":[");
+    for (msgs, 0..) |m, i| {
+        if (i > 0) try out.writeByte(',');
+        try out.writeAll("{\"dir\":");
+        try writeJsonString(out, m.direction);
+        try out.writeAll(",\"text\":");
+        try writeJsonString(out, m.body);
+        try out.print(",\"at\":{d}}}", .{m.ts_ms});
+    }
+    try out.writeAll("]}\n");
+
+    store.markRead(peer);
+}
+
+/// Recent calls, newest first, with the AI summary when one exists.
+fn ipcHistory(store: *Store, out: anytype, limit: usize) !void {
+    try out.writeAll("{\"type\":\"history\",\"items\":[");
+    var shown: usize = 0;
+    var i = store.calls.items.len;
+    while (i > 0 and shown < limit) {
+        i -= 1;
+        const rec = store.calls.items[i];
+        if (shown > 0) try out.writeByte(',');
+        shown += 1;
+        try out.writeAll("{\"peer\":");
+        try writeJsonString(out, rec.peer);
+        try out.writeAll(",\"dir\":");
+        try writeJsonString(out, rec.direction);
+        try out.print(",\"at\":{d},\"duration\":{d},\"status\":", .{ rec.started_ms, rec.duration_s });
+        try writeJsonString(out, rec.status);
+        try out.writeAll(",\"summary\":");
+        try writeJsonString(out, rec.summary);
+        try out.writeByte('}');
+    }
+    try out.writeAll("]}\n");
+}
+
+/// Join a conversation into the transcript the AI summariser expects.
+fn threadTranscript(allocator: std.mem.Allocator, store: *Store, peer: []const u8) ![]u8 {
+    const msgs = try store.messagesWith(peer);
+    defer {
+        for (msgs) |*m| m.deinit(allocator);
+        allocator.free(msgs);
+    }
+
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+    for (msgs) |m| {
+        const who = if (m.direction.len > 0 and m.direction[0] == 'i') "them" else "me";
+        try out.writer().print("[{s}] {s}\n", .{ who, m.body });
+    }
+    return out.toOwnedSlice();
+}
+
+// --- background jobs for the panel ------------------------------------------
+
+const JobKind = enum { contacts, summary };
+
+/// A long task (contact download, AI thread summary) on its own thread, so a
+/// slow HTTP server or model never stalls the control channel. Fields are
+/// published by the worker before `done` is set; the owner reads them after
+/// seeing `done` and frees everything with the page allocator.
+const Job = struct {
+    kind: JobKind,
+    peer: []u8 = "",
+    transcript: []u8 = "",
+    thread: ?std.Thread = null,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ok: bool = false,
+    count: usize = 0,
+    text: []u8 = "",
+
+    fn destroy(self: *Job) void {
+        if (self.done.load(.acquire)) {
+            if (self.thread) |t| t.join();
+        }
+        const page = std.heap.page_allocator;
+        if (self.peer.len > 0) page.free(self.peer);
+        if (self.transcript.len > 0) page.free(self.transcript);
+        if (self.text.len > 0) page.free(self.text);
+        page.destroy(self);
+    }
+};
+
+fn setJobText(job: *Job, text: []const u8) void {
+    job.text = std.heap.page_allocator.dupe(u8, text) catch "";
+}
+
+fn startJob(cfg: *const Config, kind: JobKind, peer: []const u8, transcript: []const u8) !*Job {
+    const page = std.heap.page_allocator;
+    const job = try page.create(Job);
+    job.* = .{ .kind = kind };
+    if (peer.len > 0) {
+        job.peer = page.dupe(u8, peer) catch |e| {
+            page.destroy(job);
+            return e;
+        };
+    }
+    if (transcript.len > 0) {
+        job.transcript = page.dupe(u8, transcript) catch |e| {
+            if (job.peer.len > 0) page.free(job.peer);
+            page.destroy(job);
+            return e;
+        };
+    }
+    job.thread = std.Thread.spawn(.{}, jobWorker, .{ job, cfg }) catch |e| {
+        if (job.peer.len > 0) page.free(job.peer);
+        if (job.transcript.len > 0) page.free(job.transcript);
+        page.destroy(job);
+        return e;
+    };
+    return job;
+}
+
+fn jobWorker(job: *Job, cfg: *const Config) void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+
+    switch (job.kind) {
+        .contacts => syncContactsJob(cfg, alloc, job),
+        .summary => summarizeThreadJob(cfg, alloc, job),
+    }
+    job.done.store(true, .release);
+}
+
+fn syncContactsJob(cfg: *const Config, alloc: std.mem.Allocator, job: *Job) void {
+    if (cfg.contacts.url.len == 0) {
+        setJobText(job, "contacts.url is not set");
+        return;
+    }
+
+    var response = http.get(alloc, cfg.contacts.url, .{ .verify_tls = cfg.contacts.tls_verify }) catch |e| {
+        setJobText(job, @errorName(e));
+        return;
+    };
+    defer response.deinit(alloc);
+    if (!response.ok()) {
+        var buf: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "server returned HTTP {d}", .{response.status}) catch "server error";
+        setJobText(job, text);
+        return;
+    }
+
+    const entries = contacts_mod.parse(alloc, response.body) catch |e| {
+        setJobText(job, @errorName(e));
+        return;
+    };
+    if (entries.len == 0) {
+        setJobText(job, "no contacts in the response");
+        return;
+    }
+    defer alloc.free(entries);
+
+    var book = contacts_mod.Book.init(alloc, cfg.storage.dir) catch |e| {
+        setJobText(job, @errorName(e));
+        return;
+    };
+    defer book.deinit();
+    book.replace(entries);
+    book.save() catch |e| {
+        setJobText(job, @errorName(e));
+        return;
+    };
+
+    job.count = book.count();
+    job.ok = true;
+    util.info("contacts synced: {d} entries", .{job.count});
+}
+
+fn summarizeThreadJob(cfg: *const Config, alloc: std.mem.Allocator, job: *Job) void {
+    var client = ai.Client.init(alloc, cfg);
+    if (!client.available()) {
+        setJobText(job, "AI is not configured");
+        return;
+    }
+    const summary = client.summarizeConversation(job.peer, job.transcript) catch |e| {
+        setJobText(job, @errorName(e));
+        return;
+    };
+    defer alloc.free(summary);
+
+    setJobText(job, summary);
+    job.ok = true;
+}
+
+/// The one line that tells the panel a background job finished.
+fn emitJobResult(out: anytype, job: *Job) !void {
+    switch (job.kind) {
+        .contacts => {
+            try out.writeAll("{\"type\":\"sync\",\"state\":");
+            try writeJsonString(out, if (job.ok) "done" else "failed");
+            if (job.ok) {
+                try out.print(",\"count\":{d}}}\n", .{job.count});
+            } else {
+                try out.writeAll(",\"message\":");
+                try writeJsonString(out, job.text);
+                try out.writeAll("}\n");
+            }
+        },
+        .summary => {
+            try out.writeAll("{\"type\":\"summary\",\"peer\":");
+            try writeJsonString(out, job.peer);
+            try out.writeAll(",\"state\":");
+            try writeJsonString(out, if (job.ok) "done" else "failed");
+            try out.writeAll(if (job.ok) ",\"text\":" else ",\"message\":");
+            try writeJsonString(out, job.text);
+            try out.writeAll("}\n");
+        },
+    }
+}
+
+fn writeJsonString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        else => {
+            if (c < 0x20) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c);
+        },
+    };
+    try w.writeByte('"');
+}
+
+test "ipc conversation and history lines are valid json" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(root);
+
+    var store = try Store.init(std.testing.allocator, root);
+    defer store.deinit();
+
+    const peer = "1001";
+    const peer_ref = peer;
+    _ = try store.addMessage(.{
+        .id = try std.testing.allocator.dupe(u8, ""),
+        .direction = try std.testing.allocator.dupe(u8, "in"),
+        .peer = try std.testing.allocator.dupe(u8, peer_ref),
+        .body = try std.testing.allocator.dupe(u8, "hi \"there\""),
+    });
+    _ = try store.addCall(.{
+        .id = try std.testing.allocator.dupe(u8, ""),
+        .direction = try std.testing.allocator.dupe(u8, "out"),
+        .peer = try std.testing.allocator.dupe(u8, peer_ref),
+        .status = try std.testing.allocator.dupe(u8, "answered"),
+        .duration_s = 42,
+    });
+
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+
+    try ipcThreads(std.testing.allocator, &store, buf.writer());
+    try ipcThread(std.testing.allocator, &store, buf.writer(), peer_ref);
+    try ipcHistory(&store, buf.writer(), 10);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimRight(u8, buf.items, "\n"), '\n');
+    var seen: usize = 0;
+    while (lines.next()) |line| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const kind = obj.get("type").?.string;
+        const items = obj.get("items").?.array.items;
+        try std.testing.expect(items.len == 1);
+        if (std.mem.eql(u8, kind, "thread")) {
+            try std.testing.expectEqualStrings("hi \"there\"", items[0].object.get("text").?.string);
+        }
+        if (std.mem.eql(u8, kind, "history")) {
+            try std.testing.expectEqual(@as(i64, 42), items[0].object.get("duration").?.integer);
+        }
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), seen);
+}
+
+test "ipc json strings are escaped" {
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+    try writeJsonString(buf.writer(), "a\"b\\c\nd\x01");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", buf.items);
+}
+
+fn printShellHelp() void {
+    std.debug.print(
+        \\
+        \\Commands:
+        \\  call <number|uri>   place a call (add --video for H.264 video)
+        \\  video <number>      call with video
+        \\  sms <number> <text> send a SIP text message
+        \\  contacts [sync|find <name>]  show, refresh or search the phone book
+        \\  inbox [peer]        read messages
+        \\  calls               call history with AI summaries
+        \\  summarize <id|last> summarize a recorded call
+        \\  answer / decline    handle an incoming call
+        \\  hangup              end the current call
+        \\  status              account and call state
+        \\  register            (re)register with the server
+        \\  quit
+        \\
+    , .{});
+}
+
+fn printStatus(ep: *Endpoint, store: *Store) void {
+    const info = ep.info();
+    std.debug.print(
+        \\account:    {s}
+        \\local:      {s}:{d}
+        \\registered: {s}
+        \\state:      {s}
+        \\
+    , .{
+        ep.cfg.localNumber(),
+        ep.localUri(),
+        ep.sip_port,
+        if (info.registered) "yes" else "no",
+        @tagName(info.state),
+    });
+    if (info.state != .idle) {
+        std.debug.print("peer:       {s} ({d}s)\nmuted:      {s}\nrecording:  {s}\n", .{
+            info.peer,
+            info.duration_s,
+            if (info.muted) "yes" else "no",
+            info.recording,
+        });
+
+        var rtt_buf: [24]u8 = undefined;
+        const rtt = if (info.rtt_us) |us|
+            std.fmt.bufPrint(&rtt_buf, "{d} ms", .{us / 1000}) catch "?"
+        else
+            "unknown";
+        std.debug.print("media:      in {d} out {d} lost {d} jitter {d} ms rtt {s}\n", .{
+            info.rtp_in,
+            info.rtp_out,
+            info.lost,
+            info.jitter_us / 1000,
+            rtt,
+        });
+    }
+    std.debug.print("unread:     {d}\n", .{store.unreadCount()});
+}
+
+// --- in-call UI -------------------------------------------------------------
+
+fn callLoop(allocator: std.mem.Allocator, ep: *Endpoint, store: *Store, reader: *LineReader) !void {
+    std.debug.print(
+        \\
+        \\--- call ---  h: hang up   m: mute   d<digits>: DTMF   s: status
+        \\
+    , .{});
+
+    var prompted = false;
+
+    while (true) {
+        ep.pump();
+
+        if (ep.waitEvent(120)) |event| {
+            var still_active = true;
+            _ = handleCallEvent(ep, store, event, &still_active);
+            if (!still_active) break;
+            prompted = false;
+        }
+
+        if (!prompted) {
+            std.debug.print("call> ", .{});
+            prompted = true;
+        }
+
+        const line = reader.next(60) orelse continue;
+        defer allocator.free(line);
+        if (line.len == 0) {
+            prompted = false;
+            continue;
+        }
+        prompted = false;
+
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const cmd = words.next() orelse continue;
+
+        if (std.mem.eql(u8, cmd, "h") or std.mem.eql(u8, cmd, "hangup") or std.mem.eql(u8, cmd, "q")) {
+            ep.hangup("answered");
+            break;
+        } else if (std.mem.eql(u8, cmd, "m") or std.mem.eql(u8, cmd, "mute")) {
+            const muted = ep.mute();
+            std.debug.print("{s}\n", .{if (muted) "muted" else "unmuted"});
+        } else if (std.mem.eql(u8, cmd, "s") or std.mem.eql(u8, cmd, "status")) {
+            printStatus(ep, store);
+        } else if (cmd.len > 1 and (cmd[0] == 'd' or cmd[0] == '*')) {
+            const digits = if (cmd[0] == 'd') cmd[1..] else line;
+            ep.sendDtmf(digits);
+            std.debug.print("sent DTMF {s}\n", .{digits});
+        } else {
+            std.debug.print("in call: h hang up, m mute, d<digits> DTMF, s status\n", .{});
+        }
+    }
+
+    std.debug.print("--- call ended ---\n", .{});
+}
+
+/// Handle an event while a call is up. Returns true if it was consumed.
+fn handleCallEvent(ep: *Endpoint, store: *Store, event: endpoint.Event, active: *bool) bool {
+    switch (event) {
+        .remote_bye, .remote_cancel => {
+            ep.destroyEvent(event);
+            std.debug.print("\nremote party hung up\n", .{});
+            ep.remoteHangup();
+            active.* = false;
+            return true;
+        },
+        .incoming_message => |msg| {
+            const ev = event;
+            saveMessage(store, "in", msg.from_user, msg.body, false);
+            std.debug.print("\nSMS from {s}: {s}\n", .{ msg.from_user, msg.body });
+            ep.destroyEvent(ev);
+            return true;
+        },
+        .incoming_call => |call| {
+            const ev = event;
+            std.debug.print("\nsecond call from {s} rejected (busy)\n", .{call.from_user});
+            ep.decline(486);
+            ep.destroyEvent(ev);
+            return true;
+        },
+        .dtmf => |d| {
+            ep.destroyEvent(event);
+            std.debug.print("\nDTMF from peer: {c}\n", .{d});
+            return true;
+        },
+        .socket_error => |e| {
+            ep.destroyEvent(event);
+            util.err("socket: {s}", .{e});
+            return true;
+        },
+    }
+}
+
+// --- stdin reader -----------------------------------------------------------
+
+/// Reads stdin on a background thread so the UI can also watch SIP events.
+pub const LineReader = struct {
+    allocator: std.mem.Allocator,
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    lines: std.ArrayList([]u8),
+    closed: bool = false,
+    thread: ?std.Thread = null,
+
+    pub fn start(allocator: std.mem.Allocator) !*LineReader {
+        const self = try allocator.create(LineReader);
+        self.* = .{ .allocator = allocator, .lines = std.ArrayList([]u8).init(allocator) };
+        self.thread = try std.Thread.spawn(.{}, LineReader.readLoop, .{self});
+        return self;
+    }
+
+    fn readLoop(self: *LineReader) void {
+        const stdin = std.io.getStdIn();
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const line = stdin.reader().readUntilDelimiterOrEof(&buf, '\n') catch break;
+            if (line == null) break;
+            const trimmed = std.mem.trim(u8, line.?, " \t\r");
+            const copy = self.allocator.dupe(u8, trimmed) catch break;
+            self.mutex.lock();
+            self.lines.append(copy) catch {
+                self.mutex.unlock();
+                self.allocator.free(copy);
+                break;
+            };
+            self.cond.signal();
+            self.mutex.unlock();
+        }
+        self.mutex.lock();
+        self.closed = true;
+        self.cond.broadcast();
+        self.mutex.unlock();
+    }
+
+    /// Next line, or null after the timeout. The caller owns the string.
+    pub fn next(self: *LineReader, timeout_ms: u64) ?[]u8 {
+        const deadline = util.monoMs() + timeout_ms;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        while (self.lines.items.len == 0) {
+            if (self.closed) return null;
+            const now = util.monoMs();
+            if (now >= deadline) return null;
+            self.cond.timedWait(&self.mutex, @as(u64, @min(deadline - now, 50)) * std.time.ns_per_ms) catch {};
+        }
+        return self.lines.orderedRemove(0);
+    }
+
+    /// True once stdin reached EOF, so a control loop can stop cleanly.
+    pub fn isClosed(self: *LineReader) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.closed;
+    }
+
+    /// Stop consuming input. The reader thread may stay blocked on stdin; it
+    /// exits when the process does.
+    pub fn stop(self: *LineReader) void {
+        self.mutex.lock();
+        self.closed = true;
+        self.mutex.unlock();
+        self.cond.broadcast();
+        if (self.thread) |t| t.detach();
+        self.thread = null;
+    }
+};
+
+fn readLine(allocator: std.mem.Allocator, max: usize) ![]u8 {
+    const stdin = std.io.getStdIn();
+    const line = try stdin.reader().readUntilDelimiterOrEofAlloc(allocator, '\n', max) orelse
+        return allocator.dupe(u8, "");
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    if (trimmed.len == line.len) return line;
+    const out = try allocator.dupe(u8, trimmed);
+    allocator.free(line);
+    return out;
+}

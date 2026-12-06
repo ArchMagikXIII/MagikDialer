@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""A tiny fake SIP server used to exercise voipdialer end to end.
+
+It speaks just enough SIP to verify a real client:
+  * REGISTER with MD5 digest authentication (challenge, then verify)
+  * OPTIONS
+  * INVITE/ACK/BYE with an SDP answer, plus a 440 Hz RTP audio stream
+  * MESSAGE in both directions
+
+Everything it does is logged to stdout.
+"""
+import base64
+import hashlib
+import math
+import os
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+
+LISTEN = ("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 25060)
+REALM = "voipdialer-test"
+USER = "1001"
+PASSWORD = "secret"
+NONCE = "abcdef1234567890"
+SERVER_TAG = "srvtag42"
+
+lock = threading.Lock()
+contacts = []
+call_state = {"rtp": None, "stop": threading.Event()}
+INVITE_AFTER_REGISTER = os.environ.get("INVITE_AFTER_REGISTER") == "1"
+VIDEO = os.environ.get("VIDEO") == "1"
+RETRANSMIT = os.environ.get("RETRANSMIT") == "1"
+incoming_started = {"value": False}
+video_count = {"packets": 0}
+
+
+def log(*args):
+    print("[server]", *args, flush=True)
+
+
+# --- SIP plumbing ----------------------------------------------------------
+
+class Request:
+    def __init__(self, data):
+        self.raw = data
+        head, _, self.body = data.partition(b"\r\n\r\n")
+        lines = head.decode("utf-8", "replace").split("\r\n")
+        self.start = lines[0]
+        parts = self.start.split(" ")
+        self.method = parts[0]
+        self.uri = parts[1] if len(parts) > 1 else ""
+        self.headers = {}
+        self.vias = []
+        for line in lines[1:]:
+            if ":" not in line:
+                continue
+            name, value = line.split(":", 1)
+            name = name.strip().lower()
+            value = value.strip()
+            if name == "via":
+                self.vias.append(value)
+            if name in self.headers:
+                self.headers[name] += "," + value
+            else:
+                self.headers[name] = value
+
+    def header(self, name, default=""):
+        return self.headers.get(name.lower(), default)
+
+
+def build_response(req, code, reason, extra=None, body=b"", content_type=None):
+    lines = [f"SIP/2.0 {code} {reason}"]
+    for via in req.vias:
+        lines.append(f"Via: {via}")
+    lines.append(f"From: {req.header('from')}")
+    to = req.header("to")
+    if "tag=" not in to:
+        to += f";tag={SERVER_TAG}"
+    lines.append(f"To: {to}")
+    lines.append(f"Call-ID: {req.header('call-id')}")
+    lines.append(f"CSeq: {req.header('cseq')}")
+    lines.append("Server: fake-sip")
+    if extra:
+        lines.extend(extra)
+    if content_type:
+        lines.append(f"Content-Type: {content_type}")
+    lines.append(f"Content-Length: {len(body)}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+def send(sock, data, addr):
+    sock.sendto(data, addr)
+
+
+def parse_auth(value):
+    params = {}
+    for key, quoted, bare in re.findall(r'(\w+)=(?:"([^"]*)"|([^,\s]+))', value):
+        params[key] = quoted if quoted else bare
+    return params
+
+
+def check_digest(req):
+    auth = req.header("authorization")
+    if not auth:
+        return False
+    p = parse_auth(auth)
+    if p.get("username") != USER or p.get("nonce") != NONCE:
+        return False
+    method = req.method
+    uri = p.get("uri", "")
+    ha1 = hashlib.md5(f"{USER}:{REALM}:{PASSWORD}".encode()).hexdigest()
+    ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
+    if p.get("qop") == "auth":
+        expected = hashlib.md5(
+            f"{ha1}:{NONCE}:{p.get('nc')}:{p.get('cnonce')}:auth:{ha2}".encode()
+        ).hexdigest()
+    else:
+        expected = hashlib.md5(f"{ha1}:{NONCE}:{ha2}".encode()).hexdigest()
+    ok = expected == p.get("response")
+    log(f"digest check: {'ok' if ok else 'MISMATCH'}")
+    return ok
+
+
+# --- audio ------------------------------------------------------------------
+
+def linear_to_ulaw(sample):
+    BIAS, CLIP = 0x84, 32635
+    sign = 0
+    if sample < 0:
+        sample = -sample
+        sign = 0x80
+    sample = min(sample, CLIP) + BIAS
+    exponent = 7
+    mask = 0x4000
+    while exponent > 0 and (sample & mask) == 0:
+        exponent -= 1
+        mask >>= 1
+    mantissa = (sample >> (exponent + 3)) & 0x0F
+    return (~(sign | (exponent << 4) | mantissa)) & 0xFF
+
+
+def tone_payload(index):
+    samples = []
+    for i in range(160):
+        n = index * 160 + i
+        samples.append(int(12000 * math.sin(2 * math.pi * 440 * n / 8000)))
+    return bytes(linear_to_ulaw(s) for s in samples)
+
+
+def rtcp_report(pkt):
+    """Return (kind, sender_ssrc, lsr_mid) for the first report in a compound."""
+    at = 0
+    while at + 4 <= len(pkt):
+        if (pkt[at] >> 6) != 2:
+            return None
+        pt = pkt[at + 1]
+        total = (struct.unpack("!H", pkt[at + 2:at + 4])[0] + 1) * 4
+        if total < 4 or at + total > len(pkt):
+            return None
+        body = pkt[at + 4:at + total]
+        if pt == 200 and len(body) >= 24:
+            ssrc, ntp_sec, ntp_frac = struct.unpack("!III", body[0:12])
+            return ("SR", ssrc, ((ntp_sec & 0xFFFF) << 16) | (ntp_frac >> 16))
+        if pt == 201 and len(body) >= 4:
+            return ("RR", struct.unpack("!I", body[0:4])[0], None)
+        at += total
+    return None
+
+
+def srtcp_index(pkt):
+    """The SRTCP index of a protected report, or None when it is plaintext.
+
+    The crypto itself is not checked here; only the envelope matters, since the
+    dialer's own unit tests cover the keystream and the tag. Only the first
+    eight octets of a protected packet stay readable, but that is enough: a
+    plaintext compound packet ends on a four-byte boundary, so leaving the
+    fourteen octets of the E/index word and the tag makes the tail land off
+    that boundary.
+    """
+    if len(pkt) < 22 or (pkt[0] >> 6) != 2:
+        return None
+    first = (struct.unpack("!H", pkt[2:4])[0] + 1) * 4
+    rest = len(pkt) - first - 14
+    if first < 8 or rest < 4 or rest % 4 != 0:
+        return None
+    word = struct.unpack("!I", pkt[len(pkt) - 14:len(pkt) - 10])[0]
+    if word & 0x80000000 == 0:
+        return None
+    return word & 0x7FFFFFFF
+
+
+def build_rr(reporter, about, lsr):
+    """A receiver report with one block, which is all a two-party call needs."""
+    block = struct.pack("!IIIIII", about, 0, 0, 0, lsr, 0)
+    return struct.pack("!BBH", 0x81, 201, 7) + struct.pack("!I", reporter) + block
+
+
+def build_sr(ssrc, packets, octets):
+    now = time.time() + 2208988800
+    secs = int(now)
+    frac = int((now - secs) * (1 << 32))
+    body = struct.pack("!IIIIII", ssrc, secs, frac, 0, packets, octets)
+    return struct.pack("!BBH", 0x80, 200, 6) + body
+
+
+def open_media():
+    """Bind an RTP socket and its RTCP companion (RTP port + 1).
+
+    The ports are advertised in SDP, so the client sends its reports where we
+    listen instead of having to follow our source address.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+
+    rtcp = None
+    try:
+        rtcp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rtcp.bind(("127.0.0.1", port + 1))
+        rtcp.settimeout(0.02)
+    except OSError as e:
+        log(f"RTCP receiver failed: {e}")
+        if rtcp is not None:
+            rtcp.close()
+        rtcp = None
+    return sock, port, rtcp
+
+
+def stream_rtp(target, stop, media=None):
+    seq = 1
+    ts = 160
+    frames = 0
+    if media is None:
+        sock, src_port, rtcp = open_media()
+    else:
+        sock, rtcp = media
+        src_port = sock.getsockname()[1]
+    target_rtcp = (target[0], target[1] + 1)
+
+    log(f"RTP -> {target} (reports from port {src_port}, RTCP {src_port + 1} -> {target_rtcp})")
+    while not stop.is_set() and frames < 500:
+        header = struct.pack("!BBHII", 0x80, 0, seq & 0xFFFF, ts & 0xFFFFFFFF, 0x12345678)
+        # One frame never goes out, so the client's report has a loss to show.
+        if frames != 20:
+            sock.sendto(header + tone_payload(frames), target)
+        frames += 1
+        seq += 1
+        ts += 160
+
+        if rtcp is not None:
+            try:
+                data, addr = rtcp.recvfrom(1500)
+            except socket.timeout:
+                data = None
+            if data:
+                index = srtcp_index(data)
+                if index is not None:
+                    log(f"SRTCP report from client (index {index}, {len(data)} bytes)")
+                report = None if index is not None else rtcp_report(data)
+                if report:
+                    kind, ssrc, lsr = report
+                    log(f"RTCP {kind} from client ({len(data)} bytes)")
+                    if kind == "SR":
+                        # Echo the SR so the client can measure the round trip.
+                        rtcp.sendto(build_rr(0x12345678, ssrc, lsr), addr)
+            if frames == 50:
+                # Our own report, so the client's block has an LSR/DLSR.
+                rtcp.sendto(build_sr(0x12345678, frames, frames * 160), target_rtcp)
+
+        time.sleep(0.02)
+
+    sock.close()
+    if rtcp is not None:
+        rtcp.close()
+    log(f"RTP finished ({frames} frames)")
+
+
+# --- handlers ---------------------------------------------------------------
+
+def handle_register(req, addr):
+    if not check_digest(req):
+        challenge = (
+            f'WWW-Authenticate: Digest realm="{REALM}", nonce="{NONCE}", '
+            'qop="auth", algorithm=MD5'
+        )
+        send(SOCK, build_response(req, 401, "Unauthorized", extra=[challenge]), addr)
+        return
+    contact = req.header("contact")
+    if contact:
+        with lock:
+            contacts.append(contact)
+    extras = [f"Expires: {req.header('expires', '300')}"]
+    if contact:
+        extras.append(f"Contact: {contact};expires=300")
+    send(SOCK, build_response(req, 200, "OK", extra=extras), addr)
+    log("registered", contact)
+
+    if INVITE_AFTER_REGISTER and not incoming_started["value"]:
+        incoming_started["value"] = True
+        threading.Thread(target=place_incoming_call, daemon=True).start()
+
+
+def parse_contact_uri(contact):
+    m = re.search(r"sip:([^@>]+)@([^:>;]+):?(\d+)?", contact)
+    if not m:
+        return None
+    return (m.group(2), int(m.group(3) or 5060))
+
+
+def client_sdp_target(data):
+    """Extract (ip, port) from an SDP body inside a SIP response."""
+    _, _, body = data.partition(b"\r\n\r\n")
+    text = body.decode("utf-8", "replace")
+    ip = re.search(r"c=IN IP4 ([\d.]+)", text)
+    port = re.search(r"m=audio (\d+)", text)
+    if not ip or not port:
+        return None
+    return (ip.group(1), int(port.group(1)))
+
+
+def video_receiver(stop):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 24002))
+    sock.settimeout(0.2)
+    while not stop.is_set():
+        try:
+            sock.recvfrom(4096)
+            video_count["packets"] += 1
+        except socket.timeout:
+            continue
+    sock.close()
+    log("video packets:", video_count["packets"])
+
+
+def place_incoming_call():
+    time.sleep(0.8)
+    with lock:
+        target = contacts[-1] if contacts else None
+    if not target:
+        log("cannot place incoming call: no contact")
+        return
+    parsed = parse_contact_uri(target)
+    if not parsed:
+        return
+
+    call_id = "srv-in-call-1"
+    sdp = (
+        "v=0\r\n"
+        "o=- 2 2 IN IP4 127.0.0.1\r\n"
+        "s=fake\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 24100 RTP/AVP 0\r\n"
+        "a=rtpmap:0 PCMU/8000\r\n"
+        "a=sendrecv\r\n"
+    )
+    invite = (
+        "INVITE sip:1001@127.0.0.1 SIP/2.0\r\n"
+        f"Via: SIP/2.0/UDP 127.0.0.1:{LISTEN[1]};branch=z9hG4bKsrv-in\r\n"
+        "From: \"Front Desk\" <sip:1003@127.0.0.1>;tag=srvinv\r\n"
+        "To: <sip:1001@127.0.0.1>\r\n"
+        f"Call-ID: {call_id}\r\n"
+        "CSeq: 1 INVITE\r\n"
+        f"Contact: <sip:1003@127.0.0.1:{LISTEN[1]}>\r\n"
+        "Content-Type: application/sdp\r\n"
+        f"Content-Length: {len(sdp)}\r\n\r\n{sdp}"
+    )
+    send(SOCK, invite.encode(), (parsed[0], parsed[1]))
+    log("sent incoming INVITE to", parsed)
+
+    if RETRANSMIT:
+        # A retransmitted INVITE must be answered with 180 again, and a CANCEL
+        # must terminate the pending invite with 487.
+        time.sleep(0.4)
+        send(SOCK, invite.encode(), (parsed[0], parsed[1]))
+        log("sent duplicate INVITE")
+        time.sleep(0.3)
+        cancel = (
+            "CANCEL sip:1001@127.0.0.1 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{LISTEN[1]};branch=z9hG4bKsrv-in\r\n"
+            "From: \"Front Desk\" <sip:1003@127.0.0.1>;tag=srvinv\r\n"
+            "To: <sip:1001@127.0.0.1>\r\n"
+            f"Call-ID: {call_id}\r\n"
+            "CSeq: 1 CANCEL\r\n"
+            "Content-Length: 0\r\n\r\n"
+        )
+        send(SOCK, cancel.encode(), (parsed[0], parsed[1]))
+        log("sent CANCEL")
+        time.sleep(1.5)
+        return
+
+    # Give the client time to answer, then end the call from our side.
+    time.sleep(5)
+    bye = (
+        "BYE sip:1001@127.0.0.1 SIP/2.0\r\n"
+        f"Via: SIP/2.0/UDP 127.0.0.1:{LISTEN[1]};branch=z9hG4bKbyesrv\r\n"
+        "From: \"Front Desk\" <sip:1003@127.0.0.1>;tag=srvinv\r\n"
+        "To: <sip:1001@127.0.0.1>;tag=clienttag\r\n"
+        f"Call-ID: {call_id}\r\n"
+        "CSeq: 2 BYE\r\n"
+        "Content-Length: 0\r\n\r\n"
+    )
+    send(SOCK, bye.encode(), (parsed[0], parsed[1]))
+    log("sent BYE to client")
+
+
+def handle_invite(req, addr):
+    body = req.body.decode("utf-8", "replace")
+    port = re.search(r"m=audio (\d+)", body)
+    ip = re.search(r"c=IN IP4 ([\d.]+)", body)
+    log("INVITE", req.header("to"), "client media", ip.group(1) if ip else "?",
+        port.group(1) if port else "?")
+
+    send(SOCK, build_response(req, 100, "Trying"), addr)
+    send(SOCK, build_response(req, 180, "Ringing"), addr)
+
+    media_sock, media_port, media_rtcp = open_media()
+
+    # An SAVP offer gets an SDES key back, so the client turns SRTP on and
+    # sends its reports as SRTCP.
+    srtp = re.search(r"m=audio \d+ RTP/SAVP", body) is not None
+    sdp_text = (
+        "v=0\r\n"
+        "o=- 1 1 IN IP4 127.0.0.1\r\n"
+        "s=fake\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio %d %s 0\r\n"
+        "a=rtpmap:0 PCMU/8000\r\n"
+        % (media_port, "RTP/SAVP" if srtp else "RTP/AVP")
+    )
+    if srtp:
+        # Our own key; the client encrypts what it sends with it.
+        inline = base64.b64encode(os.urandom(30)).decode()
+        sdp_text += "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:%s\r\n" % inline
+        log("SRTP enabled for this call")
+    sdp_text += "a=sendrecv\r\n"
+    if VIDEO:
+        sdp_text += (
+            "m=video 24002 RTP/AVP 96\r\n"
+            "a=rtpmap:96 H264/90000\r\n"
+            "a=fmtp:96 packetization-mode=1;profile-level-id=42E01E\r\n"
+            "a=sendrecv\r\n"
+        )
+    sdp = sdp_text.encode()
+    time.sleep(0.2)
+    send(SOCK, build_response(req, 200, "OK", body=sdp, content_type="application/sdp"), addr)
+    log("INVITE answered (200 OK with SDP)")
+
+    if ip and port:
+        call_state["stop"] = threading.Event()
+        threading.Thread(
+            target=stream_rtp,
+            args=((ip.group(1), int(port.group(1))), call_state["stop"], (media_sock, media_rtcp)),
+            daemon=True,
+        ).start()
+        if VIDEO:
+            threading.Thread(
+                target=video_receiver, args=(call_state["stop"],), daemon=True
+            ).start()
+
+    # Send a text message mid-call to prove inbound MESSAGE handling.
+    def late_sms():
+        time.sleep(1.0)
+        with lock:
+            target = contacts[-1] if contacts else None
+        if not target:
+            return
+        parsed = parse_contact_uri(target)
+        if not parsed:
+            return
+        msg = (
+            "MESSAGE sip:1001@127.0.0.1 SIP/2.0\r\n"
+            "Via: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bKsrv1;rport\r\n"
+            "From: \"Support\" <sip:1002@127.0.0.1>;tag=srvmsg\r\n"
+            "To: <sip:1001@127.0.0.1>\r\n"
+            "Call-ID: srv-msg-1\r\n"
+            "CSeq: 1 MESSAGE\r\n"
+            "Content-Type: text/plain;charset=utf-8\r\n"
+            "Content-Length: 17\r\n"
+            "\r\n"
+            "hello from server"
+        ).encode()
+        send(SOCK, msg, (parsed[0], parsed[1]))
+        log("sent inbound MESSAGE")
+
+    threading.Thread(target=late_sms, daemon=True).start()
+
+
+def handle_bye(req, addr):
+    send(SOCK, build_response(req, 200, "OK"), addr)
+    call_state["stop"].set()
+    log("BYE")
+    if VIDEO:
+        time.sleep(0.4)
+        log("video packets:", video_count["packets"])
+
+
+def handle_message(req, addr):
+    send(SOCK, build_response(req, 200, "OK"), addr)
+    log("MESSAGE received:", req.body.decode("utf-8", "replace"))
+
+
+def main():
+    global SOCK
+    SOCK = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    SOCK.bind(LISTEN)
+    log("listening on", LISTEN)
+    while True:
+        data, addr = SOCK.recvfrom(65535)
+
+        if data.startswith(b"SIP/2.0"):
+            status = data.split(b" ")[1].decode()
+            log("<- response", status)
+            if status == "200" and b"m=audio" in data:
+                target = client_sdp_target(data)
+                if target:
+                    log("client answered incoming call, media", target)
+                    stop = threading.Event()
+                    threading.Thread(target=stream_rtp, args=(target, stop), daemon=True).start()
+            continue
+
+        try:
+            req = Request(data)
+        except Exception as exc:  # noqa: BLE001
+            log("bad packet", exc)
+            continue
+        log("<-", req.method, req.uri)
+        if req.method == "REGISTER":
+            handle_register(req, addr)
+        elif req.method == "INVITE":
+            handle_invite(req, addr)
+        elif req.method == "ACK":
+            log("ACK")
+        elif req.method == "BYE":
+            handle_bye(req, addr)
+        elif req.method == "MESSAGE":
+            handle_message(req, addr)
+        elif req.method == "OPTIONS":
+            send(SOCK, build_response(req, 200, "OK"), addr)
+        elif req.method == "CANCEL":
+            send(SOCK, build_response(req, 200, "OK"), addr)
+        else:
+            send(SOCK, build_response(req, 501, "Not Implemented"), addr)
+
+
+if __name__ == "__main__":
+    main()

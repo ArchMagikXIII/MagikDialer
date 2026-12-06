@@ -1,0 +1,225 @@
+//! Small shared helpers: logging, time formatting, filesystem paths.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const Level = enum { debug, info, warn, err };
+
+var log_mutex: std.Thread.Mutex = .{};
+pub var verbose: bool = false;
+pub var use_color: bool = true;
+
+fn levelTag(level: Level) []const u8 {
+    return switch (level) {
+        .debug => "DBG",
+        .info => "INF",
+        .warn => "WRN",
+        .err => "ERR",
+    };
+}
+
+fn levelColor(level: Level) []const u8 {
+    return switch (level) {
+        .debug => "\x1b[90m",
+        .info => "\x1b[36m",
+        .warn => "\x1b[33m",
+        .err => "\x1b[31m",
+    };
+}
+
+/// Thread-safe timestamped log line on stderr.
+pub fn log(level: Level, comptime fmt: []const u8, args: anytype) void {
+    if (level == .debug and !verbose) return;
+    log_mutex.lock();
+    defer log_mutex.unlock();
+
+    var buf: [16]u8 = undefined;
+    const now = std.time.timestamp();
+    const secs_of_day: u64 = @intCast(@mod(now, 86400));
+    const stamp = std.fmt.bufPrint(&buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    }) catch "??:??:??";
+
+    const stderr = std.io.getStdErr().writer();
+    if (use_color) {
+        stderr.print("{s}{s}\x1b[0m {s} ", .{ levelColor(level), stamp, levelTag(level) }) catch return;
+    } else {
+        stderr.print("{s} {s} ", .{ stamp, levelTag(level) }) catch return;
+    }
+    stderr.print(fmt, args) catch return;
+    stderr.writeAll("\n") catch return;
+}
+
+pub fn info(comptime fmt: []const u8, args: anytype) void {
+    log(.info, fmt, args);
+}
+pub fn warn(comptime fmt: []const u8, args: anytype) void {
+    log(.warn, fmt, args);
+}
+pub fn err(comptime fmt: []const u8, args: anytype) void {
+    log(.err, fmt, args);
+}
+pub fn debug(comptime fmt: []const u8, args: anytype) void {
+    log(.debug, fmt, args);
+}
+
+pub fn nowMs() i64 {
+    return std.time.milliTimestamp();
+}
+
+/// Monotonic milliseconds, for timers and durations.
+pub fn monoMs() u64 {
+    const ns = std.time.nanoTimestamp();
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+pub fn randomHex(allocator: std.mem.Allocator, byte_count: usize) ![]u8 {
+    const bytes = try allocator.alloc(u8, byte_count);
+    defer allocator.free(bytes);
+    std.crypto.random.bytes(bytes);
+    const out = try allocator.alloc(u8, byte_count * 2);
+    _ = std.fmt.bufPrint(out, "{s}", .{std.fmt.fmtSliceHexLower(bytes)}) catch unreachable;
+    return out;
+}
+
+pub fn randomU32() u32 {
+    var b: [4]u8 = undefined;
+    std.crypto.random.bytes(&b);
+    return std.mem.readInt(u32, &b, .big);
+}
+
+/// Format a duration in seconds as `1h 02m 03s` / `2m 05s` / `9s`.
+pub fn writeDuration(w: anytype, total_seconds: u64) !void {
+    const h = total_seconds / 3600;
+    const m = (total_seconds % 3600) / 60;
+    const s = total_seconds % 60;
+    if (h > 0) {
+        try w.print("{d}h {d:0>2}m {d:0>2}s", .{ h, m, s });
+    } else if (m > 0) {
+        try w.print("{d}m {d:0>2}s", .{ m, s });
+    } else {
+        try w.print("{d}s", .{s});
+    }
+}
+
+/// Local-time ISO-8601 string (no timezone offset) for the given epoch ms.
+pub fn isoTime(allocator: std.mem.Allocator, epoch_ms: i64) ![]u8 {
+    const secs: u64 = if (epoch_ms < 0) 0 else @intCast(@divTrunc(epoch_ms, 1000));
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const day = es.getEpochDay();
+    const year_day = day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_secs = es.getDaySeconds();
+
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+        year_day.year,
+        @intFromEnum(month_day.month),
+        month_day.day_index + 1,
+        day_secs.getHoursIntoDay(),
+        day_secs.getMinutesIntoHour(),
+        day_secs.getSecondsIntoMinute(),
+    });
+}
+
+/// Environment lookup that works on every target: `std.posix.getenv` is a
+/// compile error on Windows (environment strings are WTF-16 there), so that
+/// target goes through `std.process.getEnvVarOwned` and allocates. On POSIX the
+/// process environment is returned in place, so nothing is allocated.
+pub fn envVar(allocator: std.mem.Allocator, key: []const u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        return std.process.getEnvVarOwned(allocator, key) catch null;
+    }
+    return std.posix.getenv(key);
+}
+
+/// The user's home directory: `$HOME`, or `%USERPROFILE%` on Windows.
+pub fn homeDir(allocator: std.mem.Allocator) ?[]const u8 {
+    if (envVar(allocator, "HOME")) |home| return home;
+    if (builtin.os.tag == .windows) return envVar(allocator, "USERPROFILE");
+    return null;
+}
+
+/// Default per-user config: `~/.config/voipdialer/dialer.toml`, or
+/// `%APPDATA%/voipdialer/dialer.toml` on Windows.
+pub fn defaultConfigPath(allocator: std.mem.Allocator) ![]u8 {
+    if (builtin.os.tag == .windows) {
+        const base = envVar(allocator, "APPDATA") orelse return error.ConfigNotFound;
+        return std.fmt.allocPrint(allocator, "{s}/voipdialer/dialer.toml", .{base});
+    }
+    const home = envVar(allocator, "HOME") orelse return error.ConfigNotFound;
+    return std.fmt.allocPrint(allocator, "{s}/.config/voipdialer/dialer.toml", .{home});
+}
+
+pub fn expandHome(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (path.len == 0 or path[0] != '~') return allocator.dupe(u8, path);
+    const home = homeDir(allocator) orelse return allocator.dupe(u8, path);
+    if (path.len == 1) return allocator.dupe(u8, home);
+    if (path[1] == '/') return std.fmt.allocPrint(allocator, "{s}{s}", .{ home, path[1..] });
+    return allocator.dupe(u8, path);
+}
+
+pub fn ensureDir(dir_path: []const u8) !void {
+    std.fs.cwd().makePath(dir_path) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+}
+
+pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    return try file.readToEndAlloc(allocator, max_bytes);
+}
+
+/// Write a file by renaming a temporary sibling into place.
+pub fn writeFileAtomic(path: []const u8, data: []const u8) !void {
+    const tmp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.tmp", .{path});
+    defer std.heap.page_allocator.free(tmp_path);
+
+    const file = try std.fs.cwd().createFile(tmp_path, .{});
+    defer file.close();
+    try file.writeAll(data);
+    try file.sync();
+    try std.fs.cwd().rename(tmp_path, path);
+}
+
+/// Strip characters commonly pasted with phone numbers and leading `tel:`.
+pub fn normalizeNumber(input: []const u8) []const u8 {
+    var s = std.mem.trim(u8, input, " \t\r\n");
+    if (std.mem.startsWith(u8, s, "tel:")) s = s[4..];
+    return s;
+}
+
+test "duration formatting" {
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+    try writeDuration(buf.writer(), 9);
+    try std.testing.expectEqualStrings("9s", buf.items);
+    buf.clearRetainingCapacity();
+    try writeDuration(buf.writer(), 125);
+    try std.testing.expectEqualStrings("2m 05s", buf.items);
+    buf.clearRetainingCapacity();
+    try writeDuration(buf.writer(), 3723);
+    try std.testing.expectEqualStrings("1h 02m 03s", buf.items);
+}
+
+test "iso time" {
+    const s = try isoTime(std.testing.allocator, 1700000000000);
+    defer std.testing.allocator.free(s);
+    try std.testing.expectEqual(@as(usize, 19), s.len);
+    try std.testing.expectEqualStrings("2023-11-14", s[0..10]);
+}
+
+test "normalize number" {
+    try std.testing.expectEqualStrings("+15551234567", normalizeNumber(" tel:+15551234567 "));
+}
+
+test "environment lookup finds a variable the process has" {
+    // An arena absorbs the allocation the Windows path makes.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect(envVar(arena.allocator(), "PATH") != null);
+    try std.testing.expect(envVar(arena.allocator(), "VOIPDIALER_TEST_UNSET_VAR") == null);
+}

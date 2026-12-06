@@ -1,0 +1,1059 @@
+# Engineering notes
+
+Working notes for the SIP softphone: what the code does today, what was
+changed most recently, how it was verified, and what is known to be missing.
+User-facing documentation lives in `README.md`; this file is the record of
+decisions and state.
+
+Last updated: 2026-12-06.
+
+## Build and test
+
+```bash
+.zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
+zig build                       # zig-out/bin/voipdialer
+zig build test                  # unit tests (build step)
+zig test src/main.zig -lc       # same tests, prints "All 98 tests passed"
+bash tests/integration_test.sh  # 39 checks, fake UDP SIP server
+bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
+bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
+zig build check-windows         # compile-only Windows cross-build
+./install.sh                    # build + install binary, config, .desktop entry
+```
+
+- Single static binary, no third-party Zig packages. Codecs that need C
+  libraries (`libopus`, `libspandsp` for G.722) are loaded at runtime with
+  `dlopen`, so a build without them still works and `doctor` reports what is
+  available.
+- Audio I/O shells out to `parec`/`pacat` on Linux and talks to WASAPI
+  (`src/win_audio.zig`) on Windows; video to `ffmpeg`/`ffplay`.
+- The project is a git repository (`github.com/ArchMagikXIII/MagikDialer`,
+  branch `main`, `LICENSE` is GPL-3.0). `.toolchain/`, the caches, the
+  recordings and the real `dialer.toml` stay out of it (see `.gitignore`),
+  so `dialer.toml.example` is the committed reference. `NOTES.md` and
+  `README.md` remain the detailed record of decisions.
+
+## Latest increment: SRTCP, so an encrypted call reports too (complete)
+
+The previous increment left RTCP off on an SRTP call, because plaintext
+reports on a session the SDP calls encrypted would either be dropped by the
+peer or leak call metadata. The same reports now travel wrapped in SRTCP, so
+`s` shows loss, jitter and RTT on an encrypted call as well.
+
+### The envelope
+
+`src/srtp.zig` gained `Control`, one direction of an SRTCP stream (RFC 3711
+3.4): the compound RTCP packet, the four-byte E-and-index word, then the
+ten-byte tag.
+
+- Session keys come from the same master key and salt under labels 0x03
+  (encryption), 0x04 (authentication) and 0x05 (salt), so one master key
+  never derives both the SRTP and the SRTCP keys (RFC 3711 4.3.2).
+- The first eight octets stay in the clear — version, length and the
+  reporting SSRC — and the rest of the compound packet is encrypted with
+  AES-CM, IV = salt XOR SSRC XOR index, the same construction as SRTP but
+  with the 32-bit index instead of ROC || SEQ.
+- The tag covers the whole packet including the E/index word and the clear
+  header, and SRTCP has no rollover counter to mix in. The index starts at
+  zero and increments modulo 2^31 after each packet, so a replayed packet
+  presents an index that has been used already.
+- The receiver keeps a separate 64-packet replay mask over the peer's indices
+  and only accepts one after the tag verifies; an unencrypted packet (E = 0)
+  is accepted unmodified, as the RFC allows.
+
+### On the session
+
+- `enableSrtp` now also builds both SRTCP directions, and `start` starts the
+  report thread on an encrypted call instead of warning that it cannot.
+  `rtcpLoop` unprotects each datagram before `handleReport` sees it, and
+  `sendReport` protects the compound packet before it goes out.
+- A datagram that fails the tag or the replay check is dropped and the loop
+  keeps running; the old "RTCP disabled on an SRTP call" warning is gone.
+
+### Verification (2026-12-06)
+
+- `zig build` exit 0; `zig build check-windows` exit 0; `zig fmt --check`
+  clean on the touched files.
+- `zig test src/main.zig -lc` — "All 98 tests passed". New: FFmpeg's
+  `libavformat/tests/srtp.c` vector decrypts to a valid RR about
+  0x87654321 and re-encrypts byte for byte at index 3 (tag included), an
+  encrypted round trip keeps the header readable and increments the index,
+  replay and a flipped byte are rejected, a packet too short for a report is
+  rejected, and the SRTCP keys are checked to differ from the SRTP ones.
+- `bash tests/integration_test.sh` — 39 passed, 0 failed. New: the fake PBX
+  answers an SAVP offer with its own SDES key, advertises the RTP port it
+  actually bound so the reports come back to it, and logs
+  `SRTCP report from client (index 0, 54 bytes)` for an encrypted call.
+- `bash tests/tcp_test.sh` — 49 passed, 0 failed.
+  `bash tests/gui_smoke.sh` — 8 passed, 0 failed.
+
+### Known gaps
+
+- No SRTCP re-keying and no MKI, and a call that rekeys is out of scope.
+- Video RTP still has no RTCP; only the audio stream is reported.
+- The fake PBX checks the SRTCP envelope (E bit, index, length) but never
+  decrypts it, so the keystream is covered by the unit tests only.
+
+## Previous increment: RTCP sender and receiver reports (complete)
+
+A call had no view of the network: the packet counters were internal and
+nothing measured loss, jitter or latency. `s` in a call now prints
+
+```
+media:      in 69 out 0 lost 1 jitter 20 ms rtt unknown
+```
+
+### The module
+
+`src/rtcp.zig` builds and parses only what a two-party call needs: SR (200),
+RR (201), SDES (202) with one CNAME item, and the 24-byte report block. A
+compound packet is a report followed by SDES, and the parser walks a whole
+compound packet instead of assuming one packet per datagram.
+
+- The accounting follows RFC 3550 A.1 (duplicates and reordered packets are
+  not loss, a wrap past 65535 bumps `cycles`, and a jump of more than 3000
+  resets the stream because the sender restarted) and A.8 (the smoothed
+  interarrival jitter, scaled by 16 in fixed point, converted with the
+  codec's clock).
+- The report block carries the cumulative loss as a 24-bit signed number, so
+  a stream with duplicates can go negative, and the fraction lost since the
+  previous report, which is why `reportBlock()` moves the prior counters on.
+- RTT is RFC 3550 6.4.1: `A - LSR - DLSR`, where LSR/DLSR echo our own SR.
+  An LSR that is not the last SR we sent is ignored, so a late reply cannot
+  measure the wrong interval.
+- NTP stamps are the 64-bit SR timestamp, and LSR, DLSR and the RTT all use
+  the middle-32-bit units the RFC defines.
+
+### On the session
+
+- `Session.create` binds RTCP on `audio_port + 1` right after the RTP socket,
+  which is where the peer sends reports by default. If that port is taken the
+  call goes on without RTCP and logs why.
+- `rtcpLoop` is its own thread with a 100 ms receive timeout: it sends the
+  first report 1 s in, so the figures exist before the first five-second
+  interval, then one every 5 s. An SR when RTP went out since the last
+  report, an RR otherwise, which is the RFC's rule.
+- The destination follows `remote_audio`, so it uses the latched symmetric
+  RTP source + 1 rather than what the SDP advertised.
+- `rtcp_rx` is shared by `recvLoop` (per packet), the report thread (SRs and
+  echoed RRs) and the status reader, guarded by `rtcp_mutex`. `rtcp_tx` is
+  only touched by the report thread, so it needs no lock.
+- SRTCP was not implemented yet, so an SRTP call did not start the report
+  thread and a warning said why (added in the next increment).
+
+### Verification (2026-12-06)
+
+- `zig build` exit 0; `zig build check-windows` exit 0;
+  `zig fmt --check` on the touched files clean.
+- `zig test src/main.zig -lc` — "All 95 tests passed". New: SR round trip
+  through `parseSenderReport`/`findBlock`, a compound RR + SDES packet, loss
+  and jitter against hand-computed figures (arrivals 0/25/40/65 ms apart →
+  `lost 0`, `jitter 875 µs`), a gap reported as `lost 1` with
+  `fraction 51`, a wrap past 65535, late and duplicate packets, a sender
+  restart, the NTP middle bits, RTT from an echoed block (250 ms exactly,
+  150 ms with a 100 ms DLSR) and malformed input (empty, version 1,
+  over-long, RTP).
+- `bash tests/integration_test.sh` — 36 passed, 0 failed. New: the fake PBX
+  binds its RTCP socket on its own RTP source + 1, logs `RTCP RR from
+  client` and drops frame 20, so `s` at t=3 s shows
+  `media: in 69 out 0 lost 1 jitter 20 ms`; a check asserts that line.
+- `bash tests/tcp_test.sh` — 49 passed, 0 failed.
+  `bash tests/gui_smoke.sh` — 8 passed, 0 failed.
+- Scratch run (in /tmp, not in the repo) with `audio.capture = true` so RTP
+  goes out too: the client sent two `RTCP SR from client (84 bytes)`
+  packets, the fake PBX echoed the SR, and `s` printed
+  `media: in 69 out 138 lost 1 jitter 20 ms rtt 16 ms`, then
+  `in 143 out 288`. The 16 ms is the fake PBX's 20 ms poll plus its
+  `recvfrom` timeout, not loopback latency.
+
+### Known gaps
+
+- No SRTCP yet: an SRTP call got no reports at all (they were skipped
+  rather than sent in the clear).
+- Video RTP has no RTCP; only the audio stream is reported.
+- The interval is a fixed 5 s: no bandwidth-based scaling for many
+  participants and no randomised send time after the first report.
+- No AVPF feedback (NACK, PLI, REMB) and no XR blocks. The peer's fraction
+  lost and jitter about *our* audio are parsed but not shown.
+- The fake PBX's RR is a stub: it echoes LSR with DLSR 0, so the scratch
+  RTT is a lower bound of the real path.
+
+## Previous increment: a panel you can move, and in-app settings (complete)
+
+### Moving the panel
+
+A wlr-layer-shell surface has no move request: its place is anchors plus
+margins, and margin writes are double-buffered with no "applied" notification.
+Dragging one while reading item-local pointer coordinates therefore fights its
+own pending writes — a 300 px test drag moved the card 983 px. The surface is
+now full-screen and never moves; the 380x600 card is an ordinary `Item` inside
+it, dragged in Qt's coordinate space, and `mask: Region` keeps everything but
+the card click-through (the same approach the Magikos bar and notification
+popups use).
+
+Wayland reports item-local coordinates against the transform a grab started
+with, not the moving card, so the handler snapshots the card origin on press
+and positions it as `origin + (pointer - grab)`. That is idempotent — repeated
+motion events with the same coordinates (a mask change re-delivers some) do not
+add extra movement. The position is written to
+`$XDG_STATE_HOME/voipdialer/panel.json` on release and restored on start,
+clamped by the card if the monitor got smaller.
+
+### Setup tab
+
+`src/settings.zig` turns a loaded config into one JSON object of dotted TOML
+keys, applies an edited object back onto it, and rewrites the file atomically.
+Strings are copied into an arena owned by the IPC loop, so the config never
+owns memory one field at a time. An object is rejected as a whole when a value
+cannot work (port out of range, unknown transport or codec, a boolean that is
+not one), so a save never leaves a file the dialer cannot start with.
+
+`voipdialer ipc` grew two commands: `settings` returns the object, the config
+path and the two device lists, and `save-settings <json>` applies it and writes
+the file. `settings.apply` runs on a copy first, so a rejected object leaves
+both the running config and the file alone.
+
+Saving used to exit the dialer and let the panel restart it. It now rebuilds
+the endpoint in place: the old one is torn down (closing its socket and any
+call), `cfg` is pointed at the new values, and `Endpoint.init` runs again
+before `register`. The line reader is untouched, so the panel never sees the
+process go away; it gets `settings_applied` with the new account and domain and
+re-reads `settings`. Two cases still take the old path (`settings_saved`, the
+process exits, the panel restarts it): `Endpoint.init` fails on the new values
+(an unresolvable host, a port it cannot bind) and `storage.dir` moved, because
+the message store has the old directory open. A save still ends a call in
+progress either way.
+
+Devices come from `src/devices.zig`, which parses `pactl list sources|sinks`
+for names and descriptions; the picker's chips set the field to the node name
+`parec`/`pacat` already take as `--device=`. No `pactl` (or no sound server)
+means empty lists and a typable field, so the panel still works on Windows and
+headless boxes. The lists ride along in the `settings` reply, which makes
+opening the tab one round trip and a rescan just re-asking.
+
+The panel's fifth tab renders that object from a row description
+(`text`/`number`/`bool`/`choice` rows, section headers, and an optional
+`devices` picker), so the form and the JSON cannot drift apart; password and
+API-key fields are masked. `video.*` and `ai.*` are rows like everything else.
+Saving rewrites the file, so comments in a hand-edited config are not preserved
+— the panel says so beside the button, and `voipdialer init` still writes the
+commented template.
+
+### Verification (2026-12-05)
+
+- `zig build`, `zig build check-windows`, `zig fmt --check` on the touched
+  files — all exit 0 (`settings.zig` is portable and compiles for Windows).
+- `zig test src/main.zig -lc` — "All 85 tests passed", including three new
+  ones: config → JSON → config → file → config round trip (now covering video
+  and AI), rejection of bad transport/port/codec/boolean/video values (session
+  5060→5080, `TCP`→`tcp`), and `pactl` output → device list.
+- `bash tests/integration_test.sh` — 29 passed, 0 failed.
+- `bash tests/gui_smoke.sh` — 8 passed, 0 failed. The Msgs tab click moved from
+  `PX+238` to `PX+190` because a fifth tab narrows the row; Msgs is now
+  x 182..246, so the old coordinate was landing on Calls.
+- Ad-hoc drag check on the live sway session, 9 checks: the card follows the
+  pointer, the input mask follows it (the old corner's `×` no longer hits, the
+  new corner's does), and a restart opens at the saved spot.
+- Ad-hoc Setup check: the tab renders, the host field was edited to
+  `sip.example.org` with the real keyboard, and saving rewrote the config with
+  that host and no QML warnings. The same path over raw IPC changed port
+  5060→5071, codec ulaw→alaw and a display name, then exited cleanly.
+- Second round (devices, video/AI, in-place apply): `zig test` 85, integration
+  34 (five new checks drive `ipc` through `settings` → `save-settings` →
+  `settings` and require the process to still answer, the file to carry the new
+  codec/prefix/fps/display name, and `settings_applied` to be emitted; that
+  config pins `local_port`, so it also proves the old socket is released before
+  the new one binds).
+- Panel check on the live sway session (a throwaway copy with a taller card so
+  the whole form fits one screen, the checked-in panel unchanged): the device
+  picker listed the real PipeWire nodes, clicking one filled the text field and
+  highlighted the row, and `save and reconnect` rewrote `dialer.toml` with
+  `capture_device = "alsa_output...monitor"`, showed `settings applied`, and
+  left the `voipdialer ipc` pid unchanged. Video and AI rows render from the
+  config with the API key masked.
+
+### Known gaps
+
+- The panel is dragged by any bare part of the card; there is no title bar or
+  visible grab handle, and no keyboard way to move it.
+- A save still ends a call in progress (the panel says so next to the save
+  button); live renegotiation is not attempted.
+- The device picker is `pactl` only; a Windows build shows no devices and falls
+  back to typing a name.
+- Changing `storage.dir` restarts the dialer child, and `server.domain` has no
+  row (it is derived from `server.host` unless set by hand).
+
+## Previous increment: WASAPI audio and a steadier GUI test (complete)
+
+### Windows audio
+
+`src/win_audio.zig` gives a call session the same two operations the
+`parec`/`pacat` children gave it: read 20 ms of 16-bit mono PCM, write 20 ms of
+it. It talks to WASAPI in shared mode, so nothing has to be installed.
+
+- COM is called through hand-written vtables (`IMMDeviceEnumerator`,
+  `IMMDevice`, `IAudioClient`, `IAudioCaptureClient`, `IAudioRenderClient`).
+  The GUIDs are parsed from their canonical strings at compile time, and the
+  COM apartment is initialised as multithreaded so the streams can be created
+  on the session thread and used on the capture/playback threads.
+- `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`
+  lets a stream ask for 8 or 16 kHz mono 16-bit and have the engine convert and
+  resample to the device mix format, so the negotiated codec rate is passed
+  straight through and there is no format negotiation to get wrong.
+- Capture pulls whole WASAPI packets and keeps the remainder in an 8 KB stash,
+  so a caller asking for exact 20 ms frames never has to split a packet, which
+  WASAPI cannot release partially. Playback waits for room in the device
+  buffer (200 ms of buffer) and drops a frame after 1 s instead of stalling the
+  playback thread. Capture gives up with `DeviceStalled` after 2 s without
+  data, so a removed device ends the capture thread rather than hanging it.
+- `audio.capture_device`/`playback_device` are PulseAudio names: on Windows
+  they are ignored with a warning and the default endpoints are used.
+- `voipdialer audio-test` records and plays through WASAPI there, and `doctor`
+  reports the WASAPI backend instead of complaining about missing
+  `parec`/`pacat` (it still checks `ffmpeg`/`ffplay` for video).
+
+Everything sits behind `pub const enabled`, and the callers gate on it with
+`if (comptime ...)`, so the Linux build never analyses the COM code and its
+behaviour is unchanged: `parec`/`pacat` are still spawned exactly as before,
+and a failed spawn still only means silence.
+
+### GUI smoke test
+
+`tests/gui_smoke.sh` no longer sleeps a fixed 4 s and hopes. It waits for
+"Configuration Loaded" in the panel log, then for two identical frames
+(drawing finished), and retries the interactions it depends on: the `+ new
+message` click is repeated with a fresh Msgs-tab click until the compose row
+responds, Escape is resent until the row is blank again, and the header `×`
+and `Ctrl+Q` are retried while the panel is still alive. `wait_exit` only
+observes; `finish` does the killing. Check count is unchanged at 8.
+
+### Verification (2026-12-05)
+
+- `zig build` — exit 0; `zig build check-windows` — exit 0, so the new module,
+  its `ole32` imports and the Windows-only branches in `endpoint.zig` and
+  `cli.zig` all compile for `x86_64-windows-gnu`.
+- `zig test src/main.zig -lc` — "All 82 tests passed" (no new unit tests: every
+  line added is Windows-only and cannot run here).
+- `bash tests/integration_test.sh` — 29 passed, 0 failed; audio is disabled in
+  its config, so the session's new comptime branches are still exercised on
+  the Linux side by `zig build`.
+- `bash tests/gui_smoke.sh` — 8 passed, 0 failed, twice in a row.
+- `zig fmt --check` on the touched files — clean.
+
+### Known gaps
+
+- The WASAPI path is compile-checked only. There is no real Windows machine in
+  this session and the earlier wine prefix would not host audio, so the first
+  real run may still need a fix in a vtable offset or a buffer flag.
+- Windows device selection (endpoint IDs) is not implemented; the default
+  endpoints are always used.
+- Playback drops a frame when the device buffer stays full for a second; there
+  is no adaptive buffering or drift correction beyond what the engine does.
+- The panel is still Wayland-only, so a Windows run means `voipdialer shell`.
+
+## Previous increment: Windows cross-compile check
+
+The question was whether the app could run on Windows, since Zig
+cross-compiles. Measured answer: the signalling core already does, the audio
+and the panel do not.
+
+### Portability fixes
+
+- `util.envVar(allocator, key)` replaces every `std.posix.getenv` call
+  (Windows makes that one a `@compileError` because environment strings are
+  WTF-16). On POSIX it returns the process environment in place, so nothing is
+  allocated and Linux behaviour is byte-for-byte what it was. Five call sites:
+  `util.expandHome`, `config.findConfigPath` (two) and `cli` (two).
+- `util.homeDir()` tries `$HOME`, then `%USERPROFILE%` on Windows.
+  `util.defaultConfigPath()` builds `%APPDATA%/voipdialer/dialer.toml` on
+  Windows and the old `~/.config/voipdialer/dialer.toml` elsewhere, so the last
+  step of the lookup order is one helper instead of inline path assembly.
+- `commandExists` splits `PATH` on `std.fs.path.delimiter` (`;` on Windows)
+  instead of a hard-coded `:`.
+- `cmdGui`: the SIGTERM/SIGINT/SIGHUP block is wrapped in
+  `if (builtin.os.tag != .windows)`, because `std.posix.Sigaction` is `void`
+  there. The condition is comptime-known, so the block is not analysed for a
+  Windows target. `VOIPDIALER_LAUNCHER_PID` is exported only on POSIX, since
+  the watchdog it feeds is a POSIX shell loop.
+- `panel_pid` is now `std.atomic.Value(usize)`: `Child.id` is a pid on POSIX
+  and a process HANDLE on Windows, so it is stored through `@intCast` or
+  `@intFromPtr` and `forwardToPanel` casts back before `kill`.
+- Codec loaders gained the Windows names (`opus.dll`, `spandsp-2.dll`,
+  `libspandsp.dll`) after the existing `.so`/`.dylib` candidates.
+
+### Build step
+
+`zig build check-windows` (in `build.zig`) compiles the whole program for
+`x86_64-windows-gnu` Debug without installing it, so a POSIX-only call that
+escapes a platform guard fails the check instead of shipping.
+
+### Verification (2026-12-05)
+
+- `zig build check-windows` — exit 0. `zig build` — exit 0;
+  `zig fmt --check build.zig` clean.
+- `zig test src/main.zig -lc` — "All 82 tests passed". New: `environment
+  lookup finds a variable the process has`, which uses an arena so the Windows
+  allocation path cannot upset the testing allocator.
+- `bash tests/integration_test.sh` — 29 passed, 0 failed (the env and config
+  changes sit on every start-up path).
+- `bash tests/gui_smoke.sh` — 8 passed, 0 failed on re-run. The first run after
+  the change gave 7/8: the click on the Msgs tab landed before the panel had
+  drawn, so `+ new message` was never opened and both row captures were
+  identical. That is a timing flake in a coordinate-based test, not a
+  regression.
+- Cross-target smoke from the unpatched tree:
+  `zig build-exe src/main.zig -lc -target x86_64-windows-gnu` produced a PE32+
+  console binary; under wine it ran `init` (wrote `dialer.toml`) and `doctor`
+  (config parsed, G.711 `[ok]`, G.722/Opus "missing runtime library",
+  `parec`/`pacat`/`ffmpeg`/`ffplay` reported missing). The `%APPDATA%` branch
+  was not observed at runtime: creating a second wine prefix hung in this
+  session, so it is compile-checked only. `aarch64-macos` also cross-compiles
+  cleanly, which is why the code is described as POSIX-portable rather than
+  Linux-only.
+
+### Known gaps
+
+- No Windows audio backend: `parec`/`pacat` are spawned by name, so a Windows
+  build places calls, records the far end and keeps history, but has no
+  microphone or speaker.
+- No Windows panel: Quickshell is Wayland-only, so the GUI cannot work there.
+- Real Windows is untested (wine only), and the wine run hung on the
+  registration probe, so socket timeouts are unproven on that target.
+- `tests/gui_smoke.sh` is coordinate- and timing-based: a click that lands
+  before the panel has drawn fails a check without a real regression.
+
+## Previous increment: compose, keyboard close, orphan watchdog (complete)
+
+Three gaps left by the closing work, plus one the panel had from the start.
+
+### Compose button (messages)
+
+The thread list is built from stored messages, so a number with no conversation
+could not be texted at all: it only appeared after an inbound message. The Msgs
+tab now has a `+ new message` row above the list. Clicking it turns the row into
+a field for a number or contact name; `open` (or Enter) opens that thread, which
+may be empty, and the normal composer sends the first message. Escape leaves the
+field. `resolveComposed()` maps an exact contact name (or number) to the stored
+number before opening the thread, so a conversation started as "Alice" is the
+same thread the reply lands in instead of an empty one keyed "Alice".
+
+### Ctrl+Q closes the panel
+
+`Ctrl+Q` and `Ctrl+W` call `quitPanel()` from `Keys.onPressed` before any other
+handling, the same path as the `×`: `quit` to the dialer, then `Qt.quit()`.
+
+### Orphan watchdog (SIGKILL of the launcher)
+
+Signal forwarding cannot cover SIGKILL, which was the remaining way to end up
+with an orphaned panel on this machine. `cmdGui` now also exports
+`VOIPDIALER_LAUNCHER_PID` (its own pid). The panel runs one `sh` loop that
+compares the executable behind that pid (`/proc/<pid>/exe`, by basename) with
+`$VOIPDIALER_BIN` every 5 s; when it no longer matches, the loop prints `gone`
+and the panel calls `quitPanel()`. A shell loop rather than a QML `Timer` keeps
+the check off the QML thread and costs nothing while the launcher lives. The
+watchdog is disabled when the variable is absent (a bare `qs -p gui` run).
+Comparing the executable, not just pid existence, keeps a recycled pid from
+holding an orphan open.
+
+### Verification (2026-12-05)
+
+- `zig build` exit 0; `zig fmt --check src/cli.zig` exit 0;
+  `zig test src/main.zig -lc` — "All 81 tests passed".
+- Panel against the real binary (temp config, `register = false`, audio off),
+  seeded timers in /tmp copies to drive what a mouse/keyboard would:
+  - Msgs tab switch → `threads=0` and the tab rendered with no QML warnings;
+    `+ new message` flow → `composing=true`, then `openPeer=1002` and
+    `composing=false`; `resolveComposed("alice")` → `1001` with a seeded
+    contact, and `" 1002 "` → `1002`. Exit 0.
+  - Restart budget: a stand-in binary that logs and exits 1 gave exactly six
+    launches (initial + five retries), then `restarts=6` with the notice
+    `dialer keeps exiting - gave up (<path>)`, and the count did not grow in the
+    following four seconds. This closes the earlier "budget exhaustion is only
+    read" gap.
+  - Orphan watchdog: a launcher stand-in (a real binary named `voipdialer`,
+    `sleep 3600`) kept the panel alive for 7 s; after `kill -9` of it the panel
+    exited 0 four seconds later, with no QML problems and nothing left behind.
+    A shell-script stand-in is not a valid launcher for this test: `/proc/PID/exe`
+    is `dash`, so the watchdog correctly treats it as replaced.
+  - `cmdGui` export: a stub `qs` printed `pid=<child> ppid=<launcher>
+    launcher=<launcher>` and the binary it was pointed at, so the pid reaches the
+    panel and equals the real parent.
+- `Ctrl+Q` was key-injected (see "Local test tooling"): a /tmp copy with
+  `WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive` — the shipped panel
+  is `OnDemand`, so a layer surface only takes the keyboard on click — and a
+  timer that switched to the Msgs tab. `wtype -M ctrl -k q -m ctrl` made it
+  exit 0 within a second, no QML problems. A `grim -g "24,24 380x600"` capture
+  of that run shows the Msgs tab with `+ new message` above "no conversations
+  yet".
+- Clicks: `tests/gui_smoke.sh` now drives the panel with real events. A left
+  click on `+ new message` opened the field (placeholder "number or contact"
+  plus an `open` button), Escape collapsed it again, and a click on the `×`
+  exited 0. The keyboard run clicks the panel body first, because a layer
+  surface with `OnDemand` keyboard focus only takes keys after a click, then
+  sends `Ctrl+Q`. 8 checks, 0 failed.
+
+### Local test tooling (installed 2026-12-05)
+
+There is no root here (`sudo` wants a password), so the injection tools live in
+`~/.local/bin`:
+
+- `wtype` — built from source (the repo vendors
+  `protocol/virtual-keyboard-unstable-v1.xml`; `wayland-scanner` + gcc, no meson
+  needed) against the system wayland/xkbcommon headers. Sway implements the
+  virtual-keyboard protocol, so `wtype -M ctrl -k q -m ctrl` types into whatever
+  surface holds keyboard focus.
+- `ydotool` 1.0.4 + `ydotoold` — static release binaries. `/dev/uinput` is
+  writable by this user through an ACL (`getfacl /dev/uinput`), so the daemon
+  needs no root, but it must be running:
+  `YDOTOOL_SOCKET=/run/user/1000/ydotool.sock ~/.local/bin/ydotoold -p $YDOTOOL_SOCKET &`
+  and the same `YDOTOOL_SOCKET` for `ydotool key|click|mousemove`. Pointer moves
+  are real ones on this desktop.
+- `grim`, `slurp`, `swaymsg` and `qs` were already present.
+- `ydotoold` runs as a systemd **user** unit
+  (`~/.config/systemd/user/ydotoold.service`, enabled; socket
+  `$XDG_RUNTIME_DIR/.ydotool_socket`). The unit lives outside this repository.
+- `ydotool mousemove --absolute` does not take screen pixels here (a move to
+  `214,115` landed nowhere near it), so `tests/gui_smoke.sh` positions the
+  cursor with `swaymsg 'seat - cursor set <x> <y>'` and uses `ydotool` only to
+  press the button. The panel is at `24,24` and `380x600` (`shell.qml`), which
+  is where the script's offsets come from.
+- `tests/gui_smoke.sh` compares screenshots only inside opaque regions: the
+  panel is translucent (`#ee1e1e2e`), so its edges and anything behind the
+  window differ between runs even when nothing changed.
+
+## Previous increment: closing the panel (complete)
+
+The panel could not be closed. Killing the `voipdialer gui` launcher left
+quickshell reparented to init, still showing the panel and still respawning the
+dialer; killing the `ipc` child was undone by the restart logic, because every
+new child emits `ready`/`registered` and both handlers reset `restarts` to zero
+— the documented five-try cap could never be reached.
+
+- `cmdGui` installs SIGTERM/SIGINT/SIGHUP handlers before spawning `qs`, keeps
+the child pid in an atomic, and the handler (async-signal-safe: atomic store and
+`kill` only) forwards the signal. After `wait()` it returns `128 + signal`, so
+`kill <pid>` gives 143 and quickshell dies with its launcher. SIGKILL is not
+catchable; the panel now notices a vanished launcher and closes itself (see the
+increment above).
+- Panel: `ready`/`registered` no longer reset the budget. New `healthyTimer`
+refills it only after the dialer has been up 10 s, so five consecutive exits
+stop the loop with "dialer keeps exiting - gave up (<binary>)". New `quitting`
+flag keeps the shutdown itself out of the restart path.
+- The `×` in the header calls `quitPanel()`: sends `quit` (hang up and
+unregister), then `Qt.quit()` 200 ms later, which ends quickshell and therefore
+the `voipdialer gui` launcher.
+
+### Verification (2026-12-05)
+
+- `zig build` exit 0; `zig test src/main.zig -lc` — "All 81 tests passed".
+- Launcher: a stand-in `qs` (sleep script) started via `VOIPDIALER_GUI=<tmp>/gui`;
+  `kill -TERM <launcher>` exited 143 and the child was gone. Before the change
+  it survived with ppid 1, which is exactly how the stuck panel was found on
+  this machine: `qs -p .../share/voipdialer/gui` with ppid 1 and an `ipc` child
+  younger than quickshell itself.
+- Panel: a copy in /tmp with `Timer { interval: 2500; onTriggered:
+  root.quitPanel() }` appended loaded with "Configuration Loaded" and no QML
+  errors, quit at ~2.5 s with exit 0, and left no `voipdialer ipc` process. A
+  control copy without the timer was still up after 4 s and exited on SIGTERM.
+- Not verified: the × was not clicked and not looked at (no pointer/keyboard
+  injection used); it calls the same `quitPanel()` the timer exercised. The
+  budget running out (six kills of the child) and a real crash loop are
+  untested — that path is only read.
+
+## Previous increment: hold, recording, queued texts, background jobs (complete)
+
+The panel work left three gaps: `sms` blocked the control loop for up to the
+8 s transaction timeout, contacts sync and thread summaries were terminal-only,
+and a connected call had no hold or recording control. All three are closed.
+
+### Hold and recording
+
+- `Endpoint.toggleHold()` sends an in-dialog re-INVITE (`buildReinvite`: same
+  Call-ID, From/To tags, new CSeq, Contact) whose offer is `a=sendonly`, and
+  `a=sendrecv` to resume. The offer comes from the existing session, so nothing
+  is renegotiated beyond direction; `sdp.OfferOptions.direction` and
+  `Session.sdpOfferDirection()` are new.
+- The 200's `Contact` is ACKed with a fresh branch, then `Session.setHeld()`
+  flips: `captureLoop` stops sending, `playbackLoop` keeps popping the jitter
+  buffer but plays and records silence. Recording continues either way.
+- A rejected re-INVITE (`3xx`+) leaves the call untouched and reports
+  `CallRejected`; `hold` with no active call is `no active call`, not a silent
+  no-op. `Info.held` reaches the GUI through the state line.
+- `Session.startRecording`/`stopRecording`/`isRecording` guard `recorder` with
+  the existing `rec_mutex` (only `recordRemote` writes, and it already took
+  it). `Endpoint.toggleRecording()` opens a new WAV when switching on. `Info`
+  now reports the path only *while* recording, so `recording` actually toggles.
+
+### MESSAGEs no longer block
+
+- `Endpoint.queueMessage()` resolves the target and appends to `outbox`;
+  `pump()` calls `pumpOutbox()`, which advances one message at a time: first
+  transmission, RFC 3261 retransmissions (up to six, 500 ms × attempt), digest
+  retry (challenge kept, CSeq bumped, request rebuilt) and an 8 s timeout.
+- Verdicts go into `outbox_reports`; the IPC loop drains them into
+  `message_sent` / `message_failed` (peer, text and reason). The message is
+  stored only after `message_sent`, and `threads` is refreshed.
+- `sms` answers at once — `{"type":"sms","peer":...}` — and the GUI shows the
+  text as a faded bubble (`pendingSms`) until the thread snapshot contains it,
+  dropping it with a notice on failure, so nothing looks delivered early.
+- The terminal `sms` command still uses the blocking `sendMessage`; there is no
+  reason to queue when the user is waiting on the prompt.
+
+### Background jobs for the panel
+
+- `sync` (contacts download) and `summary <peer>` (AI thread summary) run on a
+  `std.Thread` (`Job`) because blocking HTTP/AI must not stall the channel. The
+  worker uses its own GPA and publishes results through `page_allocator`
+  strings before storing `done` (release/acquire). One job at a time.
+- The contacts job does fetch, parse and `Book.save` entirely inside the thread
+  (no shared `Book`), and reports the entry count. The summary job gets a
+  transcript built on the main thread, because `Store` is not thread-safe.
+- Reply lines: `{"type":"sync","state":"started|done|failed",...}` and
+  `{"type":"summary","peer":...,...}`.
+- Panel: a `sync` button in Contacts, an `ai` button in a thread header and a
+  summary card above the bubbles.
+
+### Bug found on the way
+
+`http.readResponse` allocated the raw response with `errdefer raw.deinit()` and
+never freed it on the success path, so every HTTP request leaked its response
+body. It only became visible when a thread with a GPA reported the leak at
+deinit; now it is `defer`.
+
+### Verification (2026-12-05)
+
+- `zig build` exit 0; `zig test src/main.zig -lc` — "All 81 tests passed". New:
+  `sdp.test.hold offers sendonly and resume offers sendrecv`.
+- Protocol harness (`/tmp/followup-test/check.py`, scratch, not in the repo)
+  against `tests/fake_sip_server.py`: call → `hold` (server logged a second,
+  in-dialog INVITE and answered it; state `held:true`) → `hold` (resumed) →
+  `record` off/on → `sms 1001 hello from the queue` (ack first, `message_sent`
+  ~40 ms later, text found in `thread 1001`) → `sync` failed with no server,
+  then done with 2 entries and `contacts` returning them → `summary` failing
+  with "AI is not configured" → `hold` while idle giving `no active call`.
+  Exit 0.
+- Latency probe with a call active: `threads`, `status` and the `sms` ack all
+  answered immediately, and the ack arrives *before* `message_sent`, i.e.
+  sending no longer waits for the server.
+- Panel driven by pointer (`swaymsg seat - cursor`) with grim screenshots:
+  contacts `sync` → "contacts updated (2)" and both entries; in-call `hold` →
+  button reads `resume`, footer `1001 00:04 held rec`; second click → `hold`
+  and footer without `held`; `record` → `record` and footer without `rec`;
+  `ai` button visible in a thread header. The panel log had no QML errors and,
+  after the HTTP fix, no allocator leaks.
+- A seeded copy of the panel (in /tmp, not the repo) rendered the summary card,
+  delivered bubbles and the faded queued bubble without warnings — the pending
+  path cannot be reached without typing.
+- `bash tests/integration_test.sh` — 29 passed, 0 failed;
+  `bash tests/tcp_test.sh` — 49 passed, 0 failed.
+
+### Not verified / known gaps
+
+- Hold against a real PBX: the fake server answers the re-INVITE with a fixed
+  SDP and ignores `sendonly`, so only our side is covered (we stop sending,
+  play silence, publish the direction). Music-on-hold and re-INVITE glare are
+  untested.
+- The AI summary is only exercised up to the "not configured" error (no key on
+  this machine); the success path, and the seeded `ai` card with real text, are
+  untested. Contact sync was checked against `python -m http.server`, not a
+  real phone book.
+- Typing into the composer is still untested: `wtype`/`ydotool` are absent and
+  `xdotool` cannot reach a Wayland surface. The pending bubble was verified by
+  seeding the model, not by sending from the UI.
+- While on hold the recorder keeps writing (local mic mixed with silence).
+  That is a choice; no real peer has confirmed it is the useful one.
+
+## Previous increment: panel tabs, SMS and history (complete)
+
+The panel was a dial pad with an unread counter; everything else needed the
+terminal. It now has contacts, conversations (with sending) and call history,
+accepts typed input, and restarts the dialer if it dies.
+
+### Control channel additions (`voipdialer ipc`)
+
+Four queries answer with a snapshot line instead of an event, so the GUI can
+render without polling:
+
+- `contacts [query]` -> `{"type":"contacts","items":[{"name","number"}]}`.
+  Reads the cached `contacts.jsonl` (no HTTP inside the loop). `query` filters
+  by name substring or number; the panel holds the whole list and filters as
+  you type.
+- `threads` -> `{"type":"threads","items":[{"peer","unread","count","last","at"}]}`,
+  newest peer first.
+- `thread <peer>` -> `{"type":"thread","peer","items":[{"dir","text","at"}]}`,
+  oldest first.
+- `history [n]` -> `{"type":"history","items":[{"peer","dir","at","duration","status","summary"}]}`,
+  newest first, default 20.
+
+Plus `sms <peer> <text>`: resolves contacts, sends through the existing
+`Endpoint.sendMessage`, stores the outgoing message and answers with the
+refreshed `thread` snapshot. The body keeps its spaces — the command word and
+peer are split by hand (`ipcRest`), not by the tokenizer.
+
+`thread` used `Store.markAllRead()`, which cleared every peer's unread count:
+opening one conversation zeroed the badge for the others. New
+`Store.markRead(peer)` marks only that conversation; `markAllRead()` stays for
+`inbox`.
+
+### Panel
+
+- Four tabs (Dial / Contacts / Msgs / Calls) in the header row. Msgs shows the
+  unread count.
+- Contacts: search field + list, click fills the number and switches to Dial.
+- Msgs: conversation list (peer, unread, last line, time); opening one shows
+  bubbles (outgoing right, accent) and a composer with Send; a `call` button
+  jumps to Dial and places the call.
+- Calls: direction, peer, status, time, duration and summary, reloaded when a
+  call returns to idle.
+- Keyboard: `PanelWindow { focusable: true }` plus `Keys.onPressed` on the
+  content item — digits/`*`/`#` dial, Enter calls, Backspace deletes, Escape
+  leaves a thread. Text fields are real `TextInput`s (synced to the model with
+  `Connections` so programmatic changes and typing agree).
+- Data is refreshed when a process starts, on tab switch, on inbound messages
+  and at call end; there is no polling timer.
+- The dialer is restarted 1.5 s after `Process.running` goes false, up to five
+times, then the panel stops retrying and shows the binary path.
+- Bubble layout bug found by the screenshot pass: `Width` used
+  `ListView.view.width` inside the delegate, which is null while the delegate
+  is created (`TypeError: Cannot read property 'width' of null`), so bubbles
+  collapsed to a sliver. It now measures against the delegate's own id.
+
+### Verification (2026-12-05)
+
+- `zig test src/main.zig -lc` — "All 80 tests passed". New: `markRead clears
+  only one conversation`, `ipc conversation and history lines are valid json`
+  (parses every emitted line and checks text/duration).
+- Protocol driven by a Python harness against `tests/fake_sip_server.py`:
+  `ready` -> `call 1001` -> active -> inbound `message` from 1002 ->
+  `sms 1001 hello from the panel` (thread snapshot with the out message) ->
+  `hangup` -> `threads` (1001 and 1002, unread 0 and 1 after the fix) ->
+  `thread 1001` -> `history` (out, 1 s, answered) -> `contacts` (3 entries) ->
+  `contacts ali` -> `sms` usage error. Exit 0.
+- Panel driven with pointer events (`swaymsg seat - cursor set/press/release`),
+  screenshots inspected each time: contacts list, conversation list with unread
+  badge, thread bubbles + composer, call history, and a live call (number
+  1002, `end call`, footer `1002 00:04`, notice `1002: hello from server`).
+  Clicking a contact then Call produced INVITE -> 200/ACK -> BYE in the server
+  log.
+- Restart: `SIGKILL` on the `ipc` child gave a new child within ~1.5 s and a
+  second `registered as 1001` line; the server logged the fresh REGISTERs.
+- No QML warnings in the final runs (the earlier width `TypeError` is gone).
+
+### Not verified / known gaps
+
+- Typing into the fields was not exercised: this machine has no virtual
+  keyboard tool (`wtype`/`ydotool` absent) and sway IPC only injects pointer
+  events. The key handler and `TextInput`s load without errors, but keystrokes
+  themselves are untested.
+- `sms` runs on the event loop: a slow or silent server blocks the panel for up
+  to the 8 s transaction timeout. Contact sync and thread summaries are not in
+  the panel (blocking HTTP / AI calls would be worse) — the terminal still owns
+  them.
+- Clicking was checked on sway only, with a synthetic pointer; touch/hover
+  behaviour is untested.
+
+## Previous increment: the panel is a GUI entrypoint (complete)
+
+The Quickshell panel existed but was unreachable: `install.sh` skipped it when
+`qs` was missing, nothing on the machine launched it, and the installed desktop
+entry ran `foot ... shell`, so starting the app still gave a terminal and
+`~/.config/quickshell/voipdialer/` did not exist. The GUI is now part of the
+install and starts from the binary.
+
+### `voipdialer gui`
+
+- Finds the panel directory, then runs `qs -p <dir>` in the foreground, so its
+exit status is the command's. Search order: `$VOIPDIALER_GUI`, the install share
+directory (`<prefix>/bin/../share/voipdialer/gui`), the checkout
+(`zig-out/bin/../../gui`), then `gui/` beside the binary. Panels are recognised
+by a `shell.qml` inside them; if none is found the command says to run
+`./install.sh` or set `VOIPDIALER_GUI`.
+- It exports `VOIPDIALER_BIN` (its own `/proc/self/exe`) and
+`VOIPDIALER_CONFIG` (`cfg.path`, so `--config`/`$VOIPDIALER_CONFIG` carry over)
+into quickshell's environment; the QML child inherits them. This is why the
+panel always drives the binary that launched it, not a stale installed copy.
+- A missing `qs` is reported as such instead of a bare `FileNotFound`.
+- New unit test builds a fake `zig-out/bin` + `gui/shell.qml` tree and a
+`prefix/bin` + `prefix/share/voipdialer/gui` tree and checks both resolve.
+- Renamed the old "Quickshell panel" heading below to "previous increment".
+
+### Packaging
+
+- `install.sh` installs `gui/shell.qml` (with `@BIN@` substituted) to
+`$(dirname <prefix>)/share/voipdialer/gui/` unconditionally, so the GUI ships
+with the binary; it still registers the quickshell config for `qs -c
+voipdialer` when `qs` exists.
+- `packaging/voipdialer.desktop` is now the GUI launcher (`Exec=@EXEC@ gui`,
+name "VoIP Dialer"). New `packaging/voipdialer-terminal.desktop` keeps the foot +
+`shell` entry as "VoIP Dialer (Terminal)". `voipdialer-gui.desktop` is gone and
+`install.sh` deletes a previously installed copy so the launcher does not show
+the dialer twice.
+
+### Verification (2026-12-05)
+
+- `zig build` exit 0; `zig test src/main.zig -lc` — "All 78 tests passed".
+- `./install.sh` on the live machine installed the panel, both entries and the
+quickshell config; `Exec` lines point at `~/.local/bin/voipdialer gui` and
+`... shell`.
+- Live launch on the sway session with
+`VOIPDIALER_CONFIG=/tmp/ipc-test/dialer.toml voipdialer gui` against
+`tests/fake_sip_server.py`: log `opening the panel from
+~/.local/bin/../share/voipdialer/gui`, quickshell printed `Configuration
+Loaded`, its child registered (`registered as 1001 @ 127.0.0.1`, server logged
+`digest check: ok`), and a screenshot showed the 340x452 dark card at the top
+left with the dial pad, "enter a number", del/call and "ready". Killing
+quickshell ended the `ipc` child via stdin EOF.
+- `./install.sh` into a throwaway `HOME`/`--prefix` produced
+`<prefix>/share/voipdialer/gui/shell.qml`, both entries with the right `Exec`,
+and the quickshell config.
+- Not verified this round: clicking the panel's buttons with a real pointer
+(the functions they call were exercised in the previous increment), and the
+panel against the real PBX.
+
+## Previous increment: Quickshell panel (complete)
+
+The dialer now has an optional GUI: `gui/shell.qml`, a Quickshell 0.3 config
+that renders a floating dark card (dial pad, call/end, mute, incoming call
+answer/decline, unread badge). It is a pure view over a new machine-readable
+control mode, so no SIP/audio code was duplicated in QML.
+
+### Control channel: `voipdialer ipc`
+
+- stdin: one command per line —`call <target>`, `answer`, `decline`, `hangup`,
+  `mute`, `dtmf <digits>` (or `d<digits>`), `register`, `status`, `quit`.
+- stdout: one JSON object per line, nothing else. stderr keeps the usual
+  human-readable log.
+  - `{"type":"event","event":"ready","account","domain"}`
+  - `{"type":"state",...}` written only when the rendering changes, so the GUI
+    never polls; `duration` ticks once per second during a call.
+  - events: `incoming_call` (from/display), `message` (from/text), `busy`,
+    `remote_hangup`, `dtmf`, `registered`, `register_failed`, `error`.
+- Incoming calls are reported before auto-answer; a second call is declined
+  with 486 and reported as `busy`. Remote BYE/CANCEL call `remoteHangup()` so
+  call history and recordings are finalised exactly as in the terminal UI.
+- On quit it hangs up and unregisters, like `shell` does.
+- `LineReader.isClosed()` lets the loop exit when stdin hits EOF (e.g. the GUI
+  dies) instead of spinning.
+- JSON string escaping is hand-rolled (`writeJsonString`) with a unit test.
+
+### QML frontend
+
+- `Process { command: [binPath, "ipc"]; stdinEnabled: true }` plus `SplitParser`
+  drives the channel; `proc.write(cmd + "\n")` sends commands. Note: Quickshell
+  drops writes issued before the child process has started, hence the
+  `if (proc.running)` guard in `send()`.
+- `binPath` is `$VOIPDIALER_BIN`, else a `@BIN@` placeholder that `install.sh`
+  replaces with the install prefix, else `$HOME/.local/bin/voipdialer`. The
+  placeholder is detected by its leading `@` rather than by comparing to the
+  literal, because `sed` rewrites every occurrence — the first version
+  compared to `"@BIN@"`, which sed also replaced, so the panel silently fell
+  back to `~/.local/bin` (found by the temp-HOME install test below).
+- Style: Catppuccin-ish dark translucent card (`#ee1e1e2e`), 18 px radius,
+  hairline white border, monospace digits — i.e. the usual Quickshell floating
+  panel idiom rather than a decorated app window. It anchors top-left with a
+  24 px margin and `exclusionMode: ExclusionMode.Ignore`.
+- Keyboard focus is not requested; everything works by clicking. There is a
+  "del"/"mute" button and a call/end button; keypad taps become DTMF while a
+  call is active.
+
+### Packaging
+
+- `install.sh` installs the panel to
+  `${XDG_CONFIG_HOME:-~/.config}/quickshell/voipdialer/shell.qml` (with the
+  binary path substituted) and a `voipdialer-gui.desktop` entry
+  (`Exec=qs -c voipdialer`) when `qs` is on PATH. The terminal entry is now
+  named "VoIP Dialer (Terminal)".
+- Run from the checkout without installing:
+  `VOIPDIALER_BIN=$PWD/zig-out/bin/voipdialer qs -p gui`.
+
+### Verification (2026-12-05)
+
+- `zig build` — exit 0; `zig test src/main.zig -lc` — "All 77 tests passed".
+- `bash tests/integration_test.sh` — `proxy: passed: 29 failed: 0`;
+  `bash tests/tcp_test.sh` — `final: passed: 49 failed: 0`.
+- `voipdialer ipc` piped against `tests/fake_sip_server.py`: got `ready`,
+  idle state, `active` after `call 1001`, an `incoming_message` event,
+  `muted: true` after `mute`, back to `idle` after `hangup`, exit 0.
+- Quickshell: `qs -p gui` loads with "Configuration Loaded" and no QML errors,
+  spawns `voipdialer ipc`, and the dialer registers. A copy of the panel with
+  two test timers (`send("call 1001")`, later `send("hangup")`) drove a full
+  INVITE → 200/ACK → BYE through the fake server, confirming `send()`,
+  `handleLine()` and the state model.
+- Install path: `install.sh --prefix` into a temporary `HOME` installed the
+  panel plus both desktop entries and baked the binary path into the QML;
+  `qs -c voipdialer` with that `XDG_CONFIG_HOME` loaded the panel and the
+  dialer registered, proving the baked path is used.
+- Not verified: actual mouse/keyboard interaction (no click simulation was
+  used), and the panel against the real PBX. Buttons call the same functions
+  the timer test exercised.
+
+## Previous increment: outbound proxy routing (complete)
+
+`server.outbound_proxy` had existed in the config, the example TOML and the
+README, but was never used for routing — README listed it under limitations.
+It now selects the signalling destination.
+
+### Behaviour
+
+- `Config.signallingTarget()` returns `{ host, port }`: the parsed proxy when
+  `outbound_proxy` is non-empty and valid, otherwise `server.host` +
+  `sipPort()`. `sipPort()` means 5060 by default, 5061 for `transport = "tls"`
+  when the port is left at 5060.
+- Only the transport destination and the TLS SNI/verify host change. SIP URIs,
+  `From`/`To`/`Contact` and the domain still come from `sipDomain()`, which is
+  standard outbound-proxy behaviour (Request-URI stays the real target).
+- Every request goes through the same path — REGISTER, OPTIONS, INVITE, ACK,
+  BYE, MESSAGE, keepalives — because they all use `Endpoint.server`.
+- Proxy strings accepted by `parseHostPort()`:
+  - `host`, `host:port`
+  - `sip:host`, `sips:host`, with or without a port
+  - `;`/`?` URI parameters after the authority (`proxy.example.com;lr`)
+  - `[2001:db8::1]:5080` for IPv6 literals
+  - a bare IPv6 literal (several colons, no port) is treated as a host
+  - missing port → the transport default; empty host or port 0 → invalid
+- A malformed proxy does not break calls: routing falls back to the plain
+  server, and `problems()` reports
+  `server.outbound_proxy = '<value>' is not valid (use host or host:port)`,
+  which `doctor` prints as `[x]`. `doctor` also prints
+  `[ok] outbound proxy <host> -> <addr:port>` when a proxy is in use.
+
+### Files touched
+
+| File | Change |
+| --- | --- |
+| `src/config.zig` | `Config.Target`, `Config.signallingTarget()`, private `parseHostPort()`, proxy validation in `problems()`, unit test "outbound proxy is the signalling target" (defaults, host:port, `sip:` prefix, TLS default 5061, IPv6, malformed fallback). |
+| `src/endpoint.zig` | `init()` resolves and connects to `signallingTarget()`; streams use `target.host` for TLS SNI/verification. `reconnect()` reconnects to `cfg.signallingTarget().host`. All sends already used the stored `server` address. |
+| `src/cli.zig` | `cmdDoctor()` network section resolves and labels the proxy target; the OPTIONS/registration section uses the same target. |
+| `tests/integration_test.sh` | New final section "== outbound proxy routing ==": `host = "sip.invalid"` (unresolvable) with `outbound_proxy = "127.0.0.1:25960"`, ports 25960/25970; registration must succeed and the fake server must log `digest check: ok`; the identical config without the proxy (port 25971) must fail. `server5_pid` added to the EXIT trap. |
+| `README.md` | Feature bullet, routing paragraph after the provider-mapping table, test counts 76/29, limitation bullet reduced to "No DNS SRV/NAPTR (A/AAAA only)." |
+| `dialer.toml.example`, `dialer.toml`, `src/cli.zig` init template | Already documented the key; left as-is. |
+
+### Verification (last run, 2026-12-05)
+
+- `zig build test` — exit 0.
+- `zig test src/main.zig -lc` — "All 76 tests passed".
+- `bash tests/integration_test.sh` — `proxy: passed: 29 failed: 0`
+  (earlier stages 15/20/22/26 unchanged).
+- `bash tests/tcp_test.sh` — `final: passed: 49 failed: 0`.
+- `zig build` then `doctor` against a local proxy config printed
+  `[ok] outbound proxy 127.0.0.1 -> 127.0.0.1:25960`.
+
+### Not verified
+
+- Routing against a real SBC/outbound proxy. The fake servers accept the
+  request regardless of Request-URI host and do no proxy authentication, so
+  strict routing, `Route` headers, and proxy 407 challenges are untested. A
+  proxy that demands its own credentials needs `account.auth_id`/password to
+  match it, and a second digest realm is not supported.
+- Inbound calls through a proxy (Contact/Record-Route rewriting).
+
+## State of the rest of the project
+
+Verified working end to end against fake servers:
+
+- Quickshell panel over `voipdialer ipc`: dial/answer/decline/hangup/mute/
+  hold/record, DTMF, contacts search and background sync, message threads with
+  queued sending and an AI summary, call history, keyboard input and automatic
+  dialer restart.
+
+- SIP over UDP, TCP and TLS (RFC 3261 framing, self-signed certs with
+  `tls_verify = false`), automatic reconnect + re-register over TCP/TLS.
+- Digest auth (MD5, `qop=auth`), OPTIONS, REGISTER, INVITE/ACK/BYE, CANCEL →
+  487, duplicate INVITEs, inbound calls, RFC 4733 DTMF, MESSAGE both ways.
+- PCMU, PCMA, G.722, Opus (PT 111, 16 kHz); 20 ms packetisation, jitter
+  buffer, symmetric RTP latching, WAV recording (mic + far end mixed).
+- SDES-SRTP and SRTCP with AES_CM_128_HMAC_SHA1_80, replay windows, both
+  directions.
+- H.264 video via ffmpeg/ffplay (experimental, single NAL + FU-A).
+- Contacts (JSON/HTML/CSV, chunked HTTPS responses), local call/message
+  history in JSON-lines, AI transcription + summary via an
+  OpenAI-compatible API.
+
+Known limitations (kept in sync with README):
+
+- One signalling connection, one call; no hold, transfer, conferencing, or
+  re-INVITE media change (re-INVITE gets `488 Not Acceptable`).
+- The GUI covers dialling, contacts (with sync), message threads (with AI
+  summaries), hold, recording, call history and a Setup tab that edits the
+  config and applies it without restarting the dialer.
+- A re-INVITE *from* the far end is still answered `488`, so remote hold and
+  session timers do not work.
+- No DNS SRV/NAPTR.
+- A TCP/TLS reconnect does not preserve an active call (dialog and media end).
+- RTCP is audio-only SR/RR (loss, jitter and RTT in `s`), carried as
+  SRTCP on an encrypted call: no AVPF feedback, and nothing for video.
+- No ICE/STUN/TURN; SRTP is SDES-only (no DTLS-SRTP, re-keying); video is
+  never encrypted.
+- Opus is mono; G.722 uses the 8 kHz interworking mode.
+- No local speech-to-text.
+- Windows: the console binary cross-compiles and uses WASAPI for audio, but it
+  has never run on real Windows, always uses the default audio devices, and
+  the Quickshell panel is Linux-only.
+
+## Environment notes (this machine)
+
+- Installed binary comes from `./install.sh`; the desktop entry launches
+  `foot -T "VoIP Dialer" -a voipdialer @EXEC@ shell`.
+- Live config: `~/.config/voipdialer/dialer.toml` (mode 600) and the repo's
+  `dialer.toml` both point at PBX `10.0.0.145`, user `102`, contacts
+  `https://10.0.0.150:8089/contacts`, `tls_verify = false`.
+- Scratch harness for the chunked HTTPS contacts test lives in
+  `Projects/zig-cache-test/contacts-e2e/` (`server.py` + self-signed
+  `cert.pem`/`key.pem`).
+- Test ports in use: 25060–25360 (UDP integration), 25960–25971 (proxy case),
+  plus the TCP/TLS suite's own ephemeral ports. Each fake media stream also
+  claims its RTP source + 1 for RTCP.
+
+### Power: the abrupt end on 2026-12-05
+
+The session that wrote the previous increment ended without a shutdown. The
+journal for boot -1 runs from 01:02:14 to 18:46:01 and stops on a
+`[UFW BLOCK]` line: no `Stopping ...`, no `Journal stopped`, and UPower's
+critical action (`PercentageCritical=5`, `PercentageAction=2`,
+`CriticalPowerAction=Auto`) never logged a power-off. The OS did not choose to
+end that boot; the hardware cut power.
+
+The same boot shows:
+
+- It started with `ACPI: AC: AC Adapter [ACAD] (off-line)`; the only ACAD
+  events afterwards are two udev triggers (01:02:42, 03:43:09) whose
+  `scaling_governor` write failed.
+- Two S3 suspends on a low battery, 18:41:58 → 18:42:11 and
+  18:42:46 → 18:43:21, then a hard cut 2 min 40 s later.
+- No userspace charge threshold exists on this HP Pavilion Gaming 15-ec1xxx
+  (BIOS F.35, `hp_wmi` loaded): `BAT0` has no `charge_control_start_threshold`
+  or `charge_control_end_threshold`, TLP is not installed, and UPower's
+  config only sets the critical levels above. A charge stop cannot explain
+  draining to 0 while plugged in: a cap stops the charge, it does not
+  discharge a battery that is on AC.
+- There is no hibernate target to fall back on: `/sys/power/state` lists
+  `disk`, but swap is 15 GiB of zram and the boot log shows the
+  `HibernateLocation` efivar check skipped, so there is no resume image.
+  `CriticalPowerAction=Auto` could only have powered off — and it never ran.
+- Charging works when the adapter supplies: the battery was at 15–17 % while
+  this note was written, gaining ~38 W (43.6 Wh design capacity, 100 %
+  health, 392 cycles). UPower's rate history does sawtooth between 37.9 W and
+  0 W at 5–30 s intervals, so the EC starts and stops the charge instead of
+  running it continuously.
+
+So the likely sequence is a lid-close suspend at a low charge (nothing runs
+while asleep), with no hibernate target, and a hard cut on waking; what is
+unanswered is whether the adapter was delivering at 18:46. Next time it
+happens, `upower -d`, `journalctl -b -1 | tail` and
+`systemctl status systemd-logind` settle it, and keeping the lid open below
+~20 % avoids the suspend-in-the-dark path altogether.
+
+## Possible next steps
+
+1. Survive a TCP/TLS reconnect mid-call (rebuild the dialog, keep RTP alive).
+2. Inbound re-INVITE handling (session timers, remote hold) instead of `488`.
+3. DNS SRV/NAPTR lookup for `server.host`.
+4. Proxy authentication (407 from the proxy, separate credentials) and
+   `Route` header support for strict-routing SBCs.
+5. RTCP for the video stream, and AVPF feedback (NACK/PLI/REMB) so a lost
+   frame can be asked for again.
+
+## Small pre-existing oddities noticed, deliberately untouched
+
+- `config.zig` test setup assigns `cfg.contacts` twice in a row.
+- `cli.zig` `cmdDoctor()` contains a no-op `defer _ = 0;`.

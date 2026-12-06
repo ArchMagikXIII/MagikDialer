@@ -1,0 +1,550 @@
+//! Local persistence: call history and text messages, stored as JSON lines
+//! under the configured data directory.
+
+const std = @import("std");
+const util = @import("util.zig");
+
+pub const CallRecord = struct {
+    id: []u8,
+    direction: []u8, // "in" | "out"
+    peer: []u8,
+    started_ms: i64 = 0,
+    duration_s: u32 = 0,
+    status: []u8, // answered | missed | failed | cancelled | declined
+    recording: []u8 = &.{},
+    transcript: []u8 = &.{},
+    summary: []u8 = &.{},
+
+    pub fn deinit(self: *CallRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.direction);
+        allocator.free(self.peer);
+        allocator.free(self.status);
+        if (self.recording.len > 0) allocator.free(self.recording);
+        if (self.transcript.len > 0) allocator.free(self.transcript);
+        if (self.summary.len > 0) allocator.free(self.summary);
+    }
+};
+
+pub const MessageRecord = struct {
+    id: []u8,
+    direction: []u8, // "in" | "out"
+    peer: []u8,
+    body: []u8,
+    ts_ms: i64 = 0,
+    read: bool = false,
+
+    pub fn deinit(self: *MessageRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.direction);
+        allocator.free(self.peer);
+        allocator.free(self.body);
+    }
+};
+
+pub const Store = struct {
+    allocator: std.mem.Allocator,
+    dir: []u8,
+    calls: std.ArrayList(CallRecord),
+    messages: std.ArrayList(MessageRecord),
+    mutex: std.Thread.Mutex = .{},
+
+    pub fn init(allocator: std.mem.Allocator, dir_setting: []const u8) !Store {
+        const expanded = try util.expandHome(allocator, dir_setting);
+        errdefer allocator.free(expanded);
+        try util.ensureDir(expanded);
+
+        var store = Store{
+            .allocator = allocator,
+            .dir = expanded,
+            .calls = std.ArrayList(CallRecord).init(allocator),
+            .messages = std.ArrayList(MessageRecord).init(allocator),
+        };
+        errdefer store.deinit();
+        try store.loadFile("calls.jsonl", loadCall);
+        try store.loadFile("messages.jsonl", loadMessage);
+        return store;
+    }
+
+    pub fn deinit(self: *Store) void {
+        for (self.calls.items) |*rec| rec.deinit(self.allocator);
+        self.calls.deinit();
+        for (self.messages.items) |*rec| rec.deinit(self.allocator);
+        self.messages.deinit();
+        self.allocator.free(self.dir);
+        self.* = undefined;
+    }
+
+    fn pathFor(self: *Store, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.dir, name });
+    }
+
+    fn loadFile(self: *Store, comptime name: []const u8, comptime loader: fn (*Store, []const u8) anyerror!void) !void {
+        const path = try self.pathFor(self.allocator, name);
+        defer self.allocator.free(path);
+
+        const data = util.readFileAlloc(self.allocator, path, 32 << 20) catch |e| switch (e) {
+            error.FileNotFound => return,
+            else => return e,
+        };
+        defer self.allocator.free(data);
+
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            loader(self, trimmed) catch |e| {
+                util.warn("skipping unreadable {s} entry: {s}", .{ name, @errorName(e) });
+            };
+        }
+    }
+
+    fn loadCall(self: *Store, line: []const u8) !void {
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return error.InvalidRecord,
+        };
+
+        var rec = CallRecord{
+            .id = try dupField(self.allocator, obj, "id", ""),
+            .direction = try dupField(self.allocator, obj, "direction", "out"),
+            .peer = try dupField(self.allocator, obj, "peer", ""),
+            .started_ms = intField(obj, "started_ms", 0),
+            .duration_s = @intCast(@max(@as(i64, 0), intField(obj, "duration_s", 0))),
+            .status = try dupField(self.allocator, obj, "status", "failed"),
+            .recording = try dupField(self.allocator, obj, "recording", ""),
+            .transcript = try dupField(self.allocator, obj, "transcript", ""),
+            .summary = try dupField(self.allocator, obj, "summary", ""),
+        };
+        errdefer rec.deinit(self.allocator);
+        try self.calls.append(rec);
+    }
+
+    fn loadMessage(self: *Store, line: []const u8) !void {
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return error.InvalidRecord,
+        };
+
+        var rec = MessageRecord{
+            .id = try dupField(self.allocator, obj, "id", ""),
+            .direction = try dupField(self.allocator, obj, "direction", "in"),
+            .peer = try dupField(self.allocator, obj, "peer", ""),
+            .body = try dupField(self.allocator, obj, "body", ""),
+            .ts_ms = intField(obj, "ts_ms", 0),
+            .read = boolField(obj, "read", false),
+        };
+        errdefer rec.deinit(self.allocator);
+        try self.messages.append(rec);
+    }
+
+    fn makeId(self: *Store, prefix: []const u8) ![]u8 {
+        const rand = try util.randomHex(self.allocator, 3);
+        defer self.allocator.free(rand);
+        return std.fmt.allocPrint(self.allocator, "{s}-{d}-{s}", .{ prefix, util.nowMs(), rand });
+    }
+
+    /// Store a call record (takes ownership) and append it to disk.
+    pub fn addCall(self: *Store, rec_in: CallRecord) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var rec = rec_in;
+        if (rec.id.len == 0) {
+            self.allocator.free(rec.id);
+            rec.id = try self.makeId("c");
+        }
+        try self.calls.append(rec);
+        self.writeCallsLocked() catch |e| util.warn("could not persist call history: {s}", .{@errorName(e)});
+        return self.calls.items[self.calls.items.len - 1].id;
+    }
+
+    /// Update an existing call record by id; rewrites the history file.
+    pub fn updateCall(self: *Store, id: []const u8, update: struct {
+        duration_s: ?u32 = null,
+        status: ?[]const u8 = null,
+        recording: ?[]const u8 = null,
+        transcript: ?[]const u8 = null,
+        summary: ?[]const u8 = null,
+    }) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        for (self.calls.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            if (update.duration_s) |v| rec.duration_s = v;
+            if (update.status) |v| {
+                self.allocator.free(rec.status);
+                rec.status = self.allocator.dupe(u8, v) catch return false;
+            }
+            if (update.recording) |v| {
+                if (rec.recording.len > 0) self.allocator.free(rec.recording);
+                rec.recording = self.allocator.dupe(u8, v) catch return false;
+            }
+            if (update.transcript) |v| {
+                if (rec.transcript.len > 0) self.allocator.free(rec.transcript);
+                rec.transcript = self.allocator.dupe(u8, v) catch return false;
+            }
+            if (update.summary) |v| {
+                if (rec.summary.len > 0) self.allocator.free(rec.summary);
+                rec.summary = self.allocator.dupe(u8, v) catch return false;
+            }
+            self.writeCallsLocked() catch {};
+            return true;
+        }
+        return false;
+    }
+
+    pub fn addMessage(self: *Store, rec_in: MessageRecord) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var rec = rec_in;
+        if (rec.id.len == 0) {
+            self.allocator.free(rec.id);
+            rec.id = try self.makeId("m");
+        }
+        if (rec.ts_ms == 0) rec.ts_ms = util.nowMs();
+
+        try self.messages.append(rec);
+        const line = messageJson(self.allocator, self.messages.items[self.messages.items.len - 1]) catch |e| {
+            util.warn("could not serialise message: {s}", .{@errorName(e)});
+            return self.messages.items[self.messages.items.len - 1].id;
+        };
+        defer self.allocator.free(line);
+        self.appendLocked("messages.jsonl", line) catch |e| {
+            util.warn("could not persist message: {s}", .{@errorName(e)});
+        };
+        return self.messages.items[self.messages.items.len - 1].id;
+    }
+
+    pub fn markAllRead(self: *Store) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var changed = false;
+        for (self.messages.items) |*rec| {
+            if (rec.direction.len > 0 and rec.direction[0] == 'i' and !rec.read) {
+                rec.read = true;
+                changed = true;
+            }
+        }
+        if (changed) self.writeMessagesLocked() catch {};
+    }
+
+    /// Mark one conversation read. The GUI shows threads side by side, so
+    /// opening a thread must not clear the unread count of the others.
+    pub fn markRead(self: *Store, peer: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var changed = false;
+        for (self.messages.items) |*rec| {
+            if (rec.direction.len > 0 and rec.direction[0] == 'i' and !rec.read and peerMatches(rec.peer, peer)) {
+                rec.read = true;
+                changed = true;
+            }
+        }
+        if (changed) self.writeMessagesLocked() catch {};
+    }
+
+    pub fn unreadCount(self: *Store) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var n: usize = 0;
+        for (self.messages.items) |rec| {
+            if (rec.direction.len > 0 and rec.direction[0] == 'i' and !rec.read) n += 1;
+        }
+        return n;
+    }
+
+    pub fn findCallById(self: *Store, id: []const u8) ?CallRecord {
+        for (self.calls.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) return rec;
+        }
+        return null;
+    }
+
+    pub fn lastCall(self: *Store) ?CallRecord {
+        if (self.calls.items.len == 0) return null;
+        return self.calls.items[self.calls.items.len - 1];
+    }
+
+    /// Messages exchanged with `peer`, oldest first. Caller frees the slice
+    /// and each record.
+    pub fn messagesWith(self: *Store, peer: []const u8) ![]MessageRecord {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var out = std.ArrayList(MessageRecord).init(self.allocator);
+        errdefer {
+            for (out.items) |*r| r.deinit(self.allocator);
+            out.deinit();
+        }
+        for (self.messages.items) |rec| {
+            if (peerMatches(rec.peer, peer)) {
+                try out.append(.{
+                    .id = try self.allocator.dupe(u8, rec.id),
+                    .direction = try self.allocator.dupe(u8, rec.direction),
+                    .peer = try self.allocator.dupe(u8, rec.peer),
+                    .body = try self.allocator.dupe(u8, rec.body),
+                    .ts_ms = rec.ts_ms,
+                    .read = rec.read,
+                });
+            }
+        }
+        return out.toOwnedSlice();
+    }
+
+    /// Distinct peers that have exchanged messages, most recent first.
+    pub fn peers(self: *Store, allocator: std.mem.Allocator) ![][]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
+        var list = std.ArrayList([]const u8).init(allocator);
+        errdefer {
+            for (list.items) |p| allocator.free(p);
+            list.deinit();
+        }
+        var i = self.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const rec = self.messages.items[i];
+            if (seen.contains(rec.peer)) continue;
+            const key = try allocator.dupe(u8, rec.peer);
+            try seen.put(key, {});
+            try list.append(key);
+        }
+        return list.toOwnedSlice();
+    }
+
+    fn writeCallsLocked(self: *Store) !void {
+        const path = try self.pathFor(self.allocator, "calls.jsonl");
+        defer self.allocator.free(path);
+
+        var buf = std.ArrayList(u8).init(self.allocator);
+        defer buf.deinit();
+        for (self.calls.items) |rec| {
+            const line = try callJson(self.allocator, rec);
+            defer self.allocator.free(line);
+            try buf.appendSlice(line);
+            try buf.append('\n');
+        }
+        try util.writeFileAtomic(path, buf.items);
+    }
+
+    fn writeMessagesLocked(self: *Store) !void {
+        const path = try self.pathFor(self.allocator, "messages.jsonl");
+        defer self.allocator.free(path);
+
+        var buf = std.ArrayList(u8).init(self.allocator);
+        defer buf.deinit();
+        for (self.messages.items) |rec| {
+            const line = try messageJson(self.allocator, rec);
+            defer self.allocator.free(line);
+            try buf.appendSlice(line);
+            try buf.append('\n');
+        }
+        try util.writeFileAtomic(path, buf.items);
+    }
+
+    fn appendLocked(self: *Store, comptime name: []const u8, line: []const u8) !void {
+        const path = try self.pathFor(self.allocator, name);
+        defer self.allocator.free(path);
+
+        const file = try std.fs.cwd().createFile(path, .{ .truncate = false });
+        defer file.close();
+        try file.seekFromEnd(0);
+        try file.writeAll(line);
+        try file.writeAll("\n");
+    }
+};
+
+fn peerMatches(stored: []const u8, wanted: []const u8) bool {
+    if (std.mem.eql(u8, stored, wanted)) return true;
+    return std.ascii.eqlIgnoreCase(stored, wanted);
+}
+
+fn objField(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
+    return obj.get(key);
+}
+
+fn dupField(allocator: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8, default: []const u8) ![]u8 {
+    if (objField(obj, key)) |v| {
+        if (v == .string) return allocator.dupe(u8, v.string);
+    }
+    return allocator.dupe(u8, default);
+}
+
+fn intField(obj: std.json.ObjectMap, key: []const u8, default: i64) i64 {
+    if (objField(obj, key)) |v| {
+        return switch (v) {
+            .integer => |i| i,
+            .float => |f| @intFromFloat(f),
+            .string => |s| std.fmt.parseInt(i64, s, 10) catch default,
+            else => default,
+        };
+    }
+    return default;
+}
+
+fn boolField(obj: std.json.ObjectMap, key: []const u8, default: bool) bool {
+    if (objField(obj, key)) |v| {
+        return switch (v) {
+            .bool => |b| b,
+            .string => |s| std.ascii.eqlIgnoreCase(s, "true"),
+            else => default,
+        };
+    }
+    return default;
+}
+
+const CallDto = struct {
+    id: []const u8,
+    direction: []const u8,
+    peer: []const u8,
+    started_ms: i64,
+    duration_s: u32,
+    status: []const u8,
+    recording: []const u8,
+    transcript: []const u8,
+    summary: []const u8,
+};
+
+const MessageDto = struct {
+    id: []const u8,
+    direction: []const u8,
+    peer: []const u8,
+    body: []const u8,
+    ts_ms: i64,
+    read: bool,
+};
+
+pub fn callJson(allocator: std.mem.Allocator, rec: CallRecord) ![]u8 {
+    var buf = std.ArrayList(u8).init(allocator);
+    errdefer buf.deinit();
+    try std.json.stringify(CallDto{
+        .id = rec.id,
+        .direction = rec.direction,
+        .peer = rec.peer,
+        .started_ms = rec.started_ms,
+        .duration_s = rec.duration_s,
+        .status = rec.status,
+        .recording = rec.recording,
+        .transcript = rec.transcript,
+        .summary = rec.summary,
+    }, .{}, buf.writer());
+    return buf.toOwnedSlice();
+}
+
+pub fn messageJson(allocator: std.mem.Allocator, rec: MessageRecord) ![]u8 {
+    var buf = std.ArrayList(u8).init(allocator);
+    errdefer buf.deinit();
+    try std.json.stringify(MessageDto{
+        .id = rec.id,
+        .direction = rec.direction,
+        .peer = rec.peer,
+        .body = rec.body,
+        .ts_ms = rec.ts_ms,
+        .read = rec.read,
+    }, .{}, buf.writer());
+    return buf.toOwnedSlice();
+}
+
+test "store round trip" {
+    const allocator = std.testing.allocator;
+    const dir = "zig-cache-test/store";
+    std.fs.cwd().deleteTree(dir) catch {};
+
+    var store = try Store.init(allocator, dir);
+    const call_id = try allocator.dupe(u8, try store.addCall(.{
+        .id = try allocator.dupe(u8, ""),
+        .direction = try allocator.dupe(u8, "out"),
+        .peer = try allocator.dupe(u8, "5551234"),
+        .started_ms = 1000,
+        .duration_s = 42,
+        .status = try allocator.dupe(u8, "answered"),
+        .recording = try allocator.dupe(u8, "/tmp/a.wav"),
+        .transcript = try allocator.dupe(u8, "hello"),
+        .summary = try allocator.dupe(u8, "a summary"),
+    }));
+    defer allocator.free(call_id);
+    _ = try store.addMessage(.{
+        .id = try allocator.dupe(u8, ""),
+        .direction = try allocator.dupe(u8, "in"),
+        .peer = try allocator.dupe(u8, "5551234"),
+        .body = try allocator.dupe(u8, "hi \"there\"\nnow"),
+        .ts_ms = 2000,
+        .read = false,
+    });
+    try std.testing.expectEqual(@as(usize, 1), store.unreadCount());
+    store.markAllRead();
+    try std.testing.expectEqual(@as(usize, 0), store.unreadCount());
+
+    const msgs = try store.messagesWith("5551234");
+    defer {
+        for (msgs) |*m| m.deinit(allocator);
+        allocator.free(msgs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), msgs.len);
+    try std.testing.expectEqualStrings("hi \"there\"\nnow", msgs[0].body);
+    store.deinit();
+
+    // Reload from disk and confirm everything persisted.
+    var again = try Store.init(allocator, dir);
+    defer {
+        again.deinit();
+        std.fs.cwd().deleteTree(dir) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), again.calls.items.len);
+    try std.testing.expectEqualStrings(call_id, again.calls.items[0].id);
+    try std.testing.expectEqual(@as(u32, 42), again.calls.items[0].duration_s);
+    try std.testing.expectEqual(@as(usize, 1), again.messages.items.len);
+    try std.testing.expect(again.messages.items[0].read);
+
+    try std.testing.expect(again.updateCall(call_id, .{ .summary = "new summary" }));
+    try std.testing.expectEqualStrings("new summary", again.calls.items[0].summary);
+}
+
+test "markRead clears only one conversation" {
+    const allocator = std.testing.allocator;
+    const dir = "zig-cache-test/store-markread";
+    std.fs.cwd().deleteTree(dir) catch {};
+
+    var store = try Store.init(allocator, dir);
+    defer {
+        store.deinit();
+        std.fs.cwd().deleteTree(dir) catch {};
+    }
+
+    for ([_][]const u8{ "1001", "1002" }) |peer| {
+        _ = try store.addMessage(.{
+            .id = try allocator.dupe(u8, ""),
+            .direction = try allocator.dupe(u8, "in"),
+            .peer = try allocator.dupe(u8, peer),
+            .body = try allocator.dupe(u8, "hello"),
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 2), store.unreadCount());
+
+    store.markRead("1001");
+    try std.testing.expectEqual(@as(usize, 1), store.unreadCount());
+
+    const one = try store.messagesWith("1001");
+    defer {
+        for (one) |*m| m.deinit(allocator);
+        allocator.free(one);
+    }
+    try std.testing.expect(one[0].read);
+
+    const two = try store.messagesWith("1002");
+    defer {
+        for (two) |*m| m.deinit(allocator);
+        allocator.free(two);
+    }
+    try std.testing.expect(!two[0].read);
+}

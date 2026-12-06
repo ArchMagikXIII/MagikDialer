@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# End-to-end test: runs the dialer against tests/fake_sip_server.py.
+set -uo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+home="$here"
+zig="$here/.toolchain/zig/zig"
+bin="$here/zig-out/bin/voipdialer"
+
+pass=0
+fail=0
+
+check() {
+    local label="$1" condition="$2"
+    if [ "$condition" = "0" ]; then
+        echo "  PASS  $label"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  $label"
+        fail=$((fail + 1))
+    fi
+}
+
+echo "== building =="
+(cd "$here" && "$zig" build) || { echo "build failed"; exit 1; }
+
+tmp="/tmp/voipdialer-e2e"
+rm -rf "$tmp"
+mkdir -p "$tmp"
+
+cat > "$tmp/dialer.toml" <<'EOF'
+[server]
+host = "127.0.0.1"
+port = 25060
+local_port = 25070
+register = true
+expiry = 60
+keepalive_secs = 30
+ring_timeout_secs = 10
+
+[account]
+username = "1001"
+password = "secret"
+display_name = "Test Phone"
+number = "1001"
+
+[audio]
+enabled = true
+capture = false
+playback = false
+record = true
+
+[ai]
+enabled = false
+
+[dial]
+ring_timeout_secs = 8
+
+[storage]
+dir = "/tmp/voipdialer-e2e/data"
+EOF
+
+echo "== starting fake SIP server =="
+python3 "$here/tests/fake_sip_server.py" 25060 > "$tmp/server.log" 2>&1 &
+server_pid=$!
+trap 'kill $server_pid 2>/dev/null' EXIT
+sleep 0.6
+
+echo "== register =="
+"$bin" --config "$tmp/dialer.toml" register > "$tmp/register.log" 2>&1
+check "registration succeeds" "$?"
+grep -q "digest check: ok" "$tmp/server.log"; check "digest auth verified by server" "$?"
+
+echo "== outbound sms =="
+"$bin" --config "$tmp/dialer.toml" sms 1002 "hello from the dialer" > "$tmp/sms.log" 2>&1
+check "sms command succeeds" "$?"
+"$bin" --config "$tmp/dialer.toml" sms 1002 "second line" > /dev/null 2>&1
+sleep 0.3
+grep -q "MESSAGE received: hello from the dialer" "$tmp/server.log"; check "server received the sms" "$?"
+
+echo "== outbound call with RTP =="
+( sleep 3; echo "s"; sleep 1; echo "h" ) | "$bin" --config "$tmp/dialer.toml" call 1002 > "$tmp/call.log" 2>&1
+check "call command exits cleanly" "$?"
+grep -q "INVITE answered" "$tmp/server.log"; check "server answered the invite" "$?"
+grep -q "call connected" "$tmp/call.log"; check "dialer reports a connected call" "$?"
+grep -q "BYE" "$tmp/server.log"; check "dialer sent BYE on hangup" "$?"
+grep -q "RTCP RR from client" "$tmp/server.log"; check "dialer sends RTCP receiver reports" "$?"
+grep -Eq "media: +in [1-9][0-9]* out 0 lost 1 jitter [0-9]+ ms rtt unknown" "$tmp/call.log"; check "status shows the RTCP media statistics" "$?"
+
+sleep 0.5
+wav=$(ls "$tmp"/data/recordings/*.wav 2>/dev/null | head -1)
+if [ -n "${wav:-}" ]; then
+    size=$(stat -c%s "$wav")
+    [ "$size" -gt 2000 ]; check "call recording written ($wav, $size bytes)" "$?"
+else
+    check "call recording written" "1"
+fi
+
+if [ -n "${wav:-}" ]; then
+    python3 - "$wav" <<'PY'
+import struct, sys, wave
+w = wave.open(sys.argv[1])
+frames = w.readframes(w.getnframes())
+samples = struct.unpack("<%dh" % (len(frames) // 2), frames)
+rms = (sum(s * s for s in samples) / max(len(samples), 1)) ** 0.5
+print("  recording rms=%.0f frames=%d" % (rms, len(samples)))
+sys.exit(0 if rms > 300 else 1)
+PY
+    check "recording contains the received tone" "$?"
+fi
+
+echo "== inbox (inbound message received mid-call) =="
+"$bin" --config "$tmp/dialer.toml" inbox 1002 > "$tmp/inbox.log" 2>&1
+check "inbox lists messages" "$?"
+grep -q "hello from server" "$tmp/inbox.log"; check "inbound message stored" "$?"
+grep -q "hello from the dialer" "$tmp/inbox.log"; check "outbound message stored" "$?"
+
+echo "== call history =="
+"$bin" --config "$tmp/dialer.toml" calls > "$tmp/calls.log" 2>&1
+check "calls lists history" "$?"
+grep -q "1002" "$tmp/calls.log"; check "call record has the peer" "$?"
+
+echo "== encrypted call with SRTCP =="
+sed -e 's/local_port = 25070/local_port = 25071/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e/srtp-data#' \
+    -e 's/^record = true/record = true\nsrtp = true/' \
+    "$tmp/dialer.toml" > "$tmp/dialer-srtp.toml"
+
+( sleep 3; echo "s"; sleep 1; echo "h" ) | "$bin" --config "$tmp/dialer-srtp.toml" call 1002 > "$tmp/call-srtp.log" 2>&1
+check "encrypted call exits cleanly" "$?"
+grep -q "SRTP enabled" "$tmp/call-srtp.log"; check "dialer enabled SRTP on the encrypted call" "$?"
+grep -q "SRTCP report from client (index 0" "$tmp/server.log"; check "encrypted call sends SRTCP reports" "$?"
+
+echo
+echo "passed: $pass   failed: $fail"
+echo "logs: $tmp"
+[ "$fail" -eq 0 ]
+
+echo "== incoming call (server dials us) =="
+tmp2="/tmp/voipdialer-e2e-incoming"
+rm -rf "$tmp2" && mkdir -p "$tmp2"
+sed -e 's/local_port = 25070/local_port = 25170/' \
+    -e 's/port = 25060/port = 25160/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-incoming/data#' \
+    -e 's/ring_timeout_secs = 8/ring_timeout_secs = 8\nauto_answer = true/' \
+    "$tmp/dialer.toml" > "$tmp2/dialer.toml"
+
+INVITE_AFTER_REGISTER=1 python3 "$here/tests/fake_sip_server.py" 25160 > "$tmp2/server.log" 2>&1 &
+server2_pid=$!
+trap 'kill $server_pid $server2_pid 2>/dev/null' EXIT
+sleep 0.6
+
+( sleep 7; echo quit ) | "$bin" --config "$tmp2/dialer.toml" shell > "$tmp2/shell.log" 2>&1
+check "shell exits cleanly" "$?"
+grep -q "client answered incoming call" "$tmp2/server.log"; check "dialer answered the incoming INVITE with SDP" "$?"
+grep -q "call answered" "$tmp2/shell.log"; check "shell reports the answered call" "$?"
+grep -q "remote party hung up" "$tmp2/shell.log"; check "shell handles remote BYE" "$?"
+wav2=$(ls "$tmp2"/data/recordings/*.wav 2>/dev/null | head -1)
+if [ -n "${wav2:-}" ]; then
+    python3 - "$wav2" <<'PY'
+import struct, sys, wave
+w = wave.open(sys.argv[1])
+frames = w.readframes(w.getnframes())
+samples = struct.unpack("<%dh" % (len(frames) // 2), frames)
+rms = (sum(s * s for s in samples) / max(len(samples), 1)) ** 0.5
+print("  incoming recording rms=%.0f frames=%d" % (rms, len(samples)))
+sys.exit(0 if rms > 300 else 1)
+PY
+    check "incoming call audio recorded" "$?"
+else
+    check "incoming call audio recorded" "1"
+fi
+
+echo
+echo "total passed: $pass   failed: $fail"
+[ "$fail" -eq 0 ]
+
+echo "== video send (H.264 over RTP) =="
+tmp3="/tmp/voipdialer-e2e-video"
+rm -rf "$tmp3" && mkdir -p "$tmp3"
+sed -e 's/local_port = 25070/local_port = 25270/' \
+    -e 's/port = 25060/port = 25260/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-video/data#' \
+    "$tmp/dialer.toml" > "$tmp3/dialer.toml"
+cat >> "$tmp3/dialer.toml" <<'EOF'
+
+[video]
+enabled = true
+source = "testsrc"
+display = false
+width = 320
+height = 240
+fps = 10
+EOF
+
+VIDEO=1 python3 "$here/tests/fake_sip_server.py" 25260 > "$tmp3/server.log" 2>&1 &
+server3_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid 2>/dev/null' EXIT
+sleep 0.6
+
+( sleep 4; echo h ) | "$bin" --config "$tmp3/dialer.toml" video 1002 > "$tmp3/call.log" 2>&1
+check "video call exits cleanly" "$?"
+sleep 1
+vp=$(grep -o "video packets: [0-9]*" "$tmp3/server.log" | tail -1 | awk '{print $3}')
+if [ -n "${vp:-}" ] && [ "$vp" -gt 10 ]; then
+    check "dialer sent H.264 RTP packets ($vp packets)" "0"
+else
+    check "dialer sent H.264 RTP packets" "1"
+fi
+
+echo
+echo "all checks: passed: $pass   failed: $fail"
+[ "$fail" -eq 0 ]
+
+echo "== invite retransmission + CANCEL =="
+tmp4="/tmp/voipdialer-e2e-cancel"
+rm -rf "$tmp4" && mkdir -p "$tmp4"
+sed -e 's/local_port = 25070/local_port = 25370/' \
+    -e 's/port = 25060/port = 25360/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-cancel/data#' \
+    "$tmp/dialer.toml" > "$tmp4/dialer.toml"
+
+INVITE_AFTER_REGISTER=1 RETRANSMIT=1 python3 "$here/tests/fake_sip_server.py" 25360 > "$tmp4/server.log" 2>&1 &
+server4_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid 2>/dev/null' EXIT
+sleep 0.6
+
+( sleep 4; echo quit ) | "$bin" --config "$tmp4/dialer.toml" shell > "$tmp4/shell.log" 2>&1
+check "shell exits after cancelled invite" "$?"
+grep -q "incoming call cancelled by caller" "$tmp4/shell.log"; check "client handled CANCEL" "$?"
+grep -q "response 487" "$tmp4/server.log"; check "client answered pending INVITE with 487" "$?"
+if grep -q "client answered incoming call" "$tmp4/server.log"; then
+    check "cancelled call was not answered" "1"
+else
+    check "cancelled call was not answered" "0"
+fi
+
+echo
+echo "final: passed: $pass   failed: $fail"
+[ "$fail" -eq 0 ]
+
+echo "== outbound proxy routing =="
+tmp5="/tmp/voipdialer-e2e-proxy"
+rm -rf "$tmp5" && mkdir -p "$tmp5"
+# `host` cannot resolve, so only the proxy address can carry the signalling.
+cat > "$tmp5/dialer.toml" <<'EOF'
+[server]
+host = "sip.invalid"
+port = 25960
+outbound_proxy = "127.0.0.1:25960"
+local_port = 25970
+register = true
+expiry = 60
+
+[account]
+username = "1001"
+password = "secret"
+display_name = "Test Phone"
+number = "1001"
+
+[audio]
+enabled = true
+capture = false
+playback = false
+record = false
+
+[storage]
+dir = "/tmp/voipdialer-e2e-proxy/data"
+EOF
+
+python3 "$here/tests/fake_sip_server.py" 25960 > "$tmp5/server.log" 2>&1 &
+server5_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid $server5_pid 2>/dev/null' EXIT
+sleep 0.6
+
+"$bin" --config "$tmp5/dialer.toml" register > "$tmp5/register.log" 2>&1
+check "registration through the outbound proxy" "$?"
+grep -q "digest check: ok" "$tmp5/server.log"; check "proxy verified the digest" "$?"
+# The same config without the proxy cannot reach the unresolvable host.
+sed -e 's/^outbound_proxy.*//' \
+    -e 's/local_port = 25970/local_port = 25971/' \
+    -e 's#/tmp/voipdialer-e2e-proxy/data#/tmp/voipdialer-e2e-proxy/data-direct#' \
+    "$tmp5/dialer.toml" > "$tmp5/direct.toml"
+"$bin" --config "$tmp5/direct.toml" register > "$tmp5/direct.log" 2>&1
+direct_rc=$?
+[ "$direct_rc" -ne 0 ]; check "registration fails without the proxy (host is unresolvable)" "$?"
+
+echo
+echo "proxy: passed: $pass   failed: $fail"
+[ "$fail" -eq 0 ]
+
+echo "== ipc save-settings applies without a restart =="
+tmp6="/tmp/voipdialer-e2e-ipc"
+rm -rf "$tmp6" && mkdir -p "$tmp6"
+cat > "$tmp6/dialer.toml" <<'TOML'
+[server]
+host = "127.0.0.1"
+port = 25460
+local_port = 25470
+register = true
+expiry = 60
+
+[account]
+username = "1001"
+password = "secret"
+display_name = "Test Phone"
+number = "1001"
+
+[audio]
+enabled = true
+capture = false
+playback = false
+record = false
+
+[storage]
+dir = "/tmp/voipdialer-e2e-ipc/data"
+TOML
+
+python3 "$here/tests/fake_sip_server.py" 25460 > "$tmp6/server.log" 2>&1 &
+server6_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid $server5_pid $server6_pid 2>/dev/null' EXIT
+sleep 0.6
+
+# The settings reply is requested twice, before and after the save: a dialer
+# that only exits (the old behaviour) would never answer the second one.
+( sleep 1.5
+  echo "settings"
+  sleep 0.5
+  echo 'save-settings {"audio.codec":"alaw","dial.dial_prefix":"9","video.fps":"12","account.display_name":"Renamed Phone"}'
+  sleep 1.5
+  echo "settings"
+  sleep 0.5
+  echo "quit"
+) | "$bin" --config "$tmp6/dialer.toml" ipc > "$tmp6/ipc.log" 2>&1
+check "ipc exits cleanly after saving" "$?"
+
+grep -q '"event":"settings_applied"' "$tmp6/ipc.log"; check "save produced settings_applied" "$?"
+replies=$(grep -c '"type":"settings"' "$tmp6/ipc.log")
+[ "${replies:-0}" -ge 2 ]; check "the dialer kept answering after the save ($replies replies)" "$?"
+grep -q 'codec = "alaw"' "$tmp6/dialer.toml" && grep -q 'dial_prefix = "9"' "$tmp6/dialer.toml" \
+    && grep -q 'fps = 12' "$tmp6/dialer.toml"
+check "the config file carries the new values" "$?"
+grep -q 'display_name = "Renamed Phone"' "$tmp6/dialer.toml"; check "text values are written too" "$?"

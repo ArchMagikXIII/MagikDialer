@@ -1,0 +1,499 @@
+# voipdialer
+
+A small SIP softphone in Zig: dial, talk, text, record, and get AI call
+summaries. It talks plain SIP over UDP with G.711 audio, which means it works
+with any standard PBX or SIP trunk that accepts a username/password — Asterisk
+and FreePBX, 3CX, Kamailio, Twilio/Telnyx SIP trunks, or a hosted SIP panel.
+
+One static binary, no third-party Zig packages. Audio capture/playback is
+delegated to `parec`/`pacat` (PipeWire or PulseAudio), video to `ffmpeg`/
+`ffplay`, and call transcription/summaries to any OpenAI-compatible HTTP API.
+
+```
+$ voipdialer call 5551234
+$ voipdialer call sip:support@pbx.example.com --video
+$ voipdialer sms 5551234 "running five minutes late"
+$ voipdialer calls
+```
+
+## Features
+
+- **Dialer** — outbound and inbound calls, hold/resume (re-INVITE with
+  `a=sendonly`), digest authentication (MD5, `qop=auth`), retransmission,
+  CANCEL, in-dialog BYE, RFC 4733 DTMF, mute, recording on/off mid-call,
+  automatic re-registration and NAT keepalives.
+- **Calls in both directions** — answer/decline prompts, busy handling for
+  second calls, and 487 handling for cancelled invitations.
+- **Audio** — PCMU, PCMA, G.722 and Opus, negotiated in SDP with a G.711
+  fallback, 20 ms packetisation, a jitter buffer with reordering and loss
+  tolerance, symmetric RTP latching, and call recording to WAV (microphone and
+  far end mixed into one mono track at the codec's sample rate).
+- **Media monitoring (RTCP)** — a compound sender/receiver report every 5 s
+  (RFC 3550), so the peer learns our loss and jitter and `s` shows the loss,
+  jitter and round trip time it reports back. On an SRTP call the reports
+  are wrapped in SRTCP (RFC 3711 3.4) instead of being skipped.
+- **Signalling transports** — SIP over UDP, TCP or TLS, chosen with
+  `server.transport`. TCP/TLS use RFC 3261 framing over one persistent
+  connection, which is re-established automatically (with a fresh REGISTER)
+  after a drop or a run of missed keepalives. An optional
+  `server.outbound_proxy` sends all signalling through a proxy or SBC.
+- **Encrypted audio (SRTP)** — opt-in `audio.srtp` uses SDES keys in SDP
+  (`a=crypto`, AES_CM_128_HMAC_SHA1_80) with replay protection, in both
+  directions, for outbound and inbound calls.
+- **Text messages** — SIP MESSAGE send/receive, stored locally, per-peer
+  threads, unread counts, optional AI summary of a conversation.
+- **AI call summaries** — each recorded call is transcribed
+  (`/audio/transcriptions`) and summarised (`/chat/completions`) as soon as it
+  ends. Works with OpenAI or any compatible endpoint (self-hosted gateways
+  included).
+- **Panel GUI** — `voipdialer gui` (or the "VoIP Dialer" launcher) opens a
+  Quickshell panel with a dial pad, contacts search and one-click sync,
+  text-message threads with queued sending and an AI thread summary, call
+  history, plus mute/hold/recording/DTMF, keyboard dialling and automatic
+  restart of the dialer, driven by `voipdialer ipc`, a JSON-lines control
+  channel.
+- **Video calls (experimental)** — H.264 baseline offered/answered in SDP,
+  encoded with ffmpeg, packetised per RFC 6184 (single NAL + FU-A), received
+  into an ffplay window. Off by default.
+
+## Requirements
+
+- Zig 0.14.x (the repository ships a toolchain in `.toolchain/zig` for tests;
+  otherwise install Zig yourself).
+- Linux with PipeWire or PulseAudio (`parec`, `pacat`, and `pactl` to list
+  devices).
+- `ffmpeg` and `ffplay` only if you enable video.
+- Optional: `libopus` and `libspandsp` (G.722). Both are loaded at runtime, so
+  the build works without them; missing libraries just disable those codecs.
+  `voipdialer doctor` shows what is available.
+- Optional: `quickshell` 0.3+ (and its `qs` command) for the panel GUI; the
+  dialer runs without it.
+- Network access to your SIP server (UDP/TCP 5060 or TLS 5061), directly or
+  through a VPN such as WireGuard.
+
+## Quick start
+
+```bash
+zig build                  # binary at zig-out/bin/voipdialer
+
+voipdialer init --host sip.myprovider.com --user 1001 --password 'secret'
+# or: cp dialer.toml.example dialer.toml  and edit it
+
+voipdialer doctor          # checks config, tools, codecs, DNS, server reachability, login
+voipdialer audio-test      # record 3s from the mic and play a test tone
+voipdialer register        # verify the credentials once
+voipdialer call 5551234    # dial
+voipdialer call '*97'      # voicemail; quote feature codes so the shell leaves * alone
+voipdialer shell           # interactive mode
+```
+
+`voipdialer init` writes `./dialer.toml`. The config is also read from
+`$VOIPDIALER_CONFIG`, `./dialer.toml`, or `~/.config/voipdialer/dialer.toml`
+(in that order); `--config PATH` overrides everything.
+
+### Installing
+
+`./install.sh` builds and installs everything in one step: the binary into
+`~/.local/bin`, the config into `~/.config/voipdialer/dialer.toml` (only when
+that file does not exist yet), the GUI panel, an icon and the desktop entries
+("VoIP Dialer" for the panel, "VoIP Dialer (Terminal)" for `voipdialer shell`)
+so the dialer shows up in the app launcher. Re-run it after changing the source
+to refresh the installed copy.
+
+```bash
+./install.sh                 # ReleaseSafe build
+./install.sh --debug         # faster to compile, slower binary
+./install.sh --prefix DIR    # install the binary somewhere else
+./install.sh --force-config  # overwrite ~/.config/voipdialer/dialer.toml
+```
+
+### GUI panel (Quickshell)
+
+`voipdialer gui` opens the [Quickshell](https://quickshell.org) panel: a
+floating dark card with five tabs. Drag any bare part of the card to move it
+wherever you like on the screen; the position is remembered for next time
+(`$XDG_STATE_HOME/voipdialer/panel.json`).
+
+- **Dial** — number field (click it and type, or tap the keys), call/end, mute
+  and DTMF while a call is active, plus `hold`/`resume` and `record` once the
+  call connects (the footer shows `held` and `rec`).
+- **Contacts** — the cached phone book with incremental search; picking an
+  entry fills the number field, and `sync` downloads `contacts.url` in the
+  background without freezing the panel.
+- **Msgs** — conversations with unread counts and the last line, one thread at
+  a time with bubbles and a composer, plus a `call` shortcut and `ai` for a
+  summary of the thread (produced off the UI thread). `+ new message` opens a
+  composer for a number or contact name that has no conversation yet. Sent
+  messages appear as a faded bubble until the server accepts them, and the
+  composer stays usable while that is in flight. Opening a thread marks only
+  that conversation read.
+- **Calls** — recent calls with direction, duration, status and the AI
+  summary when one exists, refreshed when a call ends.
+- **Setup** — the whole working configuration: SIP server, account, audio
+  (codec, devices, recording, SRTP), video, AI summaries, dialling rules,
+  phone-book URL and data directory. The audio device rows list what the sound
+  server reports (`pactl`) with `system default` first, and clicking one fills
+  the field; without `pactl` they stay typable. `save and reconnect` writes
+  `dialer.toml` and rebuilds the dialer's session in place without restarting
+  the process, so every change takes effect at once and a call in progress
+  ends. It rewrites the file, which means hand-written comments are not
+  preserved (`voipdialer init` writes the commented template back). Changing
+  the data directory is the exception: that restarts the dialer child, because
+  the message store has the old directory open.
+
+Clicking into a text field types with the real keyboard; with nothing focused,
+`0-9`, `*` and `#` dial, Enter calls, Backspace deletes and Escape leaves a
+thread. `Ctrl+Q` (or `Ctrl+W`) closes the panel from the keyboard; the `×` in
+the header does the same, hanging up and unregistering first. If the dialer
+process exits the panel restarts it after 1.5 s, up to five consecutive tries
+(a dialer that stays up for 10 s refills the budget), so a crash does not need
+a shell but a crash loop cannot spin forever.
+`voipdialer gui` passes SIGTERM/SIGINT/SIGHUP on to the quickshell it started,
+so killing the launcher closes the panel instead of leaving it behind. For the
+signal it cannot catch, the launcher also exports its pid and the panel exits
+by itself once that process is gone, so a `kill -9` of the launcher cannot
+leave an orphaned panel respawning the dialer either. It is only a view — SIP,
+audio and recording stay in the binary, driven through `voipdialer ipc` (one
+JSON object per line on stdout, one command per line on stdin).
+
+```bash
+./install.sh              # binary, panel and launchers
+voipdialer gui            # start the panel
+```
+
+The panel is installed to `<prefix>/share/voipdialer/gui/shell.qml` and
+`voipdialer gui` runs `qs -p <that directory>` with `VOIPDIALER_BIN` pointing
+back at itself, so the panel always drives the binary you launched. `install.sh`
+also registers it as the quickshell config `voipdialer` for compositor
+autostart (`qs -c voipdialer`) and installs two entries: "VoIP Dialer" opens
+the panel, "VoIP Dialer (Terminal)" opens `voipdialer shell`.
+
+Without installing, run it from the checkout:
+
+```bash
+VOIPDIALER_BIN=$PWD/zig-out/bin/voipdialer qs -p gui
+```
+
+`$VOIPDIALER_GUI` overrides the panel directory and `VOIPDIALER_CONFIG` the
+config its dialer uses; otherwise the normal lookup applies. The panel keeps one
+`voipdialer ipc` process alive and hangs up/unregisters when it exits.
+
+On that channel, stdin takes one command per line — `call <target>`, `answer`,
+`decline`, `hangup`, `mute`, `hold`, `record`, `dtmf <digits>`, `register`,
+`contacts [query]`, `threads`, `thread <peer>`, `sms <peer> <text>`,
+`history [n]`, `sync`, `summary <peer>`, `settings`, `save-settings <json>`,
+`status`, `quit` — and stdout carries
+`state` snapshots (written on change only, with `muted`, `held` and
+`recording`), the `settings` reply (the editable configuration, its path and
+the detected audio devices), `settings_applied` with the new account/domain
+after a save, the `contacts`/`threads`/`thread`/`history` snapshots, one `sms`
+acknowledgement per queued message, `sync`/`summary` progress, and `event`
+lines for incoming calls, messages, delivery (`message_sent`,
+`message_failed`), registration and errors.
+
+`sms` only queues the message: the MESSAGE transaction runs inside the dialer's
+idle loop with its own retransmissions and digest retry, so the panel keeps
+rendering and accepting input for the ~8 s a silent server can take to answer.
+`sync` and `summary` run on a worker thread (HTTP download, AI request) and
+report back when they finish; neither task touches the event loop.
+
+### Dropping in your provider's details
+
+Whatever your provider (an XBS-style SIP panel, an ISP trunk, a PBX) gives you
+maps onto four fields:
+
+| Provider says             | Config                                   |
+| ------------------------- | ---------------------------------------- |
+| SIP server / proxy / registrar | `server.host` (+ `server.port`, `server.transport`) |
+| Public address ("auto")   | leave `server.local_ip` empty to auto-detect |
+| SIP domain / realm        | `server.domain` (defaults to `host`)     |
+| Username / extension      | `account.username` (`account.auth_id` if auth name differs) |
+| Password / secret         | `account.password`                       |
+
+If the provider requires you to be reachable on a known port (common for
+inbound calls through NAT), set `server.local_port` and forward it.
+
+If signalling goes through an SBC or outbound proxy, set
+`server.outbound_proxy = "proxy.example.com:5060"`. Every request — REGISTER,
+INVITE, BYE and keepalives — is then sent to the proxy, while the SIP domain
+and the URIs inside requests stay `server.host`/`server.domain`. Without a port
+the transport's default is used (`5061` for TLS). Leave it empty for direct
+signalling.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `init` | Write a starter `dialer.toml` (`--host --port --user --password --domain --number --force`) |
+| `doctor` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings |
+| `audio-test [--seconds N]` | Record from the microphone, report level/clipping, play a tone |
+| `register` | Register and exit (credential check) |
+| `call <target> [--video]` | Place a call; interactive keys while connected |
+| `video <target>` | Call with H.264 video (requires `video.enabled`) |
+| `sms <target> [text]` | Send a SIP text message |
+| `contacts [list]` | Show the cached phone book |
+| `contacts sync` | Download the phone book from `contacts.url` and cache it |
+| `contacts find <name>` | Search names and numbers |
+| `inbox [peer] [--summarize]` | List conversations or one thread; AI summary optional |
+| `calls [--limit N]` | Call history, durations and one-line summaries |
+| `summarize <id\|last>` | Re-run transcription + summary for a recording |
+| `shell` | Interactive mode (default with no command) |
+| `gui` | Open the Quickshell panel (needs `qs` on PATH) |
+| `ipc` | JSON-lines control channel for the GUI (commands on stdin, state on stdout) |
+
+In-call keys: `h` hang up, `m` mute/unmute, `d<digits>` send DTMF, `s` status
+(call details plus the RTCP media line).
+
+## Contacts
+
+```toml
+[contacts]
+url = "https://10.0.0.150:8089/contacts"   # PBX or provider phone book
+tls_verify = false                          # PBX web UI uses a self-signed cert
+```
+
+`voipdialer contacts sync` fetches the list once and caches it in
+`storage.dir/contacts.jsonl`, so calls keep working when the PBX web UI is
+unreachable. The parser accepts JSON (any nesting of objects with
+name/number/phone fields), HTML (`tel:` links and two-column table rows) and
+CSV/TSV exports, and ignores duplicate numbers. After a sync, `call`, `video`
+and `sms` accept a name as well as a number:
+
+```bash
+./zig-out/bin/voipdialer contacts sync
+./zig-out/bin/voipdialer contacts find alice
+./zig-out/bin/voipdialer call alice
+```
+
+Anything containing digits, a `sip:`/`sips:` URI or `@` is dialled as-is, so
+numbers and feature codes like `*97` are never looked up in the phone book.
+
+## AI summaries
+
+```toml
+[ai]
+enabled = true
+base_url = "https://api.openai.com/v1"
+api_key = "sk-..."
+model = "gpt-4o-mini"          # chat model
+transcribe_model = "whisper-1" # speech-to-text model
+```
+
+Each call is recorded to `storage.dir/recordings/*.wav`; when the call ends the
+recording is uploaded to `POST {base_url}/audio/transcriptions`, the text goes to
+`POST {base_url}/chat/completions`, and the summary is attached to the call
+record. Failures are logged and never block hanging up. `voipdialer calls` shows
+summaries, `voipdialer summarize last` regenerates one.
+
+The `base_url` must serve both endpoints. If you only have a chat provider, leave
+`ai.enabled = false` and the dialer still records and stores call history.
+
+## Audio devices
+
+By default the system default input/output is used. To pick specific devices:
+
+```bash
+pactl list short sources   # capture_device
+pactl list short sinks     # playback_device
+```
+
+```toml
+[audio]
+capture_device = "alsa_input.usb-Plantronics_Blackwire_3320-00.mono-fallback"
+playback_device = "alsa_output.usb-Plantronics_Blackwire_3320-00.analog-stereo"
+```
+
+If `parec`/`pacat` are missing, calls still connect and the far end is still
+recorded — there is just no local microphone or speaker.
+
+Run `voipdialer audio-test` to check the whole local path before blaming the
+network: it records a few seconds, prints RMS/peak (and warns when the input is
+clipping), then plays a 440 Hz tone on the speaker.
+
+### Codecs
+
+```toml
+[audio]
+codec = "opus"      # ulaw | alaw | g722 | opus
+```
+
+Codec negotiation is normal SDP offer/answer, and G.711 mu-law is always
+offered as a fallback, so a PBX that only supports PCMU still connects. Opus
+runs wideband at 16 kHz; G.722 uses spandsp's ITU implementation at 8 kHz
+interworking rate. Both are optional runtime dependencies. An encrypted call
+negotiates the codec the same way — SRTP only wraps the RTP packets.
+
+### Encrypted media (SRTP)
+
+```toml
+[audio]
+srtp = true
+```
+
+When enabled, offers carry `RTP/SAVP` with an `a=crypto` line (tag 1,
+`AES_CM_128_HMAC_SHA1_80`), and incoming SAVP offers are answered the same way
+with a fresh key. Each direction uses its own master key and salt from SDES;
+packets are encrypted with AES-128 counter mode and authenticated with
+HMAC-SHA1 (10-byte tag), with a 64-packet replay window. RTCP reports are
+sent as SRTCP on the same keys, so `s` keeps working on an encrypted call.
+Leave it off unless the PBX or provider asks for it — a server that only does
+plain RTP will not accept SAVP. DTLS-SRTP and re-keying are not implemented,
+and video is never encrypted.
+
+## Video (experimental)
+
+```toml
+[video]
+enabled = true
+source = "v4l2"        # testsrc | v4l2 | x11grab | pipewire
+device = "/dev/video0"
+width = 640
+height = 480
+fps = 15
+display = true
+```
+
+Video is H.264 baseline via libx264, packetised as RFC 6184 single NAL/FU-A, and
+displayed by piping the received stream into `ffplay`. Video is only started when
+the far end offers/answers H.264. There is no SDP renegotiation, RTCP feedback,
+ICE, or SRTP for the video stream; it is intended for simple LAN/PBX use and for
+testing against your own server. `testsrc` is a synthetic pattern that needs no camera — useful to
+confirm the signalling and RTP path.
+
+## Testing
+
+```bash
+zig build test                 # 98 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices
+bash tests/integration_test.sh # 39 end-to-end checks against a fake UDP SIP server
+bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect
+bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
+zig build check-windows        # compile-only: cross-compiles the binary for Windows
+```
+
+The integration suite (`tests/fake_sip_server.py`) speaks real SIP with MD5
+digest verification, answers INVITEs with SDP, streams a 440 Hz PCMU tone, and
+exercises REGISTER, OPTIONS, INVITE/ACK/BYE, MESSAGE in both directions,
+inbound calls, CANCEL → 487, and duplicate INVITEs. A final case points
+`server.outbound_proxy` at the fake server while `server.host` is unresolvable,
+so registration can only succeed through the proxy route. It asserts that recordings
+contain actual audio (RMS check), that H.264 RTP packets are sent, and that
+messages and call history persist across processes. The media stream also drops
+one frame on purpose: the fake PBX logs the RTCP report the dialer sends back
+and `s` shows that loss next to the jitter figure. A second call negotiates
+SRTP, and the fake PBX logs the SRTCP report that arrives instead.
+
+The transport suite (`tests/fake_sip_tcp.py`) serves SIP over a plain TCP socket
+and over TLS with a throwaway self-signed certificate. It exercises REGISTER
+(with a digest challenge), OPTIONS, INVITE/ACK/BYE and RTP audio for both
+transports, so message framing and the TLS handshake are covered too. A third
+case negotiates Opus, streams Opus RTP from a real libopus encoder, and checks
+that the call sends microphone packets with PT 111 and records 16 kHz audio. A
+fourth case negotiates SDES-SRTP and has the server encrypt its tone and
+authenticate the caller's packets with its own SRTP implementation, so both
+directions are verified end to end. A final case has the server drop the
+connection mid-session and checks that the dialer reconnects and re-registers.
+
+The GUI suite (`tests/gui_smoke.sh`) is the only one that needs a desktop: it
+starts the panel against a throwaway config with registration and audio off,
+then uses `swaymsg` to place the cursor and `ydotool`/`wtype` to click and type.
+It checks that the panel comes up, that `+ new message` opens and Escape
+collapses the compose field, that the `×` and `Ctrl+Q` close the panel, and that
+nothing is left running. Without those tools (or outside a sway session) it
+skips instead of failing. How the tools are obtained is in `NOTES.md`.
+
+## Windows and other targets
+
+`zig build check-windows` cross-compiles the program for `x86_64-windows-gnu`
+as a compile check (it does not install the result), and it is what keeps the
+portability guards honest: signalling, SDP, RTP, SRTP, WAV, HTTP/TLS and the
+contacts parser are plain Zig plus libc, so a Windows binary builds and starts
+as a console program. Audio goes through WASAPI there; one piece is still
+Linux-only:
+
+- **Audio** — capture and playback go through WASAPI in shared mode
+  (`src/win_audio.zig`) instead of `parec`/`pacat`, and `audio-test` and
+  `doctor` use the same path. The audio engine converts and resamples to the
+  device mix format, so 8 kHz G.711 and 16 kHz Opus are handed to it as they
+  are. The default microphone and speakers are used: `audio.capture_device`
+  and `audio.playback_device` are PulseAudio names and are ignored with a
+  warning.
+- **The panel** — the GUI is Quickshell, which is Wayland-only, so
+  `voipdialer gui` cannot show anything there; use `voipdialer shell`.
+
+G.711 always works. G.722 and Opus are loaded at runtime and the Windows names
+(`opus.dll`, `spandsp-2.dll`) are tried, but only if those libraries are
+installed. The config is looked up in `%APPDATA%/voipdialer/dialer.toml` when
+neither `--config`, `$VOIPDIALER_CONFIG` nor `./dialer.toml` applies. None of
+this has run on real Windows: only the build was checked, so treat it as
+"compiles", not "supported".
+
+## How it is put together
+
+```
+src/
+  main.zig        arena allocator, entry point
+  cli.zig         argv parsing, commands, interactive shell and call UI
+  config.zig      typed config + validation
+  toml.zig        small TOML subset parser
+  sip.zig         SIP message parse/build, URIs, digest auth
+  sdp.zig         SDP offer/answer
+  rtp.zig         RTP header
+  rtcp.zig        RTCP reports, loss/jitter/RTT accounting
+  srtp.zig        SRTP (AES-CM + HMAC-SHA1) and SDES keys
+  g711.zig        mu-law / A-law codecs
+  codec.zig       codec abstraction and SDP mapping (G.711, G.722, Opus)
+  g722.zig        runtime binding to spandsp G.722
+  opus.zig        runtime binding to libopus
+  transport.zig   TCP/TLS stream transport and SIP message framing
+  audio.zig       frame conversion, jitter buffer, WAV writer
+  video.zig       ffmpeg encode/decode, Annex-B splitting, RFC 6184
+  endpoint.zig    registration, transactions, dialogs, media sessions/threads
+  store.zig       JSON-lines history for calls and messages
+  http.zig        JSON/multipart POST helper
+  ai.zig          transcription and summarisation prompts
+  util.zig        logging, time, paths
+```
+
+The signalling socket runs on its own thread: it answers in-dialog requests,
+queues responses for the transaction layer, and pushes incoming calls,
+messages and DTMF onto an event queue that the UI drains. Each call gets its own
+RTP sockets and threads for capture, playback, recording, and optional video.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `registration rejected: 403` | Wrong username/password, or the provider expects `auth_id` rather than `username` |
+| `registration rejected: 404` | Wrong `server.host`/`domain`, or the account is not provisioned |
+| No response to OPTIONS | UDP blocked or wrong port (many providers use 5060; some require 5080) |
+| `TLS handshake failed` | Wrong port (5061), a self-signed certificate (`server.tls_verify = false`), or the server does not speak TLS |
+| `signalling connection lost` over TCP/TLS | The PBX dropped the connection (idle timeout, restart, or network change). The dialer retries with backoff and re-registers; if it keeps happening, check the server's TCP idle timeout |
+| Call connects but no audio | NAT: set `server.local_ip` to your LAN IP and forward the RTP ports; symmetric RTP latching helps outbound but not inbound |
+| One-way audio | Microphone device missing (`pactl list short sources`) or the provider restricts RTP source ports |
+| `call failed: incompatible media (SDP)` | Far end offered no codec this build supports (PCMU/PCMA/G.722/Opus) |
+| No AI summary | `ai.enabled`/`ai.api_key`, or `storage.dir` not writable; check `voipdialer calls` for the recording path |
+| Video window missing | `ffplay` not installed, or no display; set `video.display = false` to send only |
+
+## Limitations (honest list)
+
+- One signalling connection and one call at a time; no conferencing or
+  transfer. Hold/resume is sent as our own re-INVITE, but a re-INVITE *from the
+  far end* still gets `488 Not Acceptable`, so remote hold and session timers
+  are not supported.
+- No DNS SRV/NAPTR (A/AAAA only).
+- An active call is not survived by a TCP/TLS reconnect: signalling is
+  restored and the registration refreshed, but the call's dialog and media end.
+- RTCP is audio-only and limited to SR/RR: `s` in a call shows loss, jitter
+  and round trip time, wrapped in SRTCP when the call is encrypted, but there
+  is no AVPF feedback (NACK/PLI/REMB) and the video stream has none.
+- No ICE/STUN/TURN. SRTP is SDES-only (no DTLS-SRTP or re-keying) and leaves
+  video unencrypted, so treat video as plain RTP.
+- Opus is mono (stereo packets from the far end are rejected and played as
+  silence); G.722 uses the 8 kHz interworking mode.
+- Video is H.264 only and experimental; received video needs `ffplay`.
+- The AI summary depends on an external transcription API; there is no local
+  speech-to-text.
+- Windows: the console binary cross-compiles and has a WASAPI audio backend
+  plus the `%APPDATA%` config fallback, but none of it has run on real
+  Windows; it always uses the default audio devices, and the Quickshell panel
+  has no Windows implementation.
