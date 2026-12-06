@@ -89,6 +89,45 @@ from one line in the terminal.
   and checks that it exits 1, names the port, and prints no `panel: http://`
   line (39 checks now).
 
+### Verification (2026-12-06)
+
+- `zig build`, `zig build check-windows`, `zig fmt --check build.zig src/`
+  clean. The probe compiles for Windows; it was not run there.
+- `zig build test`: 107 unit tests, unchanged - the probe needs a real socket,
+  so the panel suite is what covers it.
+- `tests/panel_test.sh`: 39 checks, 0 failed, twice (three new ones).
+- `tests/stress_test.sh`: 3/3, three runs, about 32 s each; `/tmp/vd-old` (the
+  binary before `0285571`) failed its two runs with 1 and 2 aborts in 180
+  calls.
+- `tests/integration_test.sh`: 61/0 (its doctor JSON assertion pins the version,
+  so it now expects `0.1.1`), `tests/tcp_test.sh`: 49/0.
+- CI run `47646510276` on `4fb95eb` is green on all thirteen steps,
+  including the new "Stress suite (concurrent calls, shared allocator)".
+
+### The release
+
+- `v0.1.1` is tagged on `4fb95eb`; the release workflow (`47646512359`) is
+  green and the release carries the four tarballs and `SHA256SUMS`.
+- The published `x86_64` tarball was downloaded: `sha256sum -c` passes,
+  `voipdialer version` says `0.1.1`, `doctor --json` says `ok` with that
+  version, and a second `panel` on the running one's pinned port exits 1 with
+  the busy-port line - so the two things this tag is for are in the artifact.
+- `packaging/PKGBUILD` is at `pkgver=0.1.1` with the two new `sha256sums`;
+  `makepkg -f` built it and the packaged binary reports `0.1.1`.
+
+### Known gaps
+
+- The stress suite is probabilistic: a reverted allocator fails it most of the
+  time, not every time (1-2 aborts per 180 calls here). ThreadSanitizer would
+  be deterministic but still cannot be built on this machine (`libtsan` wants
+  `linux/scc.h`).
+- The busy-port probe is in the browser panel only. The Quickshell path and a
+  `daemon` that holds the port still report through the dialer's own bind line,
+  and the probe was compile-checked for Windows, not run there.
+- CI step logs still need repository admin, so the runs above are known green
+  from the job and step list, not from what the steps printed.
+- The aarch64 Linux, Windows and macOS tarballs were cross-built, never run.
+
 ## Previous increment: the shared allocator takes a lock (complete)
 
 One CI run failed on `b7ea5dc` in the panel suite and its step log could not be
@@ -136,7 +175,8 @@ What this does not settle: the CI step log itself is still unreadable without a
 token, so the link between this abort and the `b7ea5dc` failure rests on the
 local reproduction matching it check for check, not on reading that log.
 `pkexec` is no help there - the 403 comes from GitHub's authorization, not from
-file permissions on this machine.
+file permissions on this machine. `v0.1.1` is the tag that ships this fix;
+the `v0.1.0` tarballs are from before it.
 
 ## Previous increment: doctor JSON, log levels, a headless daemon, packaging (complete)
 
