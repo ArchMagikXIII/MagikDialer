@@ -65,6 +65,10 @@ $ voipdialer calls
   channel. `voipdialer panel` shows the same panel in a browser on any
   platform (Windows included) with nothing installed but the browser, and
   `gui` falls back to it when Quickshell is missing.
+- **Headless mode** — `voipdialer daemon` stays registered and takes calls
+  with nobody at the keyboard (one call at a time, per `dial.auto_answer`, or
+  a decline after `dial.ring_timeout_secs`), under the systemd user unit in
+  `packaging/voipdialer.service`.
 - **Video calls (experimental)** — H.264 baseline offered/answered in SDP,
   encoded with ffmpeg, packetised per RFC 6184 (single NAL + FU-A), received
   into an ffplay window. Off by default.
@@ -475,8 +479,8 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 104 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
-bash tests/integration_test.sh # 51 end-to-end checks against a fake UDP SIP server
+zig build test                 # 107 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+bash tests/integration_test.sh # 61 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 35 checks driving the browser panel's HTTP API, token and origin checks included
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel

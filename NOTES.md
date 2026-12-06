@@ -13,14 +13,15 @@ Last updated: 2026-12-06.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 104 tests passed"
-bash tests/integration_test.sh  # 51 checks, fake UDP SIP server
+zig test src/main.zig -lc       # same tests, prints "All 107 tests passed"
+bash tests/integration_test.sh  # 61 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 35 checks, the browser panel's HTTP API
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
+packaging/make-dist.sh          # release tarballs for four targets + SHA256SUMS
 ```
 
 All of it except `gui_smoke.sh` runs in CI (`.github/workflows/ci.yml`) on
@@ -39,7 +40,122 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: the panel is locked down, CI runs the suites, docs (complete)
+## Latest increment: doctor JSON, log levels, a headless daemon, packaging (complete)
+
+The three follow-ups the last record listed: machine-readable doctor output
+and log levels, a systemd user unit (which needed a headless mode to run) and
+a first tag with release artifacts.
+
+### `doctor --json` and `--log-level`
+
+`cmdDoctor` printed its checks with `std.debug.print`, so a support ticket had
+to quote indented text and nothing could read the result. The checks now go
+through `DoctorReport` in `src/cli.zig`: each is recorded with its section and
+a verdict (`ok`, `missing`, `failed`) and rendered either as the same indented
+text on stderr or, with `--json`, as one object on stdout. One set of checks
+feeds both, so the two cannot drift.
+
+- `{"ok": ..., "version": ..., "config": ..., "sections": [{"name": ...,
+  "checks": [{"status": ..., "message": ...}]}]}`, two-space indented with
+  `std.json.stringify`.
+- The text output is unchanged byte for byte (checked against the same
+  config); `[x]` still fails the run (exit 1), `[ ]` does not.
+- `--json` writes nothing to stderr (checked), so stdout is the document.
+- `--log-level debug|info|warn|error` (any case; `warning` and `err` too)
+  replaces the old debug-only switch: `util.min_level` is compared in
+  `levelEnabled`, `-v` means `debug`, the default is `info`, and an unknown
+  level exits 2. `init` under `warn` or `error` prints only the "Next:" line.
+
+### A headless daemon
+
+A registered dialer only existed while `shell` or the panel was open, so a
+machine could not take a call by itself and a systemd unit had nothing to run.
+`voipdialer daemon`:
+
+- registers (exit 1 when that fails, so the unit retries), and logs the
+  account and whether calls are answered;
+- with `dial.auto_answer` answers at once, and refuses a second caller `486`
+  instead of silently parking the call in progress;
+- without it rings for `dial.ring_timeout_secs` and then declines `480`,
+  logging why;
+- stores incoming texts like `shell`, logs them and DTMF, ends a call on
+  `BYE`/`CANCEL` through `remoteHangup` (which the shell's handler already
+  did, so the first daemon run logged no call end until it was added), and logs
+  the call going up and over;
+- SIGTERM/SIGINT store to an atomic in a `callconv(.c)` handler, the loop
+  stops at the next turn, hangs up and unregisters, exit 0.
+
+`packaging/voipdialer.service` runs it under the user manager
+(`WantedBy=default.target`, `Restart=on-failure`, `RestartSec=10`,
+`KillSignal=SIGTERM`).
+
+### Packaging
+
+- `packaging/make-dist.sh` cross-builds ReleaseSafe for `x86_64-linux-gnu`,
+  `aarch64-linux-gnu`, `x86_64-windows-gnu` and `aarch64-macos` and packs one
+  tarball each: the binary at the top (`.exe` on Windows, no `.pdb`), `gui/`
+  with `@BIN@` filled in, `dialer.toml.example`, the docs, both desktop
+  entries and the icon; the Linux tarballs add the unit. `SHA256SUMS` sits
+  beside them.
+- `.github/workflows/release.yml` on a `v*` tag: checks the tag against
+  `const version` in `src/cli.zig`, runs `zig fmt --check` and `zig build
+  test`, runs the script, and publishes the tarballs and `SHA256SUMS` with
+  generated release notes.
+- `packaging/PKGBUILD` (AUR `voipdialer-bin`) installs the released Linux
+  tarball for `x86_64`/`aarch64`. It is a `-bin` package because the project
+  needs Zig 0.14.1 specifically and Arch's `zig` moves ahead.
+
+### Verification (2026-12-06)
+
+- `zig build`, `zig fmt --check build.zig src/`, `zig build check-windows`
+  clean.
+- `zig test src/main.zig -lc`: 107 tests. New: level parsing and filtering
+  (including that `warning`/`err` work and an unknown level is rejected), the
+  report's sections and verdicts through `std.json.parseFromSlice`, and that a
+  `[ ]` check does not fail the run.
+- `tests/integration_test.sh`: 61 checks, 0 failed. New: `doctor --json` exits
+  0 against the fake PBX, the JSON parses and carries config and network
+  sections with the right port, and stderr is empty; the daemon answers, logs
+  the call and its shutdown and exits 0 on SIGTERM; without `dial.auto_answer`
+  the server sees `480` after the ring timeout.
+- `tests/tcp_test.sh` 49/0, `tests/panel_test.sh` 35/0. `tests/gui_smoke.sh`
+  gave 7/1 on the first run after the rebuild and 8/0 twice after it: the
+  usual coordinate flake on a fresh QML cache, not a failure of this change.
+- All four cross-builds produced what they should (`file`: ELF x86-64, ELF
+  aarch64, PE32+, Mach-O arm64); `packaging/make-dist.sh` packed four
+  tarballs; the x86-64 Linux one was extracted and its binary ran
+  `doctor --json` with `ok: true`.
+- The release workflow ran on the tag: run `47635766446` is `success`, and the
+  release (`v0.1.0`) carries four tarballs and `SHA256SUMS`.
+- The daemon ran under the real user manager as one transient unit
+  (`systemd-run --user`): registered, answered, logged to the journal, and
+  `systemctl --user stop` ended it with `daemon: stopped`. The unit file
+  passes `systemd-analyze --user verify` with the binary path filled in.
+- `packaging/PKGBUILD` was built with `makepkg -f` on this machine, and the
+  package's binary ran from the package root: `version`, `doctor --json` (ok),
+  and `panel` found `usr/share/voipdialer/gui` (its URL line was printed).
+
+### Known gaps
+
+- The JSON has no schema version (`version` is the dialer's), so a consumer
+  cannot tell a changed layout from a changed build.
+- `--log-level` is a global option (accepted before the command only), and
+  there is no per-module filter.
+- The daemon answers one call with one global policy; a caller behind an
+  active call is always refused, and that `486` path was read, not observed
+  (the fake PBX's second INVITE drives call waiting, not a busy line).
+- The daemon has no control channel: no DTMF, no transfer, no hang-up except
+  SIGTERM, and recording starts and stops with the call.
+- The aarch64 Linux, x86_64 Windows and aarch64 macOS binaries were
+  cross-compiled, never run.
+- The workflow's step logs need admin rights on the repository, so only the
+  run-level `success` was read, not what each step printed.
+- `packaging/PKGBUILD` landed after the tag, so the `v0.1.0` source tarball
+  does not contain it; an AUR upload carries the file itself.
+- Nothing is signed: `SHA256SUMS` arrives over TLS from GitHub, and no
+  signature file exists.
+
+## Previous increment: the panel is locked down, CI runs the suites, docs (complete)
 
 ### The panel is no longer an open port
 
@@ -1346,15 +1462,16 @@ happens, `upower -d`, `journalctl -b -1 | tail` and
 7. A quit control on the panel (a button that stops the dialer, not only the
    process), and a way for a closed tab to stop it. The per-session token on
    the loopback port is done (the latest increment).
-8. A first tag with release artifacts: ReleaseSafe binaries for Linux
-   x86_64/aarch64 and Windows, plus checksums, so `install.sh` can download
-   instead of requiring Zig. The first push also proves the CI workflow.
-9. Packaging beyond the `.desktop` files: a PKGBUILD (AUR), a `.deb`, and a
-   systemd user unit for autostart.
-10. `doctor --json` and `--log-level`, so a support ticket and a long-running
-    install get machine-readable output and quiet logs.
+8. A `.deb`, and signatures for the release tarballs (the checksums are
+   published, nothing is signed).
+9. Publishing the AUR package: `packaging/PKGBUILD` is in the tree, the AUR
+   repository is not created.
+10. A daemon answer policy per caller (one global `dial.auto_answer` today),
+   and a control channel for a headless call (DTMF, transfer, hang up).
+11. Running the aarch64 Linux, Windows and macOS binaries somewhere real;
+    both the cross-build and the `-bin` package are otherwise unproven.
 
 ## Small pre-existing oddities noticed, deliberately untouched
 
-- `config.zig` test setup assigns `cfg.contacts` twice in a row.
-- `cli.zig` `cmdDoctor()` contains a no-op `defer _ = 0;`.
+- `config.zig` test setup assigns `cfg.contacts` twice in a row. (`cli.zig`
+  `cmdDoctor()` had a no-op `defer _ = 0;`; the rewrite above removed it.)
