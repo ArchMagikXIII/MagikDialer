@@ -93,7 +93,11 @@ dialer sent no RTP and the four packets-from-us checks failed (including
 checks for a capture source once and reports those four as `SKIP` with the
 reason, and CI starts PulseAudio with a null sink, whose monitor is a real
 source, so they run there instead. Verified locally both ways: 49/0/0 with
-audio, 45/0/4 without.
+audio, 45/0/4 without. The second push (`12b0643`) is green: all twelve
+steps, including "Give the dialer a silent capture source". Whether the
+four checks ran or skipped there cannot be read without admin rights on
+the repository, but the step prints `pactl list short sources`, so the
+run page says which.
 
 ### Docs
 
@@ -118,8 +122,12 @@ style, the PR checklist).
 - The page's JavaScript passes `node --check`; the token URL was not opened
   in a real browser here, so what a browser does with a relative `fetch` and
   the `Sec-Fetch-Site` header is covered by unit tests only.
-- The workflow itself cannot run here: the YAML parses, and the first push
-  is its first execution.
+- The workflow ran on GitHub: the first push (`8f401fe`) failed in the
+  transport suite (no microphone on the runner), and the second
+  (`12b0643`) is green on every step.
+- The run's step logs are not readable without admin rights, so what the
+  runner printed (and whether the four capture checks skipped) is inferred
+  from counts and from reproducing the failure locally, not read.
 
 ### Known gaps
 
@@ -127,8 +135,11 @@ style, the PR checklist).
   URL can drive the dialer, and it lives as long as the process. A
   screenshot or a shared terminal leaks it, and that is outside the dialer's
   control.
-- CI has never run. If the toolchain action, a port or a missing package
-  differs there, the badge will say so.
+- CI covers Linux only: the Windows job is a compile check, and audio,
+  `gui_smoke.sh` and the QML panel never run there.
+- The transport suite can report 4 `SKIP`s in CI if the sound server does
+  not come up on the runner; the badge stays green either way, so a green
+  run means 45 checks at worst, not 49.
 - The QML panel and the page's JavaScript are still not covered by an
   automated check.
 
