@@ -101,6 +101,15 @@ rather than inline, so a test can build the same heap and probe it.
 - `tests/stress_test.sh` was not re-run: it takes 32 s and nothing on the path
   it exercises changed - `lockedArena` builds the same wrapper `main` built
   inline before.
+- CI run `47693524960` on `3146bec` is green on all thirteen steps, the unit
+  tests and the panel suite among them.
+
+### Known gaps
+
+- The `gui` check is the same hint the panel's is, so a process that takes the
+  port between the probe and the dialer's own bind still fails the old way.
+- `packaging/PKGBUILD` builds `voipdialer-bin` 0.1.1 but it is not in the AUR;
+  publishing needs the maintainer's AUR account and key.
 
 ## Previous increment: a stress suite, a busy-port guard, and `0.1.1` (complete)
 
