@@ -387,6 +387,42 @@ grep -q "re-INVITE in dialog, direction sendrecv" "$tmp8/server.log"; check "han
 grep -q "call resumed (1002)" "$tmp8/call.log"; check "the dialer reports the resumed call" "$?"
 grep -q "cannot swap: no call waiting" "$tmp8/call.log"; check "swap refuses when nothing waits" "$?"
 
+echo "== doctor --json (machine-readable checks) =="
+tmp9="/tmp/voipdialer-e2e-doctor"
+rm -rf "$tmp9" && mkdir -p "$tmp9"
+sed -e 's/local_port = 25070/local_port = 25572/' \
+    -e 's/port = 25060/port = 25562/' \
+    -e 's/register = true/register = false/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-doctor/data#' \
+    "$tmp/dialer.toml" > "$tmp9/dialer.toml"
+
+python3 "$here/tests/fake_sip_server.py" 25562 > "$tmp9/server.log" 2>&1 &
+server9_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid $server5_pid $server6_pid $server7_pid $server8_pid $server9_pid 2>/dev/null' EXIT
+sleep 0.6
+
+"$bin" --config "$tmp9/dialer.toml" doctor --json > "$tmp9/doctor.json" 2> "$tmp9/doctor.err"
+check "doctor --json exits 0" "$?"
+python3 - "$tmp9/doctor.json" <<'PY'
+import json, sys
+
+doc = json.load(open(sys.argv[1]))
+assert doc["ok"] is True, doc
+assert doc["version"] == "0.1.0", doc
+names = [section["name"] for section in doc["sections"]]
+assert names[:2] == ["config", "network"], names
+network = doc["sections"][1]["checks"][0]
+assert network["status"] == "ok", network
+assert "25562" in network["message"], network
+for section in doc["sections"]:
+    for check in section["checks"]:
+        assert check["status"] in {"ok", "missing", "failed"}, check
+        assert check["message"], check
+PY
+check "the JSON report has the sections and verdicts" "$?"
+[ ! -s "$tmp9/doctor.err" ]
+check "doctor --json prints nothing on stderr" "$?"
+
 echo
 echo "total passed: $pass   failed: $fail"
 [ "$fail" -eq 0 ]

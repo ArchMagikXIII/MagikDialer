@@ -38,8 +38,18 @@ pub fn run(allocator: std.mem.Allocator) !u8 {
                 return 2;
             }
             config_path = args[index];
+        } else if (std.mem.eql(u8, arg, "--log-level")) {
+            index += 1;
+            if (index >= args.len) {
+                util.err("--log-level needs a level: debug, info, warn or error", .{});
+                return 2;
+            }
+            util.min_level = util.parseLevel(args[index]) orelse {
+                util.err("unknown log level '{s}' (debug, info, warn, error)", .{args[index]});
+                return 2;
+            };
         } else if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
-            util.verbose = true;
+            util.min_level = .debug;
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             util.use_color = false;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -85,7 +95,7 @@ pub fn run(allocator: std.mem.Allocator) !u8 {
         return 1;
     };
 
-    if (std.mem.eql(u8, command, "doctor")) return cmdDoctor(allocator, &cfg, &store);
+    if (std.mem.eql(u8, command, "doctor")) return cmdDoctor(allocator, &cfg, &store, rest);
     if (std.mem.eql(u8, command, "audio-test")) return cmdAudioTest(allocator, &cfg, rest);
     if (std.mem.eql(u8, command, "register")) return cmdRegister(allocator, &cfg, &store);
     if (std.mem.eql(u8, command, "call") or std.mem.eql(u8, command, "dial")) {
@@ -138,7 +148,10 @@ fn printUsage() !void {
     std.debug.print(
         \\voipdialer {s} - SIP dialer, SMS and AI call summaries
         \\
-        \\Usage: voipdialer [--config PATH] [-v] <command> [args]
+        \\Usage: voipdialer [--config PATH] [--log-level LEVEL] [-v] <command> [args]
+        \\
+        \\  --log-level LEVEL     debug, info, warn or error (default: info,
+        \\                        -v, which is the same as --log-level debug)
         \\
         \\Commands:
         \\  init [--host H] [--port P] [--user U] [--password P] [--domain D]
@@ -154,7 +167,8 @@ fn printUsage() !void {
         \\                        list text messages, optionally summarized by AI
         \\  calls [--limit N]     show call history with summaries
         \\  summarize <id|last>   transcribe + summarize a recorded call
-        \\  doctor                check config, tools, codecs, server and AI settings
+        \\  doctor [--json]         check config, tools, codecs, server and AI settings
+        \\                        (--json prints the same checks on stdout)
         \\  audio-test [--seconds N]
         \\                        record from the mic and play a test tone
         \\  shell                 interactive mode (default)
@@ -319,44 +333,178 @@ fn commandExists(allocator: std.mem.Allocator, name: []const u8) bool {
     return false;
 }
 
-fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
-    var ok = true;
-    std.debug.print("\nvoipdialer doctor\n-----------------\n", .{});
+/// One doctor check: the section it belongs to, its verdict and the text
+/// either renderer shows.
+const DoctorStatus = enum {
+    ok,
+    missing,
+    failed,
 
-    std.debug.print("config: {s}\n", .{cfg.path});
+    fn mark(self: DoctorStatus) []const u8 {
+        return switch (self) {
+            .ok => "[ok]",
+            .missing => "[ ]",
+            .failed => "[x]",
+        };
+    }
+};
+
+const DoctorCheck = struct {
+    section: []const u8,
+    status: DoctorStatus,
+    message: []const u8,
+};
+
+const DoctorJsonCheck = struct { status: DoctorStatus, message: []const u8 };
+const DoctorJsonSection = struct { name: []const u8, checks: []const DoctorJsonCheck };
+const DoctorJson = struct {
+    ok: bool,
+    version: []const u8,
+    config: []const u8,
+    sections: []const DoctorJsonSection,
+};
+
+/// Runs the doctor checks once and renders them either as the familiar text on
+/// stderr or, with `--json`, as one object on stdout. One set of checks feeds
+/// both renderers, so the JSON cannot drift away from what a person sees.
+const DoctorReport = struct {
+    arena: std.heap.ArenaAllocator,
+    checks: std.ArrayList(DoctorCheck),
+    config_path: []const u8,
+    section: []const u8 = "",
+    json: bool,
+    all_ok: bool = true,
+
+    fn init(backing: std.mem.Allocator, config_path: []const u8, json: bool) DoctorReport {
+        return .{
+            .arena = std.heap.ArenaAllocator.init(backing),
+            .checks = std.ArrayList(DoctorCheck).init(backing),
+            .config_path = config_path,
+            .json = json,
+        };
+    }
+
+    fn deinit(self: *DoctorReport) void {
+        self.checks.deinit();
+        self.arena.deinit();
+    }
+
+    /// The title and config line, and the section the config problems land in.
+    fn begin(self: *DoctorReport) void {
+        self.section = "config";
+        if (self.json) return;
+        std.debug.print("\nvoipdialer doctor\n-----------------\n", .{});
+        std.debug.print("config: {s}\n", .{self.config_path});
+    }
+
+    /// Start a section: a blank line and a heading in text, a name in JSON.
+    fn heading(self: *DoctorReport, name: []const u8) void {
+        self.section = name;
+        if (!self.json) std.debug.print("\n{s}\n", .{name});
+    }
+
+    fn ok(self: *DoctorReport, comptime fmt: []const u8, args: anytype) void {
+        self.write(.ok, fmt, args);
+    }
+
+    /// `[ ]`: something optional is missing or turned off.
+    fn missing(self: *DoctorReport, comptime fmt: []const u8, args: anytype) void {
+        self.write(.missing, fmt, args);
+    }
+
+    /// `[x]`: a failed check, which also fails the whole run.
+    fn failed(self: *DoctorReport, comptime fmt: []const u8, args: anytype) void {
+        self.write(.failed, fmt, args);
+    }
+
+    fn write(self: *DoctorReport, status: DoctorStatus, comptime fmt: []const u8, args: anytype) void {
+        const message = std.fmt.allocPrint(self.arena.allocator(), fmt, args) catch return;
+        if (!self.json) std.debug.print("  {s} {s}\n", .{ status.mark(), message });
+        self.checks.append(.{ .section = self.section, .status = status, .message = message }) catch return;
+        if (status == .failed) self.all_ok = false;
+    }
+
+    /// Group the checks into sections (they are made in section order) and
+    /// write the JSON object.
+    fn renderJson(self: *DoctorReport, writer: anytype) !void {
+        const a = self.arena.allocator();
+        var sections = std.ArrayList(DoctorJsonSection).init(a);
+        var start: usize = 0;
+        for (self.checks.items, 0..) |check, i| {
+            if (i + 1 < self.checks.items.len and
+                std.mem.eql(u8, self.checks.items[i + 1].section, check.section)) continue;
+            const entries = try a.alloc(DoctorJsonCheck, i + 1 - start);
+            for (self.checks.items[start .. i + 1], 0..) |c, j| {
+                entries[j] = .{ .status = c.status, .message = c.message };
+            }
+            try sections.append(.{ .name = check.section, .checks = entries });
+            start = i + 1;
+        }
+        try std.json.stringify(DoctorJson{
+            .ok = self.all_ok,
+            .version = version,
+            .config = self.config_path,
+            .sections = sections.items,
+        }, .{ .whitespace = .indent_2 }, writer);
+        try writer.writeByte('\n');
+    }
+
+    fn finish(self: *DoctorReport) !u8 {
+        if (self.json) {
+            try self.renderJson(std.io.getStdOut().writer());
+        } else {
+            std.debug.print("\n{s}\n", .{if (self.all_ok) "all good" else "some checks need attention"});
+        }
+        return if (self.all_ok) 0 else 1;
+    }
+};
+
+fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []const []const u8) !u8 {
+    var json = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            std.debug.print("usage: voipdialer doctor [--json]\n", .{});
+            return 0;
+        } else {
+            util.warn("ignoring unknown option '{s}'", .{arg});
+        }
+    }
+
+    var report = DoctorReport.init(allocator, cfg.path, json);
+    defer report.deinit();
+    report.begin();
 
     var problems = std.ArrayList([]const u8).init(allocator);
     defer {
         for (problems.items) |p| allocator.free(p);
         problems.deinit();
     }
-    defer _ = 0;
     try config.problems(cfg, &problems);
     if (problems.items.len > 0) {
-        ok = false;
-        for (problems.items) |p| std.debug.print("  [x] {s}\n", .{p});
+        for (problems.items) |p| report.failed("{s}", .{p});
     } else {
-        std.debug.print("  [ok] configuration looks complete\n", .{});
+        report.ok("configuration looks complete", .{});
     }
 
-    std.debug.print("\nnetwork\n", .{});
+    report.heading("network");
     const target = cfg.signallingTarget();
     const resolved = endpoint.resolveAddress(allocator, target.host, target.port) catch null;
     if (resolved) |addr| {
         if (cfg.outboundProxy() != null) {
-            std.debug.print("  [ok] outbound proxy {s} -> {}\n", .{ target.host, addr });
+            report.ok("outbound proxy {s} -> {}", .{ target.host, addr });
         } else {
-            std.debug.print("  [ok] resolved {s} -> {}\n", .{ target.host, addr });
+            report.ok("resolved {s} -> {}", .{ target.host, addr });
         }
     } else {
-        ok = false;
-        std.debug.print("  [x] cannot resolve {s}\n", .{target.host});
+        report.failed("cannot resolve {s}", .{target.host});
     }
 
-    std.debug.print("\ntools\n", .{});
+    report.heading("tools");
     const tools = [_][]const u8{ "parec", "pacat", "ffmpeg", "ffplay" };
     if (comptime win_audio.enabled) {
-        std.debug.print("  [ok] audio: WASAPI shared mode (built in, default devices)\n", .{});
+        report.ok("audio: WASAPI shared mode (built in, default devices)", .{});
     }
     for (tools) |tool| {
         const present = commandExists(allocator, tool);
@@ -367,41 +515,41 @@ fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
             if (required) continue;
         }
         if (present) {
-            std.debug.print("  [ok] {s}\n", .{tool});
+            report.ok("{s}", .{tool});
         } else if (required and cfg.audio.enabled) {
-            std.debug.print("  [ ] {s} missing - audio in/out will be skipped\n", .{tool});
+            report.missing("{s} missing - audio in/out will be skipped", .{tool});
         } else {
-            std.debug.print("  [ ] {s} missing - video unavailable\n", .{tool});
+            report.missing("{s} missing - video unavailable", .{tool});
         }
     }
 
-    std.debug.print("\ncodecs\n", .{});
+    report.heading("codecs");
     const configured = codec.Kind.fromName(cfg.audio.codec);
     for ([_]codec.Kind{ .pcmu, .pcma, .g722, .opus }) |k| {
         const is_configured = configured != null and configured.? == k;
         const available = k.available();
         if (available) {
-            std.debug.print("  [ok] {s}{s}\n", .{ k.label(), if (is_configured) " (configured)" else "" });
+            report.ok("{s}{s}", .{ k.label(), if (is_configured) " (configured)" else "" });
         } else {
-            std.debug.print("  [ ] {s} unavailable{s} (missing runtime library)\n", .{ k.label(), if (is_configured) " - configured, will fall back to PCMU" else "" });
+            report.missing("{s} unavailable{s} (missing runtime library)", .{ k.label(), if (is_configured) " - configured, will fall back to PCMU" else "" });
         }
     }
 
-    std.debug.print("\nmedia encryption\n", .{});
+    report.heading("media encryption");
     if (cfg.audio.srtp) {
-        std.debug.print("  [ok] SRTP enabled (SDES, AES_CM_128_HMAC_SHA1_80)\n", .{});
+        report.ok("SRTP enabled (SDES, AES_CM_128_HMAC_SHA1_80)", .{});
     } else {
-        std.debug.print("  [ ] SRTP disabled (set audio.srtp = true to encrypt audio)\n", .{});
+        report.missing("SRTP disabled (set audio.srtp = true to encrypt audio)", .{});
     }
 
-    std.debug.print("\nstorage\n", .{});
-    std.debug.print("  [ok] {s}\n", .{cfg.storage.dir});
+    report.heading("storage");
+    report.ok("{s}", .{cfg.storage.dir});
 
-    std.debug.print("\ncontacts\n", .{});
+    report.heading("contacts");
     if (cfg.contacts.url.len == 0) {
-        std.debug.print("  [ ] no contacts.url set (optional phone book)\n", .{});
+        report.missing("no contacts.url set (optional phone book)", .{});
     } else {
-        std.debug.print("  [ok] {s}{s}\n", .{
+        report.ok("{s}{s}", .{
             cfg.contacts.url,
             if (cfg.contacts.tls_verify) "" else " (certificate not verified)",
         });
@@ -409,47 +557,87 @@ fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
         defer if (book) |*b| b.deinit();
         if (book) |*b| {
             if (b.count() == 0) {
-                std.debug.print("  [ ] no cached contacts - run 'voipdialer contacts sync'\n", .{});
+                report.missing("no cached contacts - run 'voipdialer contacts sync'", .{});
             } else {
-                std.debug.print("  [ok] {d} contacts cached\n", .{b.count()});
+                report.ok("{d} contacts cached", .{b.count()});
             }
         }
     }
 
-    std.debug.print("\nAI\n", .{});
+    report.heading("AI");
     if (!cfg.ai.enabled) {
-        std.debug.print("  [ ] disabled (set ai.enabled = true to summarize calls)\n", .{});
+        report.missing("disabled (set ai.enabled = true to summarize calls)", .{});
     } else if (cfg.ai.api_key.len == 0) {
-        ok = false;
-        std.debug.print("  [x] ai.enabled but ai.api_key is empty\n", .{});
+        report.failed("ai.enabled but ai.api_key is empty", .{});
     } else {
-        std.debug.print("  [ok] {s} ({s})\n", .{ cfg.ai.base_url, cfg.ai.model });
+        report.ok("{s} ({s})", .{ cfg.ai.base_url, cfg.ai.model });
     }
 
     if (resolved != null and target.host.len > 0) {
-        std.debug.print("\nserver\n", .{});
+        report.heading("server");
         const ep = Endpoint.init(allocator, cfg, store) catch |e| {
-            std.debug.print("  [x] cannot start endpoint: {s}\n", .{@errorName(e)});
-            return if (ok) 0 else 1;
+            report.failed("cannot start endpoint: {s}", .{@errorName(e)});
+            return report.finish();
         };
         defer ep.deinit();
         if (ep.ping()) {
-            std.debug.print("  [ok] {s}:{d} answered OPTIONS\n", .{ target.host, target.port });
+            report.ok("{s}:{d} answered OPTIONS", .{ target.host, target.port });
         } else {
-            std.debug.print("  [ ] no response to OPTIONS (firewall, wrong port, or UDP blocked)\n", .{});
+            report.missing("no response to OPTIONS (firewall, wrong port, or UDP blocked)", .{});
         }
         if (cfg.server.register) {
             if (ep.register() catch false) {
-                std.debug.print("  [ok] registration succeeded\n", .{});
+                report.ok("registration succeeded", .{});
             } else {
-                std.debug.print("  [x] registration failed - check account.username/password\n", .{});
-                ok = false;
+                report.failed("registration failed - check account.username/password", .{});
             }
         }
     }
 
-    std.debug.print("\n{s}\n", .{if (ok) "all good" else "some checks need attention"});
-    return if (ok) 0 else 1;
+    return report.finish();
+}
+
+test "the doctor report groups its checks and fails when one failed" {
+    var report = DoctorReport.init(std.testing.allocator, "/tmp/dialer.toml", true);
+    defer report.deinit();
+    report.begin();
+    report.ok("configuration looks complete", .{});
+    report.heading("network");
+    report.ok("resolved {s} -> {s}", .{ "pbx.example.com", "1.2.3.4:5060" });
+    report.failed("cannot resolve {s}", .{"nope.example.com"});
+    try std.testing.expect(!report.all_ok);
+
+    var buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer buf.deinit();
+    try report.renderJson(buf.writer());
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expect(!root.get("ok").?.bool);
+    try std.testing.expectEqualStrings("/tmp/dialer.toml", root.get("config").?.string);
+    try std.testing.expectEqualStrings(version, root.get("version").?.string);
+
+    const sections = root.get("sections").?.array;
+    try std.testing.expectEqual(@as(usize, 2), sections.items.len);
+    try std.testing.expectEqualStrings("config", sections.items[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("network", sections.items[1].object.get("name").?.string);
+
+    const checks = sections.items[1].object.get("checks").?.array;
+    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
+    try std.testing.expectEqualStrings("ok", checks.items[0].object.get("status").?.string);
+    try std.testing.expectEqualStrings("failed", checks.items[1].object.get("status").?.string);
+    try std.testing.expectEqualStrings("cannot resolve nope.example.com", checks.items[1].object.get("message").?.string);
+}
+
+test "a missing check does not fail the run" {
+    var report = DoctorReport.init(std.testing.allocator, "dialer.toml", true);
+    defer report.deinit();
+    report.begin();
+    report.ok("configuration looks complete", .{});
+    report.heading("tools");
+    report.missing("parec missing", .{});
+    try std.testing.expect(report.all_ok);
 }
 
 // --- audio test --------------------------------------------------------------

@@ -105,6 +105,15 @@ voipdialer shell           # interactive mode
 `$VOIPDIALER_CONFIG`, `./dialer.toml`, or `~/.config/voipdialer/dialer.toml`
 (in that order); `--config PATH` overrides everything.
 
+`--log-level debug|info|warn|error` sets how much goes to stderr (default
+`info`, and `-v` is the same as `--log-level debug`). `doctor --json` prints
+the same checks as one JSON object on stdout, for a bug report or a script:
+
+```
+$ voipdialer doctor --json | jq -r '.sections[] | select(.name == "network")'
+$ voipdialer doctor --json > doctor.json; echo $?   # 1 when a check failed
+```
+
 ### Installing
 
 `./install.sh` builds and installs everything in one step: the binary into
@@ -276,7 +285,7 @@ signalling.
 | Command | What it does |
 | --- | --- |
 | `init` | Write a starter `dialer.toml` (`--host --port --user --password --domain --number --force`) |
-| `doctor` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings |
+| `doctor [--json]` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings; `--json` prints them on stdout |
 | `audio-test [--seconds N]` | Record from the microphone, report level/clipping, play a tone |
 | `register` | Register and exit (credential check) |
 | `call <target> [--video]` | Place a call; interactive keys while connected |

@@ -47,6 +47,10 @@ is unreleased: the section will be renamed to `0.1.0` when the first tag is cut.
   default.
 - Windows: WASAPI audio backend, the `%APPDATA%` config fallback, and a
   compile-only cross-build (`zig build check-windows`).
+- `doctor --json` — the same checks as one JSON object on stdout (sections,
+  `ok`/`missing`/`failed` verdicts, and exit status 1 when one failed) for
+  scripts and bug reports — and `--log-level debug|info|warn|error` (default
+  `info`; `-v` means `debug`) for quiet long-running installs.
 
 ### Security
 
