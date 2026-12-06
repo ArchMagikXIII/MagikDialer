@@ -42,17 +42,7 @@ const max_connections = 32;
 /// stopped. The browser is opened unless `VOIPDIALER_NO_BROWSER` is set (tests
 /// and headless boxes).
 pub fn run(allocator: std.mem.Allocator, cfg: *const Config) !u8 {
-    // The dialer this panel starts binds `server.local_port`. A pinned port is
-    // also what a running `daemon` (the systemd unit) or another panel holds,
-    // and then the child dies of AddressInUse just after the URL went out, so
-    // the browser ends up with a tab that cannot answer anything. Say why
-    // before spawning it. The probe is a hint, not the authority: it gives the
-    // port up again at once and the child binds it for real a moment later.
-    if (cfg.server.local_port != 0 and portInUse(cfg.server.local_port)) {
-        util.err("SIP port {d} is already in use - another voipdialer is probably running;" ++
-            " stop it, or set server.local_port = 0 in {s}", .{ cfg.server.local_port, cfg.path });
-        return 1;
-    }
+    if (warnIfPortInUse(cfg)) return 1;
 
     const exe = std.fs.selfExePathAlloc(allocator) catch |e| {
         util.err("cannot locate the voipdialer binary: {s}", .{@errorName(e)});
@@ -174,6 +164,20 @@ pub fn run(allocator: std.mem.Allocator, cfg: *const Config) !u8 {
     _ = child.kill() catch {};
     util.info("panel: closed", .{});
     return 0;
+}
+
+/// Name the pinned `server.local_port` when something already holds it, and
+/// return true. Every frontend starts a dialer that binds that port - the
+/// `daemon` from the systemd unit, another panel, or a stale instance holds it
+/// - and the dialer dies of AddressInUse just after the frontend came up, so
+/// the browser tab or the QML panel sits there unable to answer anything. Call
+/// this before spawning. The probe is a hint, not the authority: it gives the
+/// port up again at once and the child binds it for real a moment later.
+pub fn warnIfPortInUse(cfg: *const Config) bool {
+    if (cfg.server.local_port == 0 or !portInUse(cfg.server.local_port)) return false;
+    util.err("SIP port {d} is already in use - another voipdialer is probably running;" ++
+        " stop it, or set server.local_port = 0 in {s}", .{ cfg.server.local_port, cfg.path });
+    return true;
 }
 
 /// Whether something already holds `port` on this machine, which is what makes

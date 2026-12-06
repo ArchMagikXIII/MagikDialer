@@ -6,6 +6,19 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `voipdialer gui` started quickshell on a pinned `server.local_port` that
+  another instance already held, so the panel appeared with a dialer that had
+  died of `AddressInUse`. It now names the busy port and exits 1 before
+  spawning anything, the same way `voipdialer panel` does.
+
+### Changed
+
+- The shared-allocator fix no longer rests on the stress suite alone: a unit
+  test holds the heap's lock and checks that an allocation from another thread
+  waits for it, which a heap wired to the bare arena fails every time.
+
 ## [0.1.1] - 2026-12-06
 
 `0.1.0` shipped the abort below; this tag ships the fix, so use it instead

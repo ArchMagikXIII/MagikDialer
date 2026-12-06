@@ -479,10 +479,10 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 107 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+zig build test                 # 108 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 61 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 39 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/panel_test.sh       # 41 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
@@ -536,9 +536,9 @@ The panel suite (`tests/panel_test.sh`) needs no desktop: it starts the fake PBX
 and `voipdialer panel`, then drives the loopback HTTP API the page uses — the
 served HTML, the poll stream, and the commands behind the buttons (call, mute,
 hangup, transfer, sms, settings save) — checks that `gui` falls back to the
-panel when `qs` is missing, that a second panel on a pinned port says which
-port is busy instead of opening an empty tab, and that SIGTERM takes the
-dialer child with it. The page's JavaScript itself needs a browser and is not
+panel when `qs` is missing, that a second panel, and a `gui`, on a pinned port
+each say which port is busy instead of opening an empty tab or a panel whose
+dialer died, and that SIGTERM takes the dialer child with it. The page's JavaScript itself needs a browser and is not
 covered there.
 
 The stress suite (`tests/stress_test.sh`) is about the allocator every thread
@@ -547,7 +547,10 @@ place 45 calls at once. A call is hung up 0.4 s in so the next one starts
 while the previous one's threads are still winding down. It is a stress check,
 not a deterministic one: with the allocator shared without a lock it failed
 both runs here (1 and 2 aborts in 180 calls), and it is how the abort the
-panel suite hit once is kept from coming back.
+panel suite hit once is kept from coming back. The deterministic half is the
+unit test in `src/main.zig`: it takes the heap's lock and checks that an
+allocation from another thread waits for it, which a heap wired to the bare
+arena fails on every run.
 
 ## Windows and other targets
 

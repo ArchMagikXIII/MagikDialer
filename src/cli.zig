@@ -1627,6 +1627,13 @@ fn cmdGui(allocator: std.mem.Allocator, cfg: *Config) !u8 {
     // Nothing to look for: there is no quickshell on Windows.
     if (builtin.os.tag == .windows) return panel.run(allocator, cfg);
 
+    // The dialer this panel starts - Quickshell's `ipc` child, or the browser
+    // panel's - binds `server.local_port`, so a port another instance holds is
+    // refused here too, before quickshell is spawned. There is no URL to print
+    // yet, so the win is a reason on the terminal instead of a panel whose
+    // dialer dies of AddressInUse as it appears.
+    if (panel.warnIfPortInUse(cfg)) return 1;
+
     const exe = std.fs.selfExePathAlloc(allocator) catch |e| {
         util.err("cannot locate the voipdialer binary: {s}", .{@errorName(e)});
         return 1;

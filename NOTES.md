@@ -41,7 +41,68 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: a stress suite, a busy-port guard, and `0.1.1` (complete)
+## Latest increment: the `gui` path refuses a busy port, and an allocator check that always fires (complete)
+
+The two gaps the last record left: the `qs` path still started quickshell for a
+dialer that died of `AddressInUse`, and the allocator fix could only be watched
+by a probabilistic stress suite. Neither changes the version - both sit under
+`Unreleased`, and `0.1.1` stays the released tag.
+
+### One busy-port check for both frontends
+
+`panel.warnIfPortInUse(cfg)` holds the probe and the message now, so the check
+is one function instead of one call site: `panel.run` asks it first, and
+`cmdGui` asks it after the Windows early return (which lands in `panel.run`
+anyway) and before it looks for `qs` or spawns it.
+
+- A held port prints the same `SIP port 25091 is already in use - another
+  voipdialer is probably running; stop it, or set server.local_port = 0 in
+  <config>` line and exits 1 for `gui` as for `panel` - no QML panel appearing
+  over a dialer that is already gone, and no browser tab either when the
+  fallback would have served one.
+- Asking before `qs` is located keeps the behaviour identical on a machine with
+  quickshell (`qs` is installed on this one) and on CI, where it is missing and
+  `panel.run` is the fallback: nothing is spawned either way, so the two new
+  checks in the panel suite run everywhere.
+- The probe is still a hint, not the authority: it gives the port up at once and
+  the child binds it for real a moment later, so losing a race to another
+  process still surfaces through the dialer's own bind error.
+- `tests/panel_test.sh` adds two checks - `gui` on the held port exits 1, and it
+  names the port - for 41.
+
+### An allocator check that fails every time
+
+`src/main.zig` builds the process heap through `lockedArena(&arena, &shared)`
+rather than inline, so a test can build the same heap and probe it.
+
+- The test holds `shared.mutex`, starts a thread that allocates, waits for that
+  thread to say it has started, sleeps 100 ms, and asserts the allocation has
+  not finished; then unlocks, joins, and asserts it did. A heap wired to the
+  bare arena finishes at once, and the test fails.
+- That is the lock, not the crash: the crash needs two threads to reach the arena
+  in the same instant, which no test can stage. What this backs is the claim
+  "the allocator every thread uses serialises its allocations" - the property
+  `0285571` added and the stress suite could only sample.
+- Checked by breaking it: with `lockedArena` returning `arena.allocator()`,
+  `zig build test` reports `107/108 passed, 1 failed` on exactly this test; the
+  restored tree is `108/108`.
+
+### Verification (2026-12-06)
+
+- `zig build`, `zig build check-windows` and `zig fmt --check build.zig src/`
+  clean. The helper and the port check compile for Windows; neither was run
+  there.
+- `zig build test`: 108/108, one more than before; the temporary bare-arena
+  version fails 107/108.
+- `tests/panel_test.sh`: 41/41, the two new `gui` checks included. The busy
+  `gui` run printed only the port line and left no `qs` behind.
+- `tests/integration_test.sh`: 61/0, `tests/tcp_test.sh`: 49/0. Neither touches
+  the GUI, but `cli.zig` and `main.zig` changed, so they were run again.
+- `tests/stress_test.sh` was not re-run: it takes 32 s and nothing on the path
+  it exercises changed - `lockedArena` builds the same wrapper `main` built
+  inline before.
+
+## Previous increment: a stress suite, a busy-port guard, and `0.1.1` (complete)
 
 The three follow-ups the last record listed: `v0.1.0` still carried the
 allocator abort, nothing in the suites would notice a concurrency regression,
@@ -121,9 +182,10 @@ from one line in the terminal.
   time, not every time (1-2 aborts per 180 calls here). ThreadSanitizer would
   be deterministic but still cannot be built on this machine (`libtsan` wants
   `linux/scc.h`).
-- The busy-port probe is in the browser panel only. The Quickshell path and a
-  `daemon` that holds the port still report through the dialer's own bind line,
-  and the probe was compile-checked for Windows, not run there.
+- At this tag the busy-port probe was in the browser panel only; the Quickshell
+  path was closed in the next increment. A `daemon` that holds the port still
+  reports through the dialer's own bind line, and the probe was
+  compile-checked for Windows, not run there.
 - CI step logs still need repository admin, so the runs above are known green
   from the job and step list, not from what the steps printed.
 - The aarch64 Linux, Windows and macOS tarballs were cross-built, never run.

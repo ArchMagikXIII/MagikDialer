@@ -119,6 +119,15 @@ else
     check "it promises no panel address" 0
 fi
 
+# `gui` starts the same dialer - its `ipc` child, through quickshell - so it has
+# to refuse the taken port too, and before it spawns anything. Checking the port
+# first keeps this honest on a box with `qs` installed (this one) and on CI,
+# where it is missing and the browser panel is the fallback.
+VOIPDIALER_NO_BROWSER=1 timeout 20 "$bin" --config "$tmp/dialer.toml" gui > "$tmp/busy-gui.log" 2>&1
+gui_code=$?
+[ "$gui_code" -eq 1 ]; check "gui on a taken port exits 1 (got $gui_code)" "$?"
+grep -q "SIP port 25091 is already in use" "$tmp/busy-gui.log"; check "gui names the busy port" "$?"
+
 poll() { curl -fsS --max-time 3 "${base}api/poll?since=0" 2>/dev/null; }
 post() { curl -fsS --max-time 5 -X POST --data-binary "$1" "${base}api/command" 2>/dev/null; }
 await() {
