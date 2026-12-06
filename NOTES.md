@@ -126,7 +126,15 @@ machine could not take a call by itself and a systemd unit had nothing to run.
   tarballs; the x86-64 Linux one was extracted and its binary ran
   `doctor --json` with `ok: true`.
 - The release workflow ran on the tag: run `47635766446` is `success`, and the
-  release (`v0.1.0`) carries four tarballs and `SHA256SUMS`.
+  release (`v0.1.0`) carries four tarballs and `SHA256SUMS`. The published
+  x86_64 tarball was downloaded, its checksum passed `sha256sum -c`, and its
+  binary ran `version`, `doctor --json` (`ok`, 9 sections) and `panel` (the
+  page URL was printed).
+- The CI run on `b7ea5dc` failed in the panel suite: the check-run annotation
+  only says "Process completed with exit code 1" and the step log needs admin
+  rights. The next run on the same `src/` and `tests/` (`8cfd0fb`, docs after
+  it) is green, and the suite passed three times in a row locally, so it is
+  treated as a timing flake; which check failed is unknown.
 - The daemon ran under the real user manager as one transient unit
   (`systemd-run --user`): registered, answered, logged to the journal, and
   `systemctl --user stop` ended it with `daemon: stopped`. The unit file
