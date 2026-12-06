@@ -93,6 +93,9 @@ copies of the text drifting apart. `util.errPortInUse` is the single copy, and
   green for `panel`, `gui`, `daemon` and `register`.
 - `tests/integration_test.sh`: 61/0 and `tests/tcp_test.sh`: 49/0, because
   `cli.zig` changed how five commands start up.
+- CI run `47701174244` on `9d83ad3` is green on all thirteen steps - format,
+  ReleaseSafe build, unit tests, the Windows check, and the integration,
+  transport, panel and stress suites.
 
 ### Known gaps
 
