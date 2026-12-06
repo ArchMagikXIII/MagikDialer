@@ -4,10 +4,9 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims
 to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-`voipdialer version` reports `0.1.0`. Nothing is tagged yet, so everything below
-is unreleased: the section will be renamed to `0.1.0` when the first tag is cut.
+## [0.1.0] - 2026-12-06
 
-## [Unreleased]
+The first tag; `voipdialer version` reports `0.1.0`. Everything below is in it.
 
 ### Added
 
@@ -52,6 +51,13 @@ is unreleased: the section will be renamed to `0.1.0` when the first tag is cut.
   declines them after `dial.ring_timeout_secs` (`480`), stores texts, and
   hangs up and unregisters on `SIGTERM`/`SIGINT`; with
   `packaging/voipdialer.service` as a systemd user unit for autostart.
+- Release tarballs: `packaging/make-dist.sh` builds ReleaseSafe binaries for
+  `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-windows-gnu` and
+  `aarch64-macos` and packs one tarball each (binary, GUI, config template,
+  docs, launcher entries, and the systemd user unit on Linux) plus
+  `SHA256SUMS`; `.github/workflows/release.yml` publishes them for a `v*` tag
+  after checking the tag against `src/cli.zig` and running the formatter and
+  unit tests.
 - `doctor --json` — the same checks as one JSON object on stdout (sections,
   `ok`/`missing`/`failed` verdicts, and exit status 1 when one failed) for
   scripts and bug reports — and `--log-level debug|info|warn|error` (default

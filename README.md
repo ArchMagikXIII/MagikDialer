@@ -133,6 +133,23 @@ to refresh the installed copy.
 A package installs the same layout under `/usr`, plus
 `/usr/lib/systemd/user/voipdialer.service`.
 
+Every tagged release also carries one tarball per target — `x86_64-linux-gnu`,
+`aarch64-linux-gnu`, `x86_64-windows-gnu` (`voipdialer.exe`) and
+`aarch64-macos` — with `SHA256SUMS` beside them. Each holds the binary, `gui/`
+(the Quickshell panel and the browser page), `dialer.toml.example`, the
+desktop entries, the icon and the docs; the Linux tarballs add the systemd
+unit. So a machine without Zig can still install it:
+
+```bash
+tar -xzf voipdialer-0.1.0-x86_64-linux-gnu.tar.gz
+install -m 0755 voipdialer-0.1.0-x86_64-linux-gnu/voipdialer ~/.local/bin/
+install -d ~/.local/share/voipdialer/gui
+cp voipdialer-0.1.0-x86_64-linux-gnu/gui/* ~/.local/share/voipdialer/gui/
+voipdialer doctor
+```
+
+`packaging/make-dist.sh` builds the same tarballs from a checkout.
+
 ### Running headless (systemd user unit)
 
 `voipdialer daemon` registers and stays up, so the machine takes calls with
