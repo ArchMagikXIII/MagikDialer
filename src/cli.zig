@@ -98,6 +98,7 @@ pub fn run(allocator: std.mem.Allocator) !u8 {
     if (std.mem.eql(u8, command, "doctor")) return cmdDoctor(allocator, &cfg, &store, rest);
     if (std.mem.eql(u8, command, "audio-test")) return cmdAudioTest(allocator, &cfg, rest);
     if (std.mem.eql(u8, command, "register")) return cmdRegister(allocator, &cfg, &store);
+    if (std.mem.eql(u8, command, "daemon")) return cmdDaemon(allocator, &cfg, &store);
     if (std.mem.eql(u8, command, "call") or std.mem.eql(u8, command, "dial")) {
         if (rest.len == 0) {
             util.err("usage: voipdialer call <number|sip:user@domain> [--video]", .{});
@@ -157,6 +158,8 @@ fn printUsage() !void {
         \\  init [--host H] [--port P] [--user U] [--password P] [--domain D]
         \\                        write a starter dialer.toml
         \\  register              register with the SIP server and exit
+        \\  daemon                stay registered and take incoming calls headless
+        \\                        (what the systemd user unit runs)
         \\  call <target> [--video]
         \\                        place an audio (or video) call
         \\  sms <target> [text]   send a SIP text message
@@ -882,6 +885,132 @@ fn cmdRegister(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
         return 1;
     }
     std.debug.print("Registered. Local socket: {s}:{d}\n", .{ ep.localUri(), ep.sip_port });
+    return 0;
+}
+
+// --- daemon -----------------------------------------------------------------
+
+/// Set by SIGTERM/SIGINT. The handler only stores to an atomic, so it stays
+/// async-signal-safe.
+var daemon_stop = std.atomic.Value(bool).init(false);
+
+fn stopDaemon(_: i32) callconv(.c) void {
+    daemon_stop.store(true, .release);
+}
+
+/// Headless mode: register, take (or refuse) incoming calls, store texts and
+/// stay up until SIGTERM/SIGINT. This is what `packaging/voipdialer.service`
+/// runs, so a machine can be reachable with no shell or GUI open.
+///
+/// A process nobody is sitting at cannot ask a person, so the policy comes
+/// from the config: with `dial.auto_answer` a call is answered at once, and
+/// without it the call rings for `dial.ring_timeout_secs` and is then
+/// declined `480` (temporarily unavailable, which is literally true). A
+/// second caller while a call is up is refused `486`, because answering it
+/// would silently put the first call on hold.
+fn cmdDaemon(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
+    daemon_stop.store(false, .release);
+    if (builtin.os.tag != .windows) {
+        const act = std.posix.Sigaction{
+            .handler = .{ .handler = stopDaemon },
+            .mask = std.posix.empty_sigset,
+            .flags = 0,
+        };
+        for ([_]u6{ std.posix.SIG.TERM, std.posix.SIG.INT }) |sig| {
+            std.posix.sigaction(sig, &act, null);
+        }
+    }
+
+    const ep = try Endpoint.init(allocator, cfg, store);
+    defer ep.deinit();
+
+    if (cfg.server.register) {
+        if (!(ep.register() catch false)) {
+            util.err("daemon: registration failed - check account.username/password", .{});
+            return 1;
+        }
+    } else {
+        util.warn("daemon: server.register is false; nothing is registered", .{});
+    }
+    util.info("daemon: {s}@{s} on {s}:{d}{s}", .{
+        cfg.localNumber(),
+        cfg.sipDomain(),
+        ep.localUri(),
+        ep.sip_port,
+        if (ep.isRegistered()) " (registered)" else "",
+    });
+    util.info("daemon: incoming calls are {s}", .{
+        if (cfg.dial.auto_answer) "answered" else "declined after dial.ring_timeout_secs",
+    });
+
+    var prev = ep.info();
+    var ring_deadline: ?u64 = null;
+
+    while (!daemon_stop.load(.acquire)) {
+        ep.pump();
+
+        if (ep.waitEvent(200)) |event| {
+            switch (event) {
+                .incoming_call => |call| {
+                    const from = if (call.display.len > 0) call.display else call.from_user;
+                    util.info("daemon: incoming call from {s}", .{from});
+                    if (cfg.dial.auto_answer) {
+                        if (ep.info().state == .active) {
+                            ep.decline(486);
+                            util.warn("daemon: line busy; {s} refused with 486", .{from});
+                        } else {
+                            ep.answer() catch |e| util.err("daemon: cannot answer: {s}", .{errorText(e)});
+                        }
+                    } else {
+                        ring_deadline = util.monoMs() +
+                            @as(u64, cfg.dial.ring_timeout_secs) * std.time.ms_per_s;
+                        util.info("daemon: nothing here to answer; declining in {d}s", .{cfg.dial.ring_timeout_secs});
+                    }
+                    ep.destroyEvent(event);
+                },
+                .incoming_message => |msg| {
+                    saveMessage(store, "in", msg.from_user, msg.body, false);
+                    util.info("daemon: message from {s}: {s}", .{ msg.from_user, msg.body });
+                    ep.destroyEvent(event);
+                },
+                .dtmf => |d| {
+                    util.info("daemon: DTMF {c} from the far end", .{d});
+                    ep.destroyEvent(event);
+                },
+                .socket_error => |e| {
+                    util.err("daemon: socket: {s}", .{e});
+                    ep.destroyEvent(event);
+                },
+                .remote_bye, .remote_cancel => {
+                    ep.destroyEvent(event);
+                    ep.remoteHangup();
+                },
+                .remote_bye_parked => ep.destroyEvent(event),
+            }
+        }
+
+        // A caller nobody answered: the ring timeout is how long it rang.
+        if (ring_deadline) |deadline| {
+            if (util.monoMs() >= deadline) {
+                if (ep.info().state != .idle) ep.decline(480);
+                ring_deadline = null;
+            }
+        }
+
+        const now_info = ep.info();
+        if (now_info.state != prev.state) {
+            switch (now_info.state) {
+                .active => util.info("daemon: call with {s} is up", .{now_info.peer}),
+                .idle => util.info("daemon: the call is over after {d}s", .{prev.duration_s}),
+                else => {},
+            }
+        }
+        prev = now_info;
+    }
+
+    if (ep.info().state != .idle) ep.hangup("answered");
+    if (ep.isRegistered()) ep.unregister();
+    util.info("daemon: stopped", .{});
     return 0;
 }
 

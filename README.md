@@ -130,6 +130,37 @@ to refresh the installed copy.
 ./install.sh --force-config  # overwrite ~/.config/voipdialer/dialer.toml
 ```
 
+A package installs the same layout under `/usr`, plus
+`/usr/lib/systemd/user/voipdialer.service`.
+
+### Running headless (systemd user unit)
+
+`voipdialer daemon` registers and stays up, so the machine takes calls with
+no shell and no panel open, and logs what happens to stderr (the journal under
+systemd). There is nobody there to ask, so the policy comes from the config:
+with `dial.auto_answer = true` a call is answered at once, and a second caller
+while a call is up is refused `486`; without it the call rings for
+`dial.ring_timeout_secs` and is then declined `480`. Texts are stored and
+logged, and `SIGTERM`/`SIGINT` hangs up a call in progress and unregisters
+before exiting 0.
+
+`packaging/voipdialer.service` is that unit:
+
+```bash
+systemctl --user enable --now voipdialer
+journalctl --user -u voipdialer -f
+```
+
+With `./install.sh` the binary lives in `~/.local/bin`, so copy the unit with
+that path first:
+
+```bash
+mkdir -p ~/.config/systemd/user
+sed "s|/usr/bin/voipdialer|$HOME/.local/bin/voipdialer|" \
+    packaging/voipdialer.service > ~/.config/systemd/user/voipdialer.service
+systemctl --user daemon-reload && systemctl --user enable --now voipdialer
+```
+
 ### GUI panel (Quickshell)
 
 `voipdialer gui` opens the [Quickshell](https://quickshell.org) panel: a
@@ -288,6 +319,7 @@ signalling.
 | `doctor [--json]` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings; `--json` prints them on stdout |
 | `audio-test [--seconds N]` | Record from the microphone, report level/clipping, play a tone |
 | `register` | Register and exit (credential check) |
+| `daemon` | Stay registered and take incoming calls with nobody at the keyboard |
 | `call <target> [--video]` | Place a call; interactive keys while connected |
 | `video <target>` | Call with H.264 video (requires `video.enabled`) |
 | `sms <target> [text]` | Send a SIP text message |
