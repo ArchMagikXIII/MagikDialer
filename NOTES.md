@@ -99,6 +99,9 @@ in, and the AUR reads `.SRCINFO` rather than the `PKGBUILD` alone.
 - `makepkg --printsrcinfo` in `packaging/` regenerates `packaging/.SRCINFO`
   identically. The package itself was not rebuilt: `makepkg -f` downloads the
   release tarballs, and nothing the package installs changed.
+- CI run `47699496660` on `1a52914` is green on all thirteen steps - format,
+  ReleaseSafe build, unit tests, the Windows check, and the integration,
+  transport, panel and stress suites.
 
 ### Known gaps
 
