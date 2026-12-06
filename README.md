@@ -131,7 +131,9 @@ to refresh the installed copy.
 ```
 
 A package installs the same layout under `/usr`, plus
-`/usr/lib/systemd/user/voipdialer.service`.
+`/usr/lib/systemd/user/voipdialer.service`; `packaging/PKGBUILD` (AUR name
+`voipdialer-bin`) does exactly that from the released `x86_64`/`aarch64` Linux
+tarball, so no Zig is needed to install it.
 
 Every tagged release also carries one tarball per target — `x86_64-linux-gnu`,
 `aarch64-linux-gnu`, `x86_64-windows-gnu` (`voipdialer.exe`) and

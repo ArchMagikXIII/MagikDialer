@@ -51,6 +51,9 @@ The first tag; `voipdialer version` reports `0.1.0`. Everything below is in it.
   declines them after `dial.ring_timeout_secs` (`480`), stores texts, and
   hangs up and unregisters on `SIGTERM`/`SIGINT`; with
   `packaging/voipdialer.service` as a systemd user unit for autostart.
+- AUR packaging: `packaging/PKGBUILD` installs the released Linux tarball as
+  `voipdialer-bin` (x86_64 and aarch64) — binary, GUI, desktop entries, icon,
+  docs, license and the systemd user unit — with no build toolchain.
 - Release tarballs: `packaging/make-dist.sh` builds ReleaseSafe binaries for
   `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-windows-gnu` and
   `aarch64-macos` and packs one tarball each (binary, GUI, config template,
