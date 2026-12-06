@@ -147,10 +147,10 @@ desktop entries, the icon and the docs; the Linux tarballs add the systemd
 unit. So a machine without Zig can still install it:
 
 ```bash
-tar -xzf voipdialer-0.1.0-x86_64-linux-gnu.tar.gz
-install -m 0755 voipdialer-0.1.0-x86_64-linux-gnu/voipdialer ~/.local/bin/
+tar -xzf voipdialer-0.1.1-x86_64-linux-gnu.tar.gz
+install -m 0755 voipdialer-0.1.1-x86_64-linux-gnu/voipdialer ~/.local/bin/
 install -d ~/.local/share/voipdialer/gui
-cp voipdialer-0.1.0-x86_64-linux-gnu/gui/* ~/.local/share/voipdialer/gui/
+cp voipdialer-0.1.1-x86_64-linux-gnu/gui/* ~/.local/share/voipdialer/gui/
 voipdialer doctor
 ```
 
@@ -482,7 +482,8 @@ confirm the signalling and RTP path.
 zig build test                 # 107 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 61 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 36 checks driving the browser panel's HTTP API, token and origin checks included
+bash tests/panel_test.sh       # 39 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
 ```
@@ -535,8 +536,18 @@ The panel suite (`tests/panel_test.sh`) needs no desktop: it starts the fake PBX
 and `voipdialer panel`, then drives the loopback HTTP API the page uses — the
 served HTML, the poll stream, and the commands behind the buttons (call, mute,
 hangup, transfer, sms, settings save) — checks that `gui` falls back to the
-panel when `qs` is missing, and that SIGTERM takes the dialer child with it.
-The page's JavaScript itself needs a browser and is not covered there.
+panel when `qs` is missing, that a second panel on a pinned port says which
+port is busy instead of opening an empty tab, and that SIGTERM takes the
+dialer child with it. The page's JavaScript itself needs a browser and is not
+covered there.
+
+The stress suite (`tests/stress_test.sh`) is about the allocator every thread
+allocates through: four processes, each with its own fake PBX and SIP port,
+place 45 calls at once. A call is hung up 0.4 s in so the next one starts
+while the previous one's threads are still winding down. It is a stress check,
+not a deterministic one: with the allocator shared without a lock it failed
+both runs here (1 and 2 aborts in 180 calls), and it is how the abort the
+panel suite hit once is kept from coming back.
 
 ## Windows and other targets
 

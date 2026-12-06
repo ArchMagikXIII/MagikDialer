@@ -6,6 +6,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
+`0.1.0` shipped the abort below; this tag ships the fix, so use it instead
+of `v0.1.0`.
+
 ### Fixed
 
 - The dialer could abort with `@memcpy arguments alias` or `incorrect alignment`
@@ -13,6 +18,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bump pointer without a lock, so two threads could be handed the same bytes.
   The arena is now shared behind a mutex. This is what made the panel suite
   fail intermittently.
+- `voipdialer panel`, and therefore the `gui` fallback, on a pinned
+  `server.local_port` that another instance already holds printed its URL and
+  opened a browser tab before the dialer died of `AddressInUse`. It now names
+  the busy port, points at `server.local_port = 0`, and exits 1 without
+  starting anything.
 
 ## [0.1.0] - 2026-12-06
 

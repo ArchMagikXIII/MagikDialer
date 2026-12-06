@@ -17,7 +17,8 @@ zig test src/main.zig -lc       # same tests, prints "All 107 tests passed"
 bash tests/integration_test.sh  # 61 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
-bash tests/panel_test.sh        # 36 checks, the browser panel's HTTP API
+bash tests/panel_test.sh        # 39 checks, the browser panel's HTTP API
+bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
@@ -40,7 +41,55 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: the shared allocator takes a lock (complete)
+## Latest increment: a stress suite, a busy-port guard, and `0.1.1` (complete)
+
+The three follow-ups the last record listed: `v0.1.0` still carried the
+allocator abort, nothing in the suites would notice a concurrency regression,
+and the `gui` fallback still opened a browser for a panel it could not keep.
+
+### The stress suite
+
+`tests/stress_test.sh` gives each instance its own fake PBX and SIP port, then
+places 45 calls per instance in four processes at once, so 180 calls run with
+four processes allocating concurrently. A call is hung up on stdin 0.4 s in, so
+the next one starts while the previous one's threads are still winding down -
+the window the bare arena used to lose.
+
+- Three checks: no call exited non-zero, every call was answered (the PBX's
+  `INVITE answered` line), and every call was hung up (`<- BYE`), so an abort
+  cannot hide behind a call that never got that far. One run is about 32 s.
+- It is a stress check, not a deterministic one. Measured here: the pre-`0285571`
+  binary (`/tmp/vd-old`) failed two runs with 2 and 1 aborts in 180 calls
+  (`incorrect alignment`, `@memcpy arguments alias`); the current binary
+  passed two runs with 0 in 180. A reverted allocator therefore fails the
+  suite most of the time, not every time.
+- `.github/workflows/ci.yml` runs it as its own step, after the panel suite.
+
+### A pinned port that is already taken
+
+`voipdialer panel` (and so the `gui` fallback) spawned the dialer and printed
+its URL before the child found the port busy, so the browser opened a page whose
+server was already gone; with the `daemon` unit running, that was silent apart
+from one line in the terminal.
+
+- `panel.run` now binds the configured `server.local_port` as a plain UDP
+  socket before it does anything else (nothing when the port is 0, the
+  ephemeral default). A held port prints
+  `SIP port 25091 is already in use - another voipdialer is probably running;
+  stop it, or set server.local_port = 0 in <config>` and exits 1, before the
+  dialer is spawned and before the browser is opened.
+- The probe is a hint, not the authority: it gives the port up at once and the
+  dialer binds it for real a moment later, so a process that takes it in
+  between still fails the old way. It binds the wildcard address, which is what
+  the dialer binds, so it also sees an instance that holds 127.0.0.1 only.
+- The `qs` path is not covered: there the dialer is Quickshell's child and the
+  line above is all the user gets. The probe was compile-checked for Windows
+  with `zig build check-windows`, not run there.
+- `tests/panel_test.sh` starts a second panel on the port the first one holds
+  and checks that it exits 1, names the port, and prints no `panel: http://`
+  line (39 checks now).
+
+## Previous increment: the shared allocator takes a lock (complete)
 
 One CI run failed on `b7ea5dc` in the panel suite and its step log could not be
 read back (the logs endpoint wants repository admin), so the failure was put

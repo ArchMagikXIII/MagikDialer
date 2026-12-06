@@ -105,6 +105,20 @@ else
     check "the refused requests placed no call" 0
 fi
 
+echo "== a second panel on a pinned port =="
+# The panel above already holds 25091; on a machine with the systemd unit it
+# is the daemon that holds it. The fallback used to print its URL and open a
+# browser tab for a panel whose dialer died of AddressInUse straight away.
+VOIPDIALER_NO_BROWSER=1 "$bin" --config "$tmp/dialer.toml" panel > "$tmp/busy.log" 2>&1
+busy_code=$?
+[ "$busy_code" -eq 1 ]; check "a second panel on a taken port exits 1 (got $busy_code)" "$?"
+grep -q "SIP port 25091 is already in use" "$tmp/busy.log"; check "it names the busy port" "$?"
+if grep -q "panel: http://127.0.0.1" "$tmp/busy.log"; then
+    check "it promises no panel address" 1
+else
+    check "it promises no panel address" 0
+fi
+
 poll() { curl -fsS --max-time 3 "${base}api/poll?since=0" 2>/dev/null; }
 post() { curl -fsS --max-time 5 -X POST --data-binary "$1" "${base}api/command" 2>/dev/null; }
 await() {

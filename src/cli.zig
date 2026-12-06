@@ -21,7 +21,7 @@ const Endpoint = endpoint.Endpoint;
 const Store = store_mod.Store;
 const Config = config.Config;
 
-const version = "0.1.0";
+const version = "0.1.1";
 
 pub fn run(allocator: std.mem.Allocator) !u8 {
     const args = try std.process.argsAlloc(allocator);

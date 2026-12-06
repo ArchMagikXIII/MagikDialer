@@ -42,6 +42,18 @@ const max_connections = 32;
 /// stopped. The browser is opened unless `VOIPDIALER_NO_BROWSER` is set (tests
 /// and headless boxes).
 pub fn run(allocator: std.mem.Allocator, cfg: *const Config) !u8 {
+    // The dialer this panel starts binds `server.local_port`. A pinned port is
+    // also what a running `daemon` (the systemd unit) or another panel holds,
+    // and then the child dies of AddressInUse just after the URL went out, so
+    // the browser ends up with a tab that cannot answer anything. Say why
+    // before spawning it. The probe is a hint, not the authority: it gives the
+    // port up again at once and the child binds it for real a moment later.
+    if (cfg.server.local_port != 0 and portInUse(cfg.server.local_port)) {
+        util.err("SIP port {d} is already in use - another voipdialer is probably running;" ++
+            " stop it, or set server.local_port = 0 in {s}", .{ cfg.server.local_port, cfg.path });
+        return 1;
+    }
+
     const exe = std.fs.selfExePathAlloc(allocator) catch |e| {
         util.err("cannot locate the voipdialer binary: {s}", .{@errorName(e)});
         return 1;
@@ -162,6 +174,24 @@ pub fn run(allocator: std.mem.Allocator, cfg: *const Config) !u8 {
     _ = child.kill() catch {};
     util.info("panel: closed", .{});
     return 0;
+}
+
+/// Whether something already holds `port` on this machine, which is what makes
+/// the dialer's own bind fail. A dialer binds the wildcard address, so binding
+/// it here collides with a dialer that holds 127.0.0.1 too; the socket is
+/// closed before the caller returns.
+fn portInUse(port: u16) bool {
+    const sock = std.posix.socket(
+        std.posix.AF.INET,
+        std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC,
+        std.posix.IPPROTO.UDP,
+    ) catch return false;
+    defer std.posix.close(sock);
+    const addr = std.net.Address.initIp4(.{ 0, 0, 0, 0 }, port);
+    std.posix.bind(sock, &addr.any, addr.getOsSockLen()) catch |e| {
+        return e == error.AddressInUse;
+    };
+    return false;
 }
 
 /// The dialer's pid while it runs. Written from a signal handler, so it is a
