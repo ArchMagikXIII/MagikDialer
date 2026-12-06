@@ -997,6 +997,10 @@ Known limitations (kept in sync with README):
 - Live config: `~/.config/voipdialer/dialer.toml` (mode 600) and the repo's
   `dialer.toml` both point at PBX `10.0.0.145`, user `102`, contacts
   `https://10.0.0.150:8089/contacts`, `tls_verify = false`.
+- Pushing to `origin` uses `~/.ssh/id_ed25519` (pinned for `github.com` in
+  `~/.ssh/config`). gpg-agent's ssh support is enabled, but importing a key
+  needs a pinentry prompt and an agent shell has no TTY for it, so `git`
+  reads the key file directly.
 - Scratch harness for the chunked HTTPS contacts test lives in
   `Projects/zig-cache-test/contacts-e2e/` (`server.py` + self-signed
   `cert.pem`/`key.pem`).
