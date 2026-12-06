@@ -18,9 +18,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   holds failed with `cannot bind SIP port …: AddressInUse` followed by
   `fatal: AddressInUse`. The bind now prints the sentence the frontends print
   (`… already in use - another voipdialer is probably running; stop it, or set
-  server.local_port = 0 in <config>`) and the daemon exits 1 on it. `register`
-  and the interactive commands print the same sentence (they still end on the
-  generic `fatal:` line).
+  server.local_port = 0 in <config>`) and the daemon exits 1 on it. `register`,
+  `call`, `sms`, `shell` and `ipc` exit 1 with that same line and no extra
+  `fatal:` under it.
 - `voipdialer gui` started quickshell on a pinned `server.local_port` that
   another instance already held, so the panel appeared with a dialer that had
   died of `AddressInUse`. It now names the busy port and exits 1 before
