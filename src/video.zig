@@ -268,14 +268,14 @@ pub const Encoder = struct {
         }
 
         try argv.appendSlice(&.{
-            "-c:v",     "libx264",
-            "-preset",  "ultrafast",
-            "-tune",    "zerolatency",
-            "-profile:v", "baseline",
-            "-pix_fmt", "yuv420p",
-            "-g",       gop,
+            "-c:v",         "libx264",
+            "-preset",      "ultrafast",
+            "-tune",        "zerolatency",
+            "-profile:v",   "baseline",
+            "-pix_fmt",     "yuv420p",
+            "-g",           gop,
             "-x264-params", params,
-            "-f",       "h264",
+            "-f",           "h264",
             "pipe:1",
         });
 
@@ -345,11 +345,11 @@ pub const Decoder = struct {
         defer allocator.free(window_title);
 
         const argv = [_][]const u8{
-            "ffplay",         "-hide_banner", "-loglevel", "error",
-            "-fflags",        "nobuffer",     "-flags",    "low_delay",
-            "-probesize",     "32",           "-analyzeduration", "0",
-            "-f",             "h264",         "-i",        "pipe:0",
-            "-window_title",  window_title,   "-autoexit",
+            "ffplay",        "-hide_banner", "-loglevel",        "error",
+            "-fflags",       "nobuffer",     "-flags",           "low_delay",
+            "-probesize",    "32",           "-analyzeduration", "0",
+            "-f",            "h264",         "-i",               "pipe:0",
+            "-window_title", window_title,   "-autoexit",
         };
         var child = std.process.Child.init(&argv, allocator);
         child.stdin_behavior = .Pipe;

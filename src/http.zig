@@ -137,7 +137,8 @@ pub fn get(allocator: std.mem.Allocator, url: []const u8, options: GetOptions) !
         try host_header.writer().print("{s}:{d}", .{ host, port });
     }
 
-    const request = try std.fmt.allocPrint(allocator,
+    const request = try std.fmt.allocPrint(
+        allocator,
         "GET {s} HTTP/1.1\r\n" ++
             "Host: {s}\r\n" ++
             "User-Agent: voipdialer/0.1\r\n" ++
@@ -356,7 +357,7 @@ test "multipart body shape" {
     const body = try buildMultipart(
         allocator,
         "BOUND",
-        &.{ .{ .name = "model", .value = "whisper-1" } },
+        &.{.{ .name = "model", .value = "whisper-1" }},
         "file",
         "call.wav",
         "audio/wav",

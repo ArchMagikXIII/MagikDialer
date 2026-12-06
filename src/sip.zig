@@ -452,14 +452,11 @@ pub fn digestResponse(
     var ha1_buf: [64]u8 = undefined;
     const ha1_input = try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ creds.username, chal.realm, creds.password });
     defer allocator.free(ha1_input);
-    const ha1_input_used = if (std.ascii.eqlIgnoreCase(chal.algorithm, "MD5-sess"))
-        blk: {
-            var ha1_raw: [32]u8 = undefined;
-            md5Hex(&ha1_raw, ha1_input);
-            break :blk try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ ha1_raw, chal.nonce, cnonce });
-        }
-    else
-        try allocator.dupe(u8, ha1_input);
+    const ha1_input_used = if (std.ascii.eqlIgnoreCase(chal.algorithm, "MD5-sess")) blk: {
+        var ha1_raw: [32]u8 = undefined;
+        md5Hex(&ha1_raw, ha1_input);
+        break :blk try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ ha1_raw, chal.nonce, cnonce });
+    } else try allocator.dupe(u8, ha1_input);
     defer allocator.free(ha1_input_used);
 
     var ha1: [32]u8 = undefined;

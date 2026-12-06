@@ -19,19 +19,19 @@ pub const Entry = struct {
 };
 
 const name_keys = [_][]const u8{
-    "name",       "display_name", "displayName", "display-name",
-    "full_name",  "fullName",     "full-name",   "display",
-    "label",      "contact",     "title",
+    "name",      "display_name", "displayName", "display-name",
+    "full_name", "fullName",     "full-name",   "display",
+    "label",     "contact",      "title",
 };
 
 const first_keys = [_][]const u8{ "first_name", "firstName", "given_name", "givenName" };
 const last_keys = [_][]const u8{ "last_name", "lastName", "family_name", "familyName", "surname" };
 
 const number_keys = [_][]const u8{
-    "number",     "phone",        "phone_number", "phoneNumber",
-    "phone-number", "tel",        "telephone",    "extension",
-    "ext",        "sip",          "sip_uri",      "sipUri",
-    "uri",        "msisdn",
+    "number",       "phone",  "phone_number", "phoneNumber",
+    "phone-number", "tel",    "telephone",    "extension",
+    "ext",          "sip",    "sip_uri",      "sipUri",
+    "uri",          "msisdn",
 };
 
 /// Parse a phone-book payload into entries. The caller owns the slice and each
