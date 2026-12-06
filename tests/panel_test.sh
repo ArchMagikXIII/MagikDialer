@@ -173,14 +173,25 @@ post "settings" > /dev/null
 await '"account.display_name":"Panel Two"' 32; check "the saved value is read back" "$?"
 
 echo "== gui without quickshell =="
-env PATH=/nonexistent VOIPDIALER_NO_BROWSER=1 "$bin" --config "$tmp/dialer.toml" gui > "$tmp/gui.log" 2>&1 &
+# The fallback starts a second dialer, so it needs its own SIP port and storage:
+# sharing them with the panel above made its child die of AddressInUse, and the
+# URL was printed only just before the child took the panel down with it.
+sed -e 's|^local_port = 25091|local_port = 25092|' \
+    -e "s|/tmp/voipdialer-panel/data|$tmp/gui-data|" \
+    "$tmp/dialer.toml" > "$tmp/gui.toml"
+env PATH=/nonexistent VOIPDIALER_NO_BROWSER=1 "$bin" --config "$tmp/gui.toml" gui > "$tmp/gui.log" 2>&1 &
 gui_pid=$!
 for _ in $(seq 1 40); do
-    grep -q "http://127.0.0.1" "$tmp/gui.log" 2>/dev/null && break
+    grep -q "panel: http://127.0.0.1" "$tmp/gui.log" 2>/dev/null && break
     sleep 0.25
 done
 grep -q "quickshell (qs) is not installed" "$tmp/gui.log"; check "gui falls back to the browser panel without qs" "$?"
 grep -q "panel: http://127.0.0.1" "$tmp/gui.log"; check "the fallback serves the panel" "$?"
+if grep -q "AddressInUse\|fatal:" "$tmp/gui.log"; then
+    check "the fallback's dialer keeps running" 1
+else
+    check "the fallback's dialer keeps running" 0
+fi
 kill -TERM "$gui_pid" 2>/dev/null
 sleep 0.6
 

@@ -482,7 +482,7 @@ confirm the signalling and RTP path.
 zig build test                 # 107 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 61 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 35 checks driving the browser panel's HTTP API, token and origin checks included
+bash tests/panel_test.sh       # 36 checks driving the browser panel's HTTP API, token and origin checks included
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
 ```

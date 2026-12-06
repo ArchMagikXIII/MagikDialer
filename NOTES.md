@@ -17,7 +17,7 @@ zig test src/main.zig -lc       # same tests, prints "All 107 tests passed"
 bash tests/integration_test.sh  # 61 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
-bash tests/panel_test.sh        # 35 checks, the browser panel's HTTP API
+bash tests/panel_test.sh        # 36 checks, the browser panel's HTTP API
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
@@ -40,7 +40,56 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: doctor JSON, log levels, a headless daemon, packaging (complete)
+## Latest increment: the shared allocator takes a lock (complete)
+
+One CI run failed on `b7ea5dc` in the panel suite and its step log could not be
+read back (the logs endpoint wants repository admin), so the failure was put
+down as a suspected flake. It was not: re-running `tests/panel_test.sh` locally
+reproduced it, one run in eight, with nine checks failing from the second call
+onwards - the point where the panel's `ipc` child stops answering, because the
+child had died.
+
+A core dump from that child (`coredumpctl info`) named the abort: `sip.parse`
+-> `Allocator.dupe` -> `memcpyAlias`, reached through `placeCall` -> `transact`
+-> `waitResponse`. `dupe` copies into a fresh allocation, so the panic means the
+allocator handed back memory that overlapped the source. The same crash had
+left cores behind on earlier days, from both `call 1002` and `ipc`.
+
+`main` gave every thread one `ArenaAllocator`, and an arena keeps its bump
+pointer without a lock: two threads allocating at the same moment read the same
+`end_index` and are handed the same bytes. That is a real overlap, not a
+false alarm from the check, and it also explains the second panic shape
+(`incorrect alignment`) seen under load. Nothing else in the process can do
+this - the panel's own `GeneralPurposeAllocator` is thread-safe, and the
+endpoint's `responses` list is mutex-guarded, with entries freed only after
+`orderedRemove`.
+
+- Fix: `main.zig` shares the arena through `std.heap.ThreadSafeAllocator`, so
+  `alloc`, `resize` and `free` are serialised. The arena is still never really
+  freed before exit; the lock only makes it safe to share.
+- Measured with four concurrent `call 1002` loops (180 calls): the old binary
+  aborted 3 times (`@memcpy arguments alias`, `incorrect alignment`), the fixed
+  one 0 times. ThreadSanitizer would have been the direct check but cannot be
+  built here (`libtsan` wants `linux/scc.h`).
+- The suites were re-run after the change: unit tests, integration, TCP and the
+  panel suite.
+
+A second, unrelated flake turned up in the same suite while re-running it: "the
+fallback serves the panel" failed once in six runs. The `gui` fallback starts a
+second panel, which started a second dialer on the same `local_port` as the
+panel already running above it, so that child always died of `AddressInUse` and
+took the fallback panel with it - the URL only appeared first because printing
+it happens to come before the child notices. The test now gives the fallback
+its own port and storage, waits for the exact line it asserts, and checks that
+the fallback's dialer stays up (36 checks now).
+
+What this does not settle: the CI step log itself is still unreadable without a
+token, so the link between this abort and the `b7ea5dc` failure rests on the
+local reproduction matching it check for check, not on reading that log.
+`pkexec` is no help there - the 403 comes from GitHub's authorization, not from
+file permissions on this machine.
+
+## Previous increment: doctor JSON, log levels, a headless daemon, packaging (complete)
 
 The three follow-ups the last record listed: machine-readable doctor output
 and log levels, a systemd user unit (which needed a headless mode to run) and

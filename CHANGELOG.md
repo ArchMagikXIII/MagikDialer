@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims
 to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The dialer could abort with `@memcpy arguments alias` or `incorrect alignment`
+  because every thread allocated through one `ArenaAllocator`, which keeps its
+  bump pointer without a lock, so two threads could be handed the same bytes.
+  The arena is now shared behind a mutex. This is what made the panel suite
+  fail intermittently.
+
 ## [0.1.0] - 2026-12-06
 
 The first tag; `voipdialer version` reports `0.1.0`. Everything below is in it.

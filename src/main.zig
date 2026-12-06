@@ -5,8 +5,16 @@ const util = @import("util.zig");
 pub fn main() void {
     // The process is short-lived and owns everything until exit; an arena keeps
     // shutdown paths simple even with the stdin reader thread still running.
+    //
+    // Every thread allocates through this one arena - the socket reader, the
+    // caller, the audio and video threads - and ArenaAllocator keeps its bump
+    // pointer without a lock, so two threads allocating at the same moment can
+    // be handed the same bytes. That surfaced as an "overlapping copy" abort in
+    // the panel suite, where the dialer child died mid-call. The lock makes the
+    // arena safe to share; the arena itself still never frees until exit.
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    const allocator = arena.allocator();
+    var shared = std.heap.ThreadSafeAllocator{ .child_allocator = arena.allocator() };
+    const allocator = shared.allocator();
 
     const code = cli.run(allocator) catch |e| {
         util.err("fatal: {s}", .{@errorName(e)});
