@@ -51,7 +51,9 @@ $ voipdialer calls
   text-message threads with queued sending and an AI thread summary, call
   history, plus mute/hold/recording/DTMF, keyboard dialling and automatic
   restart of the dialer, driven by `voipdialer ipc`, a JSON-lines control
-  channel.
+  channel. `voipdialer panel` shows the same panel in a browser on any
+  platform (Windows included) with nothing installed but the browser, and
+  `gui` falls back to it when Quickshell is missing.
 - **Video calls (experimental)** — H.264 baseline offered/answered in SDP,
   encoded with ffmpeg, packetised per RFC 6184 (single NAL + FU-A), received
   into an ffplay window. Off by default.
@@ -66,8 +68,9 @@ $ voipdialer calls
 - Optional: `libopus` and `libspandsp` (G.722). Both are loaded at runtime, so
   the build works without them; missing libraries just disable those codecs.
   `voipdialer doctor` shows what is available.
-- Optional: `quickshell` 0.3+ (and its `qs` command) for the panel GUI; the
-  dialer runs without it.
+- Optional: `quickshell` 0.3+ (and its `qs` command) for the Wayland panel.
+  `voipdialer panel` needs only a browser, so the GUI works without it (and on
+  Windows).
 - Network access to your SIP server (UDP/TCP 5060 or TLS 5061), directly or
   through a VPN such as WireGuard.
 
@@ -161,7 +164,8 @@ JSON object per line on stdout, one command per line on stdin).
 voipdialer gui            # start the panel
 ```
 
-The panel is installed to `<prefix>/share/voipdialer/gui/shell.qml` and
+The panel is installed to `<prefix>/share/voipdialer/gui/shell.qml` (with
+`panel.html` beside it, for `voipdialer panel`) and
 `voipdialer gui` runs `qs -p <that directory>` with `VOIPDIALER_BIN` pointing
 back at itself, so the panel always drives the binary you launched. `install.sh`
 also registers it as the quickshell config `voipdialer` for compositor
@@ -196,6 +200,28 @@ idle loop with its own retransmissions and digest retry, so the panel keeps
 rendering and accepting input for the ~8 s a silent server can take to answer.
 `sync` and `summary` run on a worker thread (HTTP download, AI request) and
 report back when they finish; neither task touches the event loop.
+
+### GUI panel without Quickshell (any platform)
+
+`voipdialer panel` serves that same panel from the binary on a loopback port and
+opens the default browser (`http://127.0.0.1:<port>/`). It needs nothing but a
+browser — no Quickshell, no QML runtime, no toolkit — so it is the GUI on
+Windows and macOS and works on any Linux desktop. `voipdialer gui` opens it
+automatically when `qs` is not installed, and always on Windows.
+
+The page is only a view, exactly like the QML one: it polls `/api/poll` for
+state changes and posts each button to `/api/command`, which is the same
+JSON-lines channel. Server address, credentials and every other setting come
+from the dialer (the Setup tab asks for `settings`), never from the page.
+
+- The address is printed on stderr. `VOIPDIALER_NO_BROWSER=1` skips opening the
+  browser, for a headless box or a test, and the page can be opened by hand.
+- It binds to 127.0.0.1 only, closes when the process stops, and killing the
+  panel kills the dialer child, so a `kill` cannot leave a registration behind.
+- Closing the tab does not stop the panel: the dialer keeps running until the
+  process is stopped (Ctrl+C) or the dialer exits.
+- `--config`/`VOIPDIALER_CONFIG` choose the config the panel's dialer uses, as
+  for every other command.
 
 ### Dropping in your provider's details
 
@@ -238,7 +264,8 @@ signalling.
 | `calls [--limit N]` | Call history, durations and one-line summaries |
 | `summarize <id\|last>` | Re-run transcription + summary for a recording |
 | `shell` | Interactive mode (default with no command) |
-| `gui` | Open the Quickshell panel (needs `qs` on PATH) |
+| `gui` | Open the Quickshell panel (the browser panel when `qs` is missing, and always on Windows) |
+| `panel` | Open the panel in a browser — works on any platform |
 | `ipc` | JSON-lines control channel for the GUI (commands on stdin, state on stdout) |
 
 In-call keys: `h` hang up, `m` mute/unmute, `d<digits>` send DTMF, `s` status
@@ -363,9 +390,10 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 98 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices
+zig build test                 # 101 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 39 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect
+bash tests/panel_test.sh       # 20 checks driving the browser panel's HTTP API
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
 ```
@@ -401,6 +429,12 @@ collapses the compose field, that the `×` and `Ctrl+Q` close the panel, and tha
 nothing is left running. Without those tools (or outside a sway session) it
 skips instead of failing. How the tools are obtained is in `NOTES.md`.
 
+The panel suite (`tests/panel_test.sh`) needs no desktop: it starts the fake PBX
+and `voipdialer panel`, then drives the loopback HTTP API the page uses — the
+served HTML, the poll stream, and the commands behind the buttons (call, mute,
+hangup, sms, settings save) — and checks that SIGTERM takes the dialer child
+with it. The page's JavaScript itself needs a browser and is not covered there.
+
 ## Windows and other targets
 
 `zig build check-windows` cross-compiles the program for `x86_64-windows-gnu`
@@ -417,8 +451,10 @@ Linux-only:
   are. The default microphone and speakers are used: `audio.capture_device`
   and `audio.playback_device` are PulseAudio names and are ignored with a
   warning.
-- **The panel** — the GUI is Quickshell, which is Wayland-only, so
-  `voipdialer gui` cannot show anything there; use `voipdialer shell`.
+- **The panel** — Quickshell is Wayland-only, so `voipdialer gui` opens the
+  cross-platform panel instead: `voipdialer panel` serves the page on 127.0.0.1
+  and starts the default browser. There is no native (toolkit) window, and the
+  page has not been run on real Windows.
 
 G.711 always works. G.722 and Opus are loaded at runtime and the Windows names
 (`opus.dll`, `spandsp-2.dll`) are tried, but only if those libraries are
@@ -433,6 +469,7 @@ this has run on real Windows: only the build was checked, so treat it as
 src/
   main.zig        arena allocator, entry point
   cli.zig         argv parsing, commands, interactive shell and call UI
+  panel.zig       loopback HTTP server for the browser panel (ipc bridge)
   config.zig      typed config + validation
   toml.zig        small TOML subset parser
   sip.zig         SIP message parse/build, URIs, digest auth
@@ -495,5 +532,8 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   speech-to-text.
 - Windows: the console binary cross-compiles and has a WASAPI audio backend
   plus the `%APPDATA%` config fallback, but none of it has run on real
-  Windows; it always uses the default audio devices, and the Quickshell panel
-  has no Windows implementation.
+  Windows; it always uses the default audio devices, and the GUI there is the
+  browser panel rather than a native window.
+- The browser panel is a local web page with no authentication: anything on
+  the machine that can reach its 127.0.0.1 port can drive the dialer, so treat
+  the printed URL as a capability and do not expose the port.

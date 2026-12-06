@@ -8,6 +8,7 @@ const store_mod = @import("store.zig");
 const endpoint = @import("endpoint.zig");
 const settings = @import("settings.zig");
 const devices = @import("devices.zig");
+const panel = @import("panel.zig");
 const codec = @import("codec.zig");
 const ai = @import("ai.zig");
 const contacts_mod = @import("contacts.zig");
@@ -125,7 +126,8 @@ pub fn run(allocator: std.mem.Allocator) !u8 {
     if (std.mem.eql(u8, command, "summarize")) return cmdSummarize(allocator, &cfg, &store, rest);
     if (std.mem.eql(u8, command, "shell")) return cmdShell(allocator, &cfg, &store);
     if (std.mem.eql(u8, command, "ipc")) return cmdIpc(allocator, &cfg, &store);
-    if (std.mem.eql(u8, command, "gui") or std.mem.eql(u8, command, "panel")) return cmdGui(allocator, &cfg);
+    if (std.mem.eql(u8, command, "gui")) return cmdGui(allocator, &cfg);
+    if (std.mem.eql(u8, command, "panel")) return panel.run(allocator, &cfg);
 
     util.err("unknown command '{s}'", .{command});
     try printUsage();
@@ -156,7 +158,9 @@ fn printUsage() !void {
         \\  audio-test [--seconds N]
         \\                        record from the mic and play a test tone
         \\  shell                 interactive mode (default)
-        \\  gui                   open the Quickshell panel (needs quickshell)
+        \\  gui                   open the Quickshell panel (the browser panel when
+        \\                        quickshell is missing, and always on Windows)
+        \\  panel                 open the cross-platform panel in a browser
         \\  ipc                   JSON-lines control channel (used by the panel)
         \\  version | help
         \\
@@ -1289,19 +1293,24 @@ fn cmdShell(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
     return 0;
 }
 
-// --- GUI (Quickshell panel) -------------------------------------------------
+// --- GUI (Quickshell panel, or the browser panel) ---------------------------
 
-/// Start the panel. The GUI itself is `gui/shell.qml`, a Quickshell config that
-/// keeps a `voipdialer ipc` child alive, so this only has to find the QML, hand
-/// quickshell the path, and tell the child which binary and config to use.
+/// Start the Quickshell panel. The GUI itself is `gui/shell.qml`, a Quickshell
+/// config that keeps a `voipdialer ipc` child alive, so this only has to find
+/// the QML, hand quickshell the path, and tell the child which binary and
+/// config to use. Quickshell runs on Wayland only, so on Windows (or when `qs`
+/// is not installed) the cross-platform browser panel opens instead.
 fn cmdGui(allocator: std.mem.Allocator, cfg: *Config) !u8 {
+    // Nothing to look for: there is no quickshell on Windows.
+    if (builtin.os.tag == .windows) return panel.run(allocator, cfg);
+
     const exe = std.fs.selfExePathAlloc(allocator) catch |e| {
         util.err("cannot locate the voipdialer binary: {s}", .{@errorName(e)});
         return 1;
     };
     defer allocator.free(exe);
 
-    const gui_dir = findGuiDir(allocator, exe) catch |e| switch (e) {
+    const gui_dir = panel.findGuiDir(allocator, exe, "shell.qml") catch |e| switch (e) {
         error.GuiNotFound => {
             util.err("GUI not found: run ./install.sh, or set VOIPDIALER_GUI to the gui directory", .{});
             return 1;
@@ -1348,8 +1357,8 @@ fn cmdGui(allocator: std.mem.Allocator, cfg: *Config) !u8 {
     util.info("opening the panel from {s}", .{gui_dir});
     child.spawn() catch |e| switch (e) {
         error.FileNotFound => {
-            util.err("quickshell (qs) is not installed - use 'voipdialer shell' for the terminal UI", .{});
-            return 1;
+            util.info("quickshell (qs) is not installed - opening the browser panel instead", .{});
+            return panel.run(allocator, cfg);
         },
         else => {
             util.err("cannot start quickshell: {s}", .{@errorName(e)});
@@ -1386,64 +1395,6 @@ fn forwardToPanel(sig: i32) callconv(.c) void {
     panel_signal.store(@intCast(sig), .release);
     const pid = panel_pid.load(.acquire);
     if (pid > 0) std.posix.kill(@intCast(pid), @intCast(sig)) catch {};
-}
-
-/// Directories to look for `shell.qml` in: $VOIPDIALER_GUI, the installed
-/// share directory beside the binary (`<prefix>/bin` -> `<prefix>/share`), the
-/// checkout (`zig-out/bin` -> `../../gui`), then a `gui/` next to the binary.
-fn findGuiDir(allocator: std.mem.Allocator, exe: []const u8) ![]u8 {
-    if (util.envVar(allocator, "VOIPDIALER_GUI")) |dir| {
-        const expanded = try util.expandHome(allocator, dir);
-        if (hasGui(expanded)) return expanded;
-        allocator.free(expanded);
-    }
-
-    const exe_dir = std.fs.path.dirname(exe) orelse ".";
-    const suffixes = [_][]const u8{
-        "../share/voipdialer/gui", // <prefix>/bin -> <prefix>/share
-        "../../gui", // zig-out/bin -> <checkout>/gui
-        "gui",
-    };
-    for (suffixes) |suffix| {
-        const dir = try std.fs.path.join(allocator, &.{ exe_dir, suffix });
-        if (hasGui(dir)) return dir;
-        allocator.free(dir);
-    }
-    return error.GuiNotFound;
-}
-
-fn hasGui(dir: []const u8) bool {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&buf, "{s}/shell.qml", .{dir}) catch return false;
-    std.fs.cwd().access(path, .{}) catch return false;
-    return true;
-}
-
-test "gui config is found in the checkout and next to an installed binary" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.makePath("gui");
-    try tmp.dir.writeFile(.{ .sub_path = "gui/shell.qml", .data = "// panel" });
-    try tmp.dir.makePath("zig-out/bin");
-    try tmp.dir.makePath("prefix/bin");
-    try tmp.dir.makePath("prefix/share/voipdialer/gui");
-    try tmp.dir.writeFile(.{ .sub_path = "prefix/share/voipdialer/gui/shell.qml", .data = "// panel" });
-
-    const root = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(root);
-
-    const checkout_exe = try std.fs.path.join(std.testing.allocator, &.{ root, "zig-out", "bin", "voipdialer" });
-    defer std.testing.allocator.free(checkout_exe);
-    const checkout = try findGuiDir(std.testing.allocator, checkout_exe);
-    defer std.testing.allocator.free(checkout);
-    try std.testing.expect(std.mem.endsWith(u8, checkout, "/gui"));
-    try std.testing.expect(!std.mem.endsWith(u8, checkout, "zig-out/gui"));
-
-    const installed_exe = try std.fs.path.join(std.testing.allocator, &.{ root, "prefix", "bin", "voipdialer" });
-    defer std.testing.allocator.free(installed_exe);
-    const installed = try findGuiDir(std.testing.allocator, installed_exe);
-    defer std.testing.allocator.free(installed);
-    try std.testing.expect(std.mem.endsWith(u8, installed, "share/voipdialer/gui"));
 }
 
 // --- IPC (GUI frontend) -----------------------------------------------------

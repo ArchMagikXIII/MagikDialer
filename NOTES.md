@@ -13,9 +13,10 @@ Last updated: 2026-12-06.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 98 tests passed"
+zig test src/main.zig -lc       # same tests, prints "All 101 tests passed"
 bash tests/integration_test.sh  # 39 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
+bash tests/panel_test.sh        # 20 checks, the browser panel's HTTP API
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
@@ -33,7 +34,99 @@ zig build check-windows         # compile-only Windows cross-build
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: SRTCP, so an encrypted call reports too (complete)
+## Latest increment: the panel is no longer Quickshell-only (complete)
+
+The GUI was a Quickshell config, and Quickshell is a Wayland layer-shell
+client, so the panel could not exist on Windows or macOS. There are now two
+frontends over one control channel: the QML one, and a browser page the binary
+serves itself, so `voipdialer panel` is the GUI on every platform with nothing
+installed but a browser.
+
+### The server
+
+`src/panel.zig` listens on 127.0.0.1:0 (an ephemeral port, printed on stderr),
+serves `gui/panel.html`, and starts `voipdialer ipc` as a child with piped
+stdin/stdout.
+
+- `GET /api/poll?since=N` returns the current `state` object plus every
+  protocol line the page has not seen: events (`ready`, `message_sent`, ...)
+  and snapshots (`contacts`, `threads`, `thread`, `history`, `settings`).
+  State lines are kept apart from the event buffer - there is only ever one
+  current state - and the buffer holds 512 lines. A page that missed more is
+  told `reset: true` and asks for the snapshots again.
+- `POST /api/command` writes one command line to the dialer's stdin, so the
+  page sends exactly the commands the QML panel sends (`call`, `mute`, `sms`,
+  `save-settings`, ...). A body with a newline is refused: one command per
+  request.
+- `Connection: close`, one thread per request (a browser's preconnect socket
+  must not stall a poll), at most 32 in flight, `no-store` on everything.
+- The listener is polled with a 500 ms timeout (`std.posix.poll`, or `WSAPoll`
+  on Windows, which has neither `poll` nor a way to interrupt `accept`), so the
+  loop notices the dialer exiting. SIGTERM/SIGINT/SIGHUP kill the child before
+  exiting, so `kill` on the panel cannot leave a registered dialer behind; on
+  Windows the console shares Ctrl+C with the child.
+- `findGuiDir` moved here from `cli.zig` and now takes the file to look for:
+  `gui` looks for `shell.qml`, `panel` for `panel.html`, in
+  `$VOIPDIALER_GUI`, `<prefix>/share/voipdialer/gui`, the checkout's `gui/`, or
+  a `gui/` beside the binary.
+
+### The page
+
+`gui/panel.html` is one self-contained file (inline CSS and JS, no network
+assets): the five tabs of the QML panel - dial pad with DTMF, contacts with
+local search and sync, message threads with queued sends and an AI summary,
+call history, and the Setup form - over the same behaviour model
+(`applyState`, `handleLine`, `openThread`, pending messages, notice line).
+
+- The Setup form is generated from the same row description the QML uses
+  (`server.host` text, `audio.codec` choice, `account.password` secret, device
+  datalists), collected into one object and sent as `save-settings <json>`, so
+  the page never parses or writes TOML.
+- Draft bubbles appear faded until `message_sent`, as in the QML, and opening
+  a thread marks it read (`thread <peer>`).
+- Lists and the form are only repainted when their contents change, so a poll
+  every 350 ms cannot wipe out a half-typed value.
+- `VOIPDIALER_NO_BROWSER=1` skips `xdg-open`/`open`/`start` (tests, headless
+  boxes).
+
+`gui` keeps the Quickshell panel where it exists and falls back to this one
+when `qs` is missing and always on Windows; `panel` always opens the browser
+page.
+
+### Verification (2026-12-06)
+
+- `zig build` exit 0; `zig build check-windows` exit 0 (`WSAPoll` and the
+  Windows browser launch compile); `zig fmt --check src/` clean.
+- `zig test src/main.zig -lc` - "All 101 tests passed". New: request parsing
+  (partial body, head only, query string), the poll buffer (state kept apart
+  from events, only unseen lines, reset when the page fell behind), and GUI
+  directory lookup for both files.
+- `bash tests/panel_test.sh` - 20 passed, 0 failed, twice. It starts the fake
+  PBX, runs `voipdialer panel`, and drives the HTTP API: page served with all
+  five tabs, the `ready` event and the `registered` state, `call 1002` ->
+  active -> `mute` -> muted -> `hangup` -> idle (answered INVITE and BYE at the
+  PBX), `sms` -> `message_sent` with the MESSAGE received, `settings` ->
+  `save-settings` -> `settings_applied` -> the new value read back, and SIGTERM
+  taking the dialer child with it.
+- The page's JavaScript was checked with `node --check` and driven through
+  `handleLine`/`render` against a stub DOM (state, contacts, threads, thread,
+  history, settings, every event, tab switching, an outgoing message): the
+  form renders, values are escaped, bubbles appear.
+
+### Known gaps
+
+- No browser exists on this machine, so the page has not been looked at or
+  clicked: layout, focus and scroll behaviour are unverified, and nothing has
+  been run on Windows (the increment "compiles", it is not "supported").
+- The port has no authentication. It is loopback-only, but any local process
+  that finds the port can drive the dialer, so the printed URL is a capability.
+- Closing the tab does not stop anything: the panel and the dialer keep running
+  until the process is stopped. There is no quit button.
+- Two tabs share one dialer: the state is common, so they would fight over the
+  open thread (only the view; the call is unaffected).
+- There is no native (toolkit) window on Windows; the GUI is a browser page.
+
+## Previous increment: SRTCP, so an encrypted call reports too (complete)
 
 The previous increment left RTCP off on an SRTP call, because plaintext
 reports on a session the SDP calls encrypted would either be dropped by the
@@ -1056,6 +1149,12 @@ happens, `upower -d`, `journalctl -b -1 | tail` and
    `Route` header support for strict-routing SBCs.
 5. RTCP for the video stream, and AVPF feedback (NACK/PLI/REMB) so a lost
    frame can be asked for again.
+6. A native panel window (Win32, or Qt Quick as a cross-platform toolkit)
+   instead of the browser page, if a real window turns out to matter more than
+   "works everywhere with nothing installed".
+7. A quit control and a per-session token on the panel's loopback port, so a
+   stray local process cannot drive the dialer and closing the tab can stop
+   it.
 
 ## Small pre-existing oddities noticed, deliberately untouched
 

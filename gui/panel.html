@@ -1,0 +1,883 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voipdialer</title>
+<!--
+  The cross-platform panel. `voipdialer panel` serves this file on 127.0.0.1 and
+  drives `voipdialer ipc` behind it, so the same GUI runs on Linux, Windows and
+  macOS with only a browser. It is a view and nothing else: SIP, audio,
+  recording and the config file all live in the binary.
+
+  Protocol: GET /api/poll?since=N returns the current `state` object and every
+  protocol line the page has not seen; POST /api/command sends one command line.
+-->
+<style>
+  :root {
+    --bg: #1e1e2e; --surface: #313244; --hover: #45475a; --inset: #11111b;
+    --text: #cdd6f4; --sub: #a6adc8; --accent: #89b4fa; --green: #a6e3a1;
+    --red: #f38ba8; --yellow: #f9e2af;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #11111b; color: var(--text);
+    font: 14px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #card {
+    width: 400px; height: 660px; max-width: 100vw; max-height: 100vh;
+    background: var(--bg); border: 1px solid var(--surface); border-radius: 14px;
+    display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, .45);
+  }
+  header { display: flex; align-items: center; gap: 10px; padding: 12px 14px 6px; }
+  header .grow { min-width: 0; }
+  header .who { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  header .sub { color: var(--sub); font-size: 12px; }
+  nav { display: flex; gap: 4px; padding: 6px 10px; }
+  nav button {
+    flex: 1; padding: 6px 4px; font-size: 12px; border-radius: 8px; border: 1px solid transparent;
+    background: transparent; color: var(--sub); cursor: pointer;
+  }
+  nav button.on { background: var(--surface); color: var(--text); }
+  nav button:hover { color: var(--text); }
+  nav .badge { color: var(--red); font-weight: 700; }
+  main { flex: 1; overflow-y: auto; padding: 4px 14px 10px; }
+  section { display: flex; flex-direction: column; gap: 10px; height: 100%; }
+  .hidden { display: none !important; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .grow { flex: 1; min-width: 0; }
+  .muted { color: var(--sub); font-size: 12px; }
+  button {
+    background: var(--surface); color: var(--text); border: 1px solid transparent;
+    border-radius: 8px; padding: 8px 10px; font: inherit; cursor: pointer;
+  }
+  button:hover { background: var(--hover); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); color: #11111b; font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { background: var(--red); color: #11111b; font-weight: 600; }
+  button.ghost { background: transparent; border-color: var(--surface); }
+  button.on { background: var(--accent); color: #11111b; }
+  input, select {
+    background: var(--inset); color: var(--text); border: 1px solid var(--surface);
+    border-radius: 8px; padding: 9px 10px; font: inherit; width: 100%;
+  }
+  input:focus, select:focus { outline: 1px solid var(--accent); }
+  #number { font-size: 20px; letter-spacing: .06em; text-align: center; }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .pad button { font-size: 20px; padding: 12px 0; background: var(--surface); }
+  .pad.small button { font-size: 14px; padding: 7px 0; }
+  .incoming {
+    background: #2b2438; border: 1px solid var(--accent); border-radius: 10px;
+    padding: 10px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .incoming .name { font-weight: 700; }
+  .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  .list li {
+    display: flex; gap: 8px; align-items: baseline; padding: 8px 10px;
+    border-radius: 8px; background: var(--surface); cursor: pointer; overflow: hidden;
+  }
+  .list li:hover { background: var(--hover); }
+  .list li .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .list li .tail { margin-left: auto; color: var(--sub); font-size: 12px; white-space: nowrap; }
+  .list li .unread { color: #11111b; background: var(--red); border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 700; }
+  .bubbles { display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+  .bubble { max-width: 80%; padding: 7px 10px; border-radius: 10px; background: var(--surface); white-space: pre-wrap; word-break: break-word; }
+  .bubble.out { align-self: flex-end; background: #2f4f74; }
+  .bubble.pending { opacity: .55; }
+  .bubble .at { display: block; color: var(--sub); font-size: 11px; margin-top: 2px; }
+  .summary { background: var(--inset); border-left: 3px solid var(--yellow); padding: 8px 10px; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
+  .form { display: flex; flex-direction: column; gap: 6px; }
+  .form h3 { margin: 12px 0 2px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--sub); }
+  .fieldrow { display: flex; align-items: center; gap: 8px; }
+  .fieldrow span { width: 132px; flex: none; color: var(--sub); font-size: 12px; }
+  .fieldrow input[type=checkbox] { width: auto; }
+  footer { padding: 8px 14px 12px; border-top: 1px solid var(--surface); min-height: 34px; }
+  #notice { color: var(--sub); font-size: 12px; }
+  #notice.warn { color: var(--yellow); }
+  #callinfo { margin-top: auto; color: var(--sub); font-size: 12px; }
+  .tag { border: 1px solid var(--surface); border-radius: 6px; padding: 1px 6px; font-size: 11px; color: var(--sub); }
+  .tag.ok { color: var(--green); border-color: var(--green); }
+  .tag.bad { color: var(--red); border-color: var(--red); }
+</style>
+</head>
+<body>
+<div id="card">
+  <header>
+    <div class="grow">
+      <div class="who" id="account">voipdialer</div>
+      <div class="sub" id="domain">&nbsp;</div>
+    </div>
+    <span class="tag" id="reg">not registered</span>
+  </header>
+
+  <nav>
+    <button data-tab="dial" class="on">Dial</button>
+    <button data-tab="contacts">Contacts</button>
+    <button data-tab="msgs">Msgs<span class="badge hidden" id="unread">0</span></button>
+    <button data-tab="calls">Calls</button>
+    <button data-tab="setup">Setup</button>
+  </nav>
+
+  <main>
+    <section id="tab-dial">
+      <div id="incoming" class="incoming hidden">
+        <div><span class="name" id="caller">unknown</span> is calling</div>
+        <div class="row">
+          <button id="answer" class="primary grow">Answer</button>
+          <button id="decline" class="danger grow">Decline</button>
+        </div>
+      </div>
+      <input id="number" type="tel" autocomplete="off" placeholder="number, name or sip:user@domain">
+      <div class="pad" id="pad">
+        <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
+        <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
+        <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
+        <button data-key="*">*</button><button data-key="0">0</button><button data-key="#">#</button>
+      </div>
+      <div class="row">
+        <button id="back" class="ghost" title="backspace">⌫</button>
+        <button id="call" class="primary grow">Call</button>
+        <button id="hangup" class="danger grow hidden">End</button>
+      </div>
+      <div id="incall" class="row hidden">
+        <button id="mute" class="grow">Mute</button>
+        <button id="hold" class="grow">Hold</button>
+        <button id="record" class="grow">Record</button>
+      </div>
+      <div id="callinfo"></div>
+    </section>
+
+    <section id="tab-contacts" class="hidden">
+      <div class="row">
+        <input id="search" class="grow" placeholder="search names and numbers">
+        <button id="sync">sync</button>
+      </div>
+      <ul class="list" id="contactlist"></ul>
+      <div class="muted" id="contactmeta"></div>
+    </section>
+
+    <section id="tab-msgs" class="hidden">
+      <div id="msgs-index">
+        <div class="row">
+          <button id="newmsg" class="grow">+ new message</button>
+          <input id="newpeer" class="hidden grow" placeholder="number or contact name">
+          <button id="newopen" class="hidden">open</button>
+        </div>
+        <ul class="list" id="threadlist"></ul>
+      </div>
+      <div id="msgs-thread" class="hidden" style="height:100%">
+        <div class="row">
+          <button id="threadback" class="ghost">‹</button>
+          <b class="grow" id="threadpeer"></b>
+          <button id="threadcall">call</button>
+          <button id="threadai">ai</button>
+        </div>
+        <div class="bubbles grow" id="bubbles"></div>
+        <div class="summary hidden" id="summary"></div>
+        <div class="row">
+          <input id="draft" class="grow" placeholder="message">
+          <button id="send" class="primary">send</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-calls" class="hidden">
+      <div class="row">
+        <span class="muted grow">recent calls</span>
+        <button id="refreshcalls">refresh</button>
+      </div>
+      <ul class="list" id="calllist"></ul>
+    </section>
+
+    <section id="tab-setup" class="hidden">
+      <div class="row">
+        <span class="muted grow" id="configpath"></span>
+        <button id="rescan">rescan</button>
+      </div>
+      <div class="form" id="form"><p class="muted">loading settings…</p></div>
+      <div class="row"><button id="save" class="primary grow">save and reconnect</button></div>
+    </section>
+  </main>
+
+  <footer><div id="notice"></div></footer>
+</div>
+
+<script>
+"use strict";
+
+const ROWS = [
+  { section: "Server" },
+  { key: "server.host", label: "Host", kind: "text" },
+  { key: "server.port", label: "Port", kind: "number" },
+  { key: "server.transport", label: "Transport", kind: "choice", choices: ["udp", "tcp", "tls"] },
+  { key: "server.register", label: "Register", kind: "bool" },
+  { key: "server.tls_verify", label: "Verify TLS", kind: "bool" },
+  { key: "server.outbound_proxy", label: "Outbound proxy", kind: "text" },
+  { key: "server.local_ip", label: "Local IP", kind: "text" },
+  { key: "server.local_port", label: "Local port", kind: "number" },
+  { key: "server.expiry", label: "Expiry (s)", kind: "number" },
+  { key: "server.keepalive_secs", label: "Keepalive (s)", kind: "number" },
+  { section: "Account" },
+  { key: "account.username", label: "Username", kind: "text" },
+  { key: "account.auth_id", label: "Auth ID", kind: "text" },
+  { key: "account.password", label: "Password", kind: "text", secret: true },
+  { key: "account.display_name", label: "Display name", kind: "text" },
+  { key: "account.number", label: "Number", kind: "text" },
+  { section: "Audio" },
+  { key: "audio.enabled", label: "Audio", kind: "bool" },
+  { key: "audio.capture", label: "Microphone", kind: "bool" },
+  { key: "audio.playback", label: "Speaker", kind: "bool" },
+  { key: "audio.codec", label: "Codec", kind: "choice", choices: ["ulaw", "alaw", "g722", "opus"] },
+  { key: "audio.capture_device", label: "Input device", kind: "text", devices: "capture" },
+  { key: "audio.playback_device", label: "Output device", kind: "text", devices: "playback" },
+  { key: "audio.record", label: "Record calls", kind: "bool" },
+  { key: "audio.srtp", label: "SRTP", kind: "bool" },
+  { section: "Video" },
+  { key: "video.enabled", label: "Video calls", kind: "bool" },
+  { key: "video.source", label: "Source", kind: "choice", choices: ["testsrc", "v4l2", "x11grab", "pipewire"] },
+  { key: "video.device", label: "Camera", kind: "text" },
+  { key: "video.width", label: "Width", kind: "number" },
+  { key: "video.height", label: "Height", kind: "number" },
+  { key: "video.fps", label: "FPS", kind: "number" },
+  { key: "video.display", label: "Show remote video", kind: "bool" },
+  { section: "AI" },
+  { key: "ai.enabled", label: "AI", kind: "bool" },
+  { key: "ai.base_url", label: "API base URL", kind: "text" },
+  { key: "ai.api_key", label: "API key", kind: "text", secret: true },
+  { key: "ai.model", label: "Model", kind: "text" },
+  { key: "ai.transcribe_model", label: "Transcribe model", kind: "text" },
+  { key: "ai.language", label: "Language", kind: "text" },
+  { key: "ai.max_tokens", label: "Max tokens", kind: "number" },
+  { key: "ai.auto_summarize", label: "Summarise calls", kind: "bool" },
+  { section: "Dialling" },
+  { key: "dial.auto_answer", label: "Auto answer", kind: "bool" },
+  { key: "dial.ring_timeout_secs", label: "Ring timeout (s)", kind: "number" },
+  { key: "dial.strip_prefix", label: "Strip prefix", kind: "text" },
+  { key: "dial.dial_prefix", label: "Dial prefix", kind: "text" },
+  { section: "Contacts" },
+  { key: "contacts.url", label: "Phone book URL", kind: "text" },
+  { key: "contacts.tls_verify", label: "Verify TLS", kind: "bool" },
+  { section: "Storage" },
+  { key: "storage.dir", label: "Data directory", kind: "text" },
+];
+
+const S = {
+  registered: false, callState: "idle", peer: "", duration: 0,
+  muted: false, held: false, recording: false, unread: 0,
+  incoming: false, caller: "", notice: "", account: "", domain: "",
+  tab: "dial", search: "", contacts: [], threads: [], history: [],
+  openPeer: "", threadItems: [], composing: false, pending: [],
+  settingsValues: {}, settingsLoaded: false, configPath: "",
+  captureDevices: [], playbackDevices: [], settingsGeneration: -1,
+  summarising: false, summaryText: "", syncing: false,
+  seq: 0, failures: 0, started: false, stateAt: 0,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const rendered = {};
+let builtSettings = -1;
+
+function esc(value) {
+  return String(value).replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
+function setHTML(selector, html) {
+  if (rendered[selector] === html) return;
+  rendered[selector] = html;
+  $(selector).innerHTML = html;
+}
+
+function dropRendered(prefix) {
+  for (const key of Object.keys(rendered)) if (key.startsWith(prefix)) delete rendered[key];
+}
+
+async function send(cmd) {
+  try {
+    const res = await fetch("/api/command", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: cmd,
+    });
+    if (!res.ok) throw new Error((await res.text()).trim() || ("HTTP " + res.status));
+  } catch (e) {
+    notice("cannot reach the dialer: " + e.message, true);
+  }
+}
+
+function notice(text, warn) {
+  S.notice = String(text || "");
+  $("#notice").textContent = S.notice;
+  $("#notice").classList.toggle("warn", !!warn);
+}
+
+function refresh() {
+  send("contacts");
+  send("threads");
+  send("history");
+}
+
+function clock(seconds) {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+}
+
+function fmtTime(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const now = new Date();
+  const hm = d.toTimeString().slice(0, 5);
+  if (d.toDateString() === now.toDateString()) return hm;
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + hm;
+}
+
+function fmtDuration(seconds) {
+  if (!seconds) return "";
+  return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+}
+
+// --- rendering ------------------------------------------------------------
+
+function renderHeader() {
+  $("#account").textContent = (S.account || "voipdialer") + (S.domain ? " · " + S.domain : "");
+  $("#domain").textContent = S.domain;
+  const reg = $("#reg");
+  reg.textContent = S.registered ? "registered" : "not registered";
+  reg.className = "tag " + (S.registered ? "ok" : "bad");
+  const unread = $("#unread");
+  unread.textContent = String(S.unread);
+  unread.classList.toggle("hidden", S.unread <= 0);
+}
+
+function renderDial() {
+  const busy = S.callState !== "idle";
+  const inCall = S.callState === "active";
+
+  $("#incoming").classList.toggle("hidden", !S.incoming);
+  $("#caller").textContent = S.caller || "unknown";
+  $("#call").classList.toggle("hidden", busy);
+  $("#hangup").classList.toggle("hidden", !busy);
+  $("#incall").classList.toggle("hidden", !inCall);
+  $("#mute").classList.toggle("on", S.muted);
+  $("#hold").classList.toggle("on", S.held);
+  $("#record").classList.toggle("on", S.recording);
+
+  let text = "";
+  if (S.callState === "ringing_in") {
+    text = "incoming call";
+  } else if (S.callState === "dialing" || S.callState === "ringing_out") {
+    text = "calling " + (S.peer || "…");
+  } else if (inCall) {
+    const elapsed = S.duration + Math.max(0, (Date.now() - S.stateAt) / 1000);
+    const flags = [S.muted ? "muted" : "", S.held ? "held" : "", S.recording ? "rec" : ""]
+      .filter(Boolean).join(" · ");
+    text = (S.peer || "call") + " · " + clock(elapsed) + (flags ? " · " + flags : "");
+  } else {
+    text = S.registered ? "ready to dial" : "not registered";
+  }
+  $("#callinfo").textContent = text;
+}
+
+function renderContacts() {
+  const query = S.search.trim().toLowerCase();
+  const shown = S.contacts.filter((c) =>
+    !query || c.name.toLowerCase().includes(query) || c.number.toLowerCase().includes(query));
+  setHTML("#contactlist", shown.map((c) =>
+    '<li data-number="' + esc(c.number) + '">' +
+      '<span class="name">' + esc(c.name || c.number) + "</span>" +
+      '<span class="tail">' + esc(c.number) + "</span>" +
+    "</li>").join(""));
+  $("#contactmeta").textContent = shown.length + " of " + S.contacts.length + " contacts" +
+    (S.syncing ? " · syncing…" : "");
+  $("#sync").disabled = S.syncing;
+}
+
+function renderThreads() {
+  setHTML("#threadlist", S.threads.map((t) =>
+    '<li data-peer="' + esc(t.peer) + '">' +
+      '<span class="name">' + esc(t.peer) + "</span>" +
+      '<span class="tail">' + esc(String(t.last || "").slice(0, 28)) + "</span>" +
+      (t.unread > 0 ? '<span class="unread">' + t.unread + "</span>" : "") +
+      '<span class="tail">' + esc(fmtTime(t.at)) + "</span>" +
+    "</li>").join(""));
+}
+
+function renderThread() {
+  const open = S.openPeer.length > 0;
+  $("#msgs-index").classList.toggle("hidden", open);
+  $("#msgs-thread").classList.toggle("hidden", !open);
+  if (!open) return;
+
+  $("#threadpeer").textContent = S.openPeer;
+  const bubbles = S.threadItems.map((m) =>
+    '<div class="bubble ' + (m.dir === "out" ? "out" : "in") + '">' + esc(m.text) +
+      '<span class="at">' + esc(fmtTime(m.at)) + "</span></div>");
+  for (const pending of S.pending) {
+    bubbles.push('<div class="bubble out pending">' + esc(pending.text) + "</div>");
+  }
+  if (bubbles.length === 0) bubbles.push('<div class="muted">no messages yet - say something</div>');
+  const html = bubbles.join("");
+  const changed = rendered["#bubbles"] !== html;
+  setHTML("#bubbles", html);
+  if (changed) {
+    const list = $("#bubbles");
+    list.scrollTop = list.scrollHeight;
+  }
+
+  const summary = $("#summary");
+  summary.classList.toggle("hidden", !S.summaryText);
+  summary.textContent = S.summaryText;
+  $("#threadai").textContent = S.summarising ? "…" : "ai";
+  $("#threadai").disabled = S.summarising;
+}
+
+function renderCalls() {
+  setHTML("#calllist", S.history.map((c) =>
+    '<li data-peer="' + esc(c.peer) + '">' +
+      '<span class="name">' + (c.dir === "out" ? "→ " : "← ") + esc(c.peer) + "</span>" +
+      (c.summary ? '<span class="tail">' + esc(String(c.summary).slice(0, 40)) + "</span>" : "") +
+      '<span class="tail">' + esc(c.status || "") +
+      (c.duration ? " · " + esc(fmtDuration(c.duration)) : "") + "</span>" +
+      '<span class="tail">' + esc(fmtTime(c.at)) + "</span>" +
+    "</li>").join(""));
+}
+
+function settingValue(key) {
+  const value = S.settingsValues[key];
+  return value === undefined || value === null ? "" : String(value);
+}
+
+function deviceChoices(kind) {
+  const devices = kind === "playback" ? S.playbackDevices : S.captureDevices;
+  return [{ name: "", description: "system default" }].concat(devices || []);
+}
+
+function renderSettings() {
+  if (S.settingsGeneration < 0) return;
+  // The form holds text fields, so it is only rebuilt when the dialer sends a
+  // new settings object - never on a poll, which would wipe out half-typed
+  // values.
+  if (builtSettings === S.settingsGeneration) return;
+  builtSettings = S.settingsGeneration;
+
+  const parts = [];
+  for (const row of ROWS) {
+    if (row.section) {
+      parts.push("<h3>" + esc(row.section) + "</h3>");
+      continue;
+    }
+    const value = settingValue(row.key);
+    const attrs = ' data-key="' + esc(row.key) + '"';
+    let control;
+    if (row.kind === "bool") {
+      control = '<input type="checkbox" data-kind="bool"' + attrs +
+        (value === "true" ? " checked" : "") + ">";
+    } else if (row.kind === "choice") {
+      control = '<select data-kind="text"' + attrs + ">" +
+        row.choices.map((c) => '<option value="' + esc(c) + '"' +
+          (c === value ? " selected" : "") + ">" + esc(c) + "</option>").join("") +
+        "</select>";
+    } else if (row.devices) {
+      const list = "devices-" + row.devices;
+      const options = deviceChoices(row.devices).map((d) =>
+        '<option value="' + esc(d.name) + '">' + esc(d.description) + "</option>").join("");
+      control = '<input type="text" data-kind="text"' + attrs + ' value="' + esc(value) +
+        '" list="' + list + '"><datalist id="' + list + '">' + options + "</datalist>";
+    } else {
+      control = '<input type="' + (row.secret ? "password" : row.kind === "number" ? "number" : "text") +
+        '" data-kind="text"' + attrs + ' value="' + esc(value) + '">';
+    }
+    parts.push('<label class="fieldrow"><span>' + esc(row.label) + "</span>" + control + "</label>");
+  }
+  $("#form").innerHTML = parts.join("");
+  $("#configpath").textContent = S.configPath ? "config: " + S.configPath : "";
+}
+
+function render() {
+  renderHeader();
+  renderDial();
+  renderContacts();
+  renderThreads();
+  renderThread();
+  renderCalls();
+  renderSettings();
+}
+
+// --- protocol -------------------------------------------------------------
+
+function applyState(msg) {
+  const previous = S.callState;
+  S.registered = !!msg.registered;
+  S.callState = String(msg.state || "idle");
+  S.peer = String(msg.peer || "");
+  S.duration = Number(msg.duration || 0);
+  S.muted = !!msg.muted;
+  S.held = !!msg.held;
+  S.recording = !!msg.recording;
+  S.unread = Number(msg.unread || 0);
+  S.stateAt = Date.now();
+  if (S.incoming && S.callState !== "ringing_in") S.incoming = false;
+  // A finished call changes the history and the recordings list.
+  if (previous !== "idle" && S.callState === "idle") refresh();
+}
+
+function openThread(peer) {
+  S.openPeer = peer;
+  S.threadItems = [];
+  S.summaryText = "";
+  S.summarising = false;
+  S.pending = [];
+  dropRendered("#bubbles");
+  send("thread " + peer);
+}
+
+// What was typed becomes a peer. An exact contact name resolves to the number
+// messages are stored under, so a thread started by name is not stored under a
+// different key than the reply arrives on.
+function resolveComposed(text) {
+  const trimmed = text.trim();
+  const query = trimmed.toLowerCase();
+  for (const c of S.contacts) {
+    if (String(c.name).toLowerCase() === query || String(c.number) === trimmed) return String(c.number);
+  }
+  return trimmed;
+}
+
+function handleLine(msg) {
+  if (msg.type === "state") {
+    applyState(msg);
+    return;
+  }
+  if (msg.type === "settings") {
+    S.settingsValues = msg.settings || {};
+    S.configPath = String(msg.path || "");
+    S.captureDevices = msg.capture_devices || [];
+    S.playbackDevices = msg.playback_devices || [];
+    S.settingsLoaded = true;
+    S.settingsGeneration += 1;
+    return;
+  }
+  if (msg.type === "contacts") {
+    S.contacts = msg.items || [];
+    return;
+  }
+  if (msg.type === "threads") {
+    S.threads = msg.items || [];
+    return;
+  }
+  if (msg.type === "history") {
+    S.history = msg.items || [];
+    return;
+  }
+  if (msg.type === "thread") {
+    const peer = String(msg.peer || "");
+    if (S.openPeer.length === 0) S.openPeer = peer;
+    if (peer !== S.openPeer) return;
+    S.threadItems = msg.items || [];
+    // Anything the dialer already stored is no longer pending.
+    const stored = new Set(S.threadItems.filter((m) => m.dir === "out").map((m) => m.text));
+    S.pending = S.pending.filter((p) => !stored.has(p.text));
+    return;
+  }
+  if (msg.type === "sms") return;
+  if (msg.type === "sync") {
+    S.syncing = msg.state === "started";
+    if (msg.state === "done") {
+      notice("contacts updated (" + Number(msg.count || 0) + ")");
+      send("contacts");
+    } else if (msg.state === "failed") {
+      notice("sync failed: " + String(msg.message || "?"), true);
+    } else {
+      notice("syncing contacts…");
+    }
+    return;
+  }
+  if (msg.type === "summary") {
+    S.summarising = msg.state === "started";
+    if (msg.state === "done") {
+      S.summaryText = String(msg.text || "");
+      notice("");
+    } else if (msg.state === "failed") {
+      S.summaryText = "";
+      notice("summary failed: " + String(msg.message || "?"), true);
+    }
+    return;
+  }
+  if (msg.type !== "event") return;
+
+  switch (msg.event) {
+    case "ready":
+      S.account = String(msg.account || "");
+      S.domain = String(msg.domain || "");
+      notice("");
+      send("settings");
+      refresh();
+      break;
+    case "settings_applied":
+      S.account = String(msg.account || "");
+      S.domain = String(msg.domain || "");
+      notice("settings applied");
+      send("settings");
+      refresh();
+      break;
+    case "settings_saved":
+      notice("settings saved - this panel closes when the data directory changes", true);
+      break;
+    case "incoming_call":
+      S.caller = String(msg.display || msg.from || "unknown");
+      S.incoming = true;
+      notice("");
+      break;
+    case "message":
+      notice(String(msg.from) + ": " + String(msg.text));
+      refresh();
+      if (S.openPeer === String(msg.from)) send("thread " + S.openPeer);
+      break;
+    case "message_sent": {
+      const text = String(msg.text || "");
+      S.pending = S.pending.filter((p) => p.text !== text);
+      notice("sent to " + String(msg.peer));
+      refresh();
+      if (S.openPeer === String(msg.peer)) send("thread " + S.openPeer);
+      break;
+    }
+    case "message_failed": {
+      const text = String(msg.text || "");
+      S.pending = S.pending.filter((p) => p.text !== text);
+      notice("not sent: " + String(msg.message || "?"), true);
+      break;
+    }
+    case "busy":
+      notice("line busy - " + String(msg.from) + " is calling", true);
+      break;
+    case "remote_hangup":
+      notice("call ended by the other side");
+      break;
+    case "registered":
+      notice("");
+      break;
+    case "register_failed":
+      notice("registration failed", true);
+      break;
+    case "error":
+      notice(String(msg.message), true);
+      break;
+  }
+}
+
+async function poll() {
+  try {
+    const res = await fetch("/api/poll?since=" + S.seq, { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    S.failures = 0;
+    S.seq = data.seq;
+    if (!S.started) {
+      S.started = true;
+      send("settings");
+      refresh();
+    }
+    if (data.reset) {
+      // Lines may have been dropped while this page was away, so ask for the
+      // snapshots again instead of silently showing stale lists.
+      refresh();
+      send("settings");
+      if (S.openPeer) send("thread " + S.openPeer);
+    }
+    if (data.state) applyState(data.state);
+    for (const line of data.lines) handleLine(line);
+    render();
+  } catch (e) {
+    S.failures += 1;
+    if (S.failures === 4) notice("lost the dialer - start `voipdialer panel` again", true);
+    if (S.failures > 40) return;
+  }
+  setTimeout(poll, S.failures > 1 ? 1500 : 350);
+}
+
+// --- interaction ----------------------------------------------------------
+
+function switchTab(tab) {
+  S.tab = tab;
+  for (const button of document.querySelectorAll("nav button")) {
+    button.classList.toggle("on", button.dataset.tab === tab);
+  }
+  for (const section of document.querySelectorAll("main section")) {
+    section.classList.toggle("hidden", section.id !== "tab-" + tab);
+  }
+  if (tab === "setup") send("settings");
+  else if (tab !== "dial") refresh();
+  if (tab === "msgs" && S.openPeer.length === 0) send("threads");
+  render();
+}
+
+function typeKey(key) {
+  if (S.callState === "active") {
+    send("dtmf " + key);
+    return;
+  }
+  const field = $("#number");
+  field.value = (field.value || "") + key;
+}
+
+function dial() {
+  const field = $("#number");
+  const target = (field.value || "").trim();
+  if (target.length === 0) return;
+  notice("");
+  send("call " + target);
+}
+
+function sendSms() {
+  const draft = $("#draft");
+  const text = (draft.value || "").trim();
+  if (!S.openPeer || !text) return;
+  S.pending.push({ text });
+  send("sms " + S.openPeer + " " + text);
+  draft.value = "";
+  dropRendered("#bubbles");
+  renderThread();
+}
+
+function wire() {
+  for (const button of document.querySelectorAll("nav button")) {
+    button.addEventListener("click", () => switchTab(button.dataset.tab));
+  }
+  for (const button of document.querySelectorAll("#pad button")) {
+    button.addEventListener("click", () => typeKey(button.dataset.key));
+  }
+  $("#back").addEventListener("click", () => {
+    const field = $("#number");
+    field.value = (field.value || "").slice(0, -1);
+  });
+  $("#call").addEventListener("click", dial);
+  $("#hangup").addEventListener("click", () => send("hangup"));
+  $("#mute").addEventListener("click", () => send("mute"));
+  $("#hold").addEventListener("click", () => send("hold"));
+  $("#record").addEventListener("click", () => send("record"));
+  $("#answer").addEventListener("click", () => send("answer"));
+  $("#decline").addEventListener("click", () => send("decline"));
+  $("#number").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") dial();
+  });
+
+  $("#search").addEventListener("input", (event) => {
+    S.search = event.target.value;
+    renderContacts();
+  });
+  $("#sync").addEventListener("click", () => {
+    S.syncing = true;
+    renderContacts();
+    send("sync");
+  });
+  $("#contactlist").addEventListener("click", (event) => {
+    const row = event.target.closest("li[data-number]");
+    if (!row) return;
+    $("#number").value = row.dataset.number;
+    switchTab("dial");
+  });
+
+  $("#threadlist").addEventListener("click", (event) => {
+    const row = event.target.closest("li[data-peer]");
+    if (row) openThread(row.dataset.peer);
+  });
+  $("#newmsg").addEventListener("click", () => {
+    S.composing = !S.composing;
+    $("#newpeer").classList.toggle("hidden", !S.composing);
+    $("#newopen").classList.toggle("hidden", !S.composing);
+    if (S.composing) $("#newpeer").focus();
+  });
+  const openComposed = () => {
+    const field = $("#newpeer");
+    const peer = resolveComposed(field.value || "");
+    if (!peer) return;
+    S.composing = false;
+    field.value = "";
+    $("#newpeer").classList.add("hidden");
+    $("#newopen").classList.add("hidden");
+    openThread(peer);
+  };
+  $("#newopen").addEventListener("click", openComposed);
+  $("#newpeer").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") openComposed();
+  });
+  $("#threadback").addEventListener("click", () => {
+    S.openPeer = "";
+    S.threadItems = [];
+    S.pending = [];
+    S.summaryText = "";
+    dropRendered("#bubbles");
+    send("threads");
+    render();
+  });
+  $("#threadcall").addEventListener("click", () => {
+    if (S.openPeer) send("call " + S.openPeer);
+  });
+  $("#threadai").addEventListener("click", () => {
+    if (!S.openPeer || S.summarising) return;
+    S.summarising = true;
+    notice("summarising " + S.openPeer + "…");
+    send("summary " + S.openPeer);
+    renderThread();
+  });
+  $("#send").addEventListener("click", sendSms);
+  $("#draft").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") sendSms();
+  });
+
+  $("#refreshcalls").addEventListener("click", () => send("history"));
+  $("#calllist").addEventListener("click", (event) => {
+    const row = event.target.closest("li[data-peer]");
+    if (!row) return;
+    $("#number").value = row.dataset.peer;
+    switchTab("dial");
+  });
+
+  $("#rescan").addEventListener("click", () => {
+    notice("asking the dialer for the devices again…");
+    send("settings");
+  });
+  $("#save").addEventListener("click", () => {
+    const values = {};
+    for (const field of document.querySelectorAll("#form [data-key]")) {
+      values[field.dataset.key] = field.dataset.kind === "bool" ? field.checked : field.value;
+    }
+    notice("saving settings…");
+    send("save-settings " + JSON.stringify(values));
+  });
+
+  // With nothing focused, the keys dial; inside a field they type normally.
+  document.addEventListener("keydown", (event) => {
+    const tag = (event.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (S.tab !== "dial") return;
+    if (/^[0-9*#]$/.test(event.key)) {
+      typeKey(event.key);
+      event.preventDefault();
+    } else if (event.key === "Enter") {
+      dial();
+      event.preventDefault();
+    } else if (event.key === "Backspace") {
+      const field = $("#number");
+      field.value = (field.value || "").slice(0, -1);
+      event.preventDefault();
+    }
+  });
+}
+
+// The state line carries the call duration at the moment it changed, so tick
+// the display locally between updates.
+setInterval(renderDial, 500);
+
+wire();
+render();
+poll();
+</script>
+</body>
+</html>

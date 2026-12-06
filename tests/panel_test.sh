@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# End-to-end test for the cross-platform panel.
+#
+#   bash tests/panel_test.sh
+#
+# Runs the fake PBX, starts `voipdialer panel`, and drives the loopback HTTP API
+# the page uses: the served HTML, the poll stream, and every command the buttons
+# send (call, mute, hangup, sms, settings). The page's JavaScript needs a real
+# browser and is not exercised here - this covers the server and the bridge.
+set -uo pipefail
+
+here="$(cd "$(dirname "$0")/.." && pwd)"
+zig="$here/.toolchain/zig/zig"
+bin="$here/zig-out/bin/voipdialer"
+
+pass=0
+fail=0
+
+check() {
+    local label="$1" condition="$2"
+    if [ "$condition" = "0" ]; then
+        echo "  PASS  $label"
+        pass=$((pass + 1))
+    else
+        echo "  FAIL  $label"
+        fail=$((fail + 1))
+    fi
+}
+
+echo "== building =="
+(cd "$here" && "$zig" build) || { echo "build failed"; exit 1; }
+
+tmp="/tmp/voipdialer-panel"
+rm -rf "$tmp"
+mkdir -p "$tmp"
+
+cat > "$tmp/dialer.toml" <<'EOF'
+[server]
+host = "127.0.0.1"
+port = 25090
+local_port = 25091
+register = true
+expiry = 60
+keepalive_secs = 30
+
+[account]
+username = "1001"
+password = "secret"
+display_name = "Panel Test"
+number = "1001"
+
+[audio]
+enabled = true
+capture = false
+playback = false
+record = false
+
+[ai]
+enabled = false
+
+[storage]
+dir = "/tmp/voipdialer-panel/data"
+EOF
+
+echo "== starting fake SIP server =="
+python3 "$here/tests/fake_sip_server.py" 25090 > "$tmp/server.log" 2>&1 &
+server_pid=$!
+panel_pid=""
+trap 'kill $server_pid ${panel_pid:-} 2>/dev/null' EXIT
+sleep 0.6
+
+echo "== starting the panel =="
+VOIPDIALER_NO_BROWSER=1 "$bin" --config "$tmp/dialer.toml" panel > "$tmp/panel.log" 2>&1 &
+panel_pid=$!
+
+base=""
+for _ in $(seq 1 40); do
+    base=$(grep -o 'http://127.0.0.1:[0-9]*/' "$tmp/panel.log" 2>/dev/null | head -1)
+    [ -n "$base" ] && break
+    sleep 0.25
+done
+[ -n "$base" ]; check "panel prints the address it serves on ($base)" "$?"
+
+poll() { curl -fsS --max-time 3 "${base}api/poll?since=0" 2>/dev/null; }
+post() { curl -fsS --max-time 5 -X POST --data-binary "$1" "${base}api/command" 2>/dev/null; }
+await() {
+    local pattern="$1" limit="${2:-24}" i=0
+    while [ "$i" -lt "$limit" ]; do
+        poll | grep -q "$pattern" && return 0
+        sleep 0.25
+        i=$((i + 1))
+    done
+    return 1
+}
+
+echo "== page and protocol =="
+curl -fsS --max-time 3 "$base" > "$tmp/page.html" 2>/dev/null
+check "the page is served" "$?"
+grep -q '<title>voipdialer</title>' "$tmp/page.html"; check "the page is the panel" "$?"
+tabs_ok=0
+for tab in dial contacts msgs calls setup; do
+    grep -q "id=\"tab-$tab\"" "$tmp/page.html" || tabs_ok=1
+done
+check "the page has all five tabs" "$tabs_ok"
+if grep -q '/tmp/voipdialer-panel' "$tmp/page.html"; then
+    check "the page embeds no config, it asks the dialer" 1
+else
+    check "the page embeds no config, it asks the dialer" 0
+fi
+
+await '"event":"ready"'; check "the ready event reaches the page" "$?"
+await '"registered":true'; check "the state stream reports the registration" "$?"
+
+echo "== call, mute, hangup =="
+post "call 1002" | grep -q '"ok":true'; check "call is accepted" "$?"
+await '"state":"active"'; check "the state stream shows the call connected" "$?"
+grep -q "INVITE answered" "$tmp/server.log"; check "the PBX answered the invite" "$?"
+
+post "mute" > /dev/null
+await '"muted":true'; check "mute is reflected in the state" "$?"
+
+post "hangup" > /dev/null
+await '"state":"idle"'; check "hangup returns to idle" "$?"
+grep -q "BYE" "$tmp/server.log"; check "the dialer sent BYE on hangup" "$?"
+
+echo "== text message =="
+post "sms 1002 hello from the panel" > /dev/null
+await '"event":"message_sent"' 32; check "the queued message is acknowledged" "$?"
+grep -q "MESSAGE received: hello from the panel" "$tmp/server.log"; check "the PBX received the message" "$?"
+
+echo "== settings round trip =="
+post "settings" > /dev/null
+await '"type":"settings"' 32; check "the settings snapshot includes the config" "$?"
+post 'save-settings {"account.display_name":"Panel Two"}' > /dev/null
+await '"event":"settings_applied"' 32; check "saving settings reconnects in place" "$?"
+post "settings" > /dev/null
+await '"account.display_name":"Panel Two"' 32; check "the saved value is read back" "$?"
+
+echo "== closing the panel =="
+drag_child=$(pgrep -P "$panel_pid" | head -1)
+kill -TERM "$panel_pid" 2>/dev/null
+sleep 1
+if kill -0 "$panel_pid" 2>/dev/null; then
+    check "the panel exits on SIGTERM" 1
+else
+    check "the panel exits on SIGTERM" 0
+fi
+if [ -n "${drag_child:-}" ] && kill -0 "$drag_child" 2>/dev/null; then
+    check "the dialer child goes with it" 1
+    kill "$drag_child" 2>/dev/null
+else
+    check "the dialer child goes with it" 0
+fi
+panel_pid=""
+
+echo
+echo "== $pass passed, $fail failed =="
+[ "$fail" -eq 0 ]

@@ -48,12 +48,15 @@ install -d "$prefix"
 install -m 0755 zig-out/bin/voipdialer "$prefix/voipdialer"
 echo "binary   $prefix/voipdialer"
 
-# The panel ships with the binary: `voipdialer gui` runs quickshell against it.
+# The panels ship with the binary: `voipdialer gui` runs quickshell against
+# shell.qml, and `voipdialer panel` serves panel.html in a browser.
 gui_dir="$(dirname "$prefix")/share/voipdialer/gui"
 install -d "$gui_dir"
 sed "s|@BIN@|$prefix/voipdialer|g" gui/shell.qml > "$gui_dir/shell.qml"
 chmod 0644 "$gui_dir/shell.qml"
+install -m 0644 gui/panel.html "$gui_dir/panel.html"
 echo "gui      $gui_dir/shell.qml  (voipdialer gui)"
+echo "panel    $gui_dir/panel.html  (voipdialer panel, any platform)"
 
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/voipdialer"
 config="$config_dir/dialer.toml"

@@ -38,4 +38,5 @@ test {
     _ = @import("cli.zig");
     _ = @import("settings.zig");
     _ = @import("devices.zig");
+    _ = @import("panel.zig");
 }
