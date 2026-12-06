@@ -136,6 +136,18 @@ await '"event":"settings_applied"' 32; check "saving settings reconnects in plac
 post "settings" > /dev/null
 await '"account.display_name":"Panel Two"' 32; check "the saved value is read back" "$?"
 
+echo "== gui without quickshell =="
+env PATH=/nonexistent VOIPDIALER_NO_BROWSER=1 "$bin" --config "$tmp/dialer.toml" gui > "$tmp/gui.log" 2>&1 &
+gui_pid=$!
+for _ in $(seq 1 40); do
+    grep -q "http://127.0.0.1" "$tmp/gui.log" 2>/dev/null && break
+    sleep 0.25
+done
+grep -q "quickshell (qs) is not installed" "$tmp/gui.log"; check "gui falls back to the browser panel without qs" "$?"
+grep -q "panel: http://127.0.0.1" "$tmp/gui.log"; check "the fallback serves the panel" "$?"
+kill -TERM "$gui_pid" 2>/dev/null
+sleep 0.6
+
 echo "== closing the panel =="
 drag_child=$(pgrep -P "$panel_pid" | head -1)
 kill -TERM "$panel_pid" 2>/dev/null

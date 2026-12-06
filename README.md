@@ -393,7 +393,7 @@ confirm the signalling and RTP path.
 zig build test                 # 101 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 39 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect
-bash tests/panel_test.sh       # 20 checks driving the browser panel's HTTP API
+bash tests/panel_test.sh       # 22 checks driving the browser panel's HTTP API
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
 ```
@@ -432,8 +432,9 @@ skips instead of failing. How the tools are obtained is in `NOTES.md`.
 The panel suite (`tests/panel_test.sh`) needs no desktop: it starts the fake PBX
 and `voipdialer panel`, then drives the loopback HTTP API the page uses — the
 served HTML, the poll stream, and the commands behind the buttons (call, mute,
-hangup, sms, settings save) — and checks that SIGTERM takes the dialer child
-with it. The page's JavaScript itself needs a browser and is not covered there.
+hangup, sms, settings save) — checks that `gui` falls back to the panel when
+`qs` is missing, and that SIGTERM takes the dialer child with it. The page's
+JavaScript itself needs a browser and is not covered there.
 
 ## Windows and other targets
 

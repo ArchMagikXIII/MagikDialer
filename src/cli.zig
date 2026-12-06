@@ -1354,6 +1354,14 @@ fn cmdGui(allocator: std.mem.Allocator, cfg: *Config) !u8 {
         }
     }
 
+    // `spawn` does not report a missing executable on every platform - the
+    // exec failure arrives from `wait` - so look for `qs` first: without it
+    // there is nothing to start and the browser panel is the fallback.
+    if (!commandExists(allocator, "qs")) {
+        util.info("quickshell (qs) is not installed - opening the browser panel instead", .{});
+        return panel.run(allocator, cfg);
+    }
+
     util.info("opening the panel from {s}", .{gui_dir});
     child.spawn() catch |e| switch (e) {
         error.FileNotFound => {

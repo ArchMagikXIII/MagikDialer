@@ -16,7 +16,7 @@ zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 101 tests passed"
 bash tests/integration_test.sh  # 39 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
-bash tests/panel_test.sh        # 20 checks, the browser panel's HTTP API
+bash tests/panel_test.sh        # 22 checks, the browser panel's HTTP API
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
@@ -101,13 +101,16 @@ page.
   (partial body, head only, query string), the poll buffer (state kept apart
   from events, only unseen lines, reset when the page fell behind), and GUI
   directory lookup for both files.
-- `bash tests/panel_test.sh` - 20 passed, 0 failed, twice. It starts the fake
+- `bash tests/panel_test.sh` - 22 passed, 0 failed, twice. It starts the fake
   PBX, runs `voipdialer panel`, and drives the HTTP API: page served with all
   five tabs, the `ready` event and the `registered` state, `call 1002` ->
   active -> `mute` -> muted -> `hangup` -> idle (answered INVITE and BYE at the
   PBX), `sms` -> `message_sent` with the MESSAGE received, `settings` ->
-  `save-settings` -> `settings_applied` -> the new value read back, and SIGTERM
-  taking the dialer child with it.
+  `save-settings` -> `settings_applied` -> the new value read back, `gui` with
+  no `qs` on PATH falling back to this panel, and SIGTERM taking the dialer
+  child with it. `spawn` reports a missing executable from `wait`, not
+  `spawn`, so the fallback checks `PATH` for `qs` first - found by running the
+  fallback by hand.
 - The page's JavaScript was checked with `node --check` and driven through
   `handleLine`/`render` against a stub DOM (state, contacts, threads, thread,
   history, settings, every event, tab switching, an outgoing message): the
