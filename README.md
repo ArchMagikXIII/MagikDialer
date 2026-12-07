@@ -529,7 +529,7 @@ confirm the signalling and RTP path.
 
 ```bash
 zig build test                 # 121 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
-bash tests/integration_test.sh # 63 end-to-end checks against a fake UDP SIP server
+bash tests/integration_test.sh # 67 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 47 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
@@ -560,7 +560,12 @@ on hold with a `sendonly` re-INVITE, and hanging up resumes it with
 `sendrecv`). The PBX also echoes `Session-Expires`, so every call in these
 tests runs with a session timer armed. A final case points
 `server.outbound_proxy` at the fake server while `server.host` is unresolvable,
-so registration can only succeed through the proxy route.
+so registration can only succeed through the proxy route. A last case puts a
+stand-in `parec` on `PATH` so the microphone channel carries a tone, then
+asserts that the recording really is stereo with audio on both sides, that the
+transcript read back from `calls.jsonl` is labelled `Me:`/`Peer:` in the order
+the two sides were transcribed, and that the per-channel scratch copies are
+gone afterwards.
 
 The transport suite (`tests/fake_sip_tcp.py`) serves SIP over a plain TCP socket
 and over TLS with a throwaway self-signed certificate. It exercises REGISTER

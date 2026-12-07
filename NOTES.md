@@ -14,7 +14,7 @@ Last updated: 2026-12-07.
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 121 tests passed"
-bash tests/integration_test.sh  # 63 checks, fake UDP SIP server
+bash tests/integration_test.sh  # 67 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 47 checks, the browser panel's HTTP API
@@ -143,10 +143,18 @@ matters.
   30`) is stopped by the `SIGKILL` after the grace. The settings round-trip
   test now covers `ai.transcribe_cmd` through JSON, save and reload.
 - `tests/panel_test.sh` 47/47, `tests/tcp_test.sh` 49/0,
-  `tests/integration_test.sh` 63/0. Two of those checks are new: the suite's
+  `tests/integration_test.sh` 67/0. Two of those checks are new: the suite's
   config now sets `transcribe_cmd` to a `printf`, so the recorded call is
   transcribed at hangup and `calls.jsonl` holds the text, with the "summary
   skipped" line instead of a key error.
+- Four more checks cover the labels through the real binary rather than through
+  a unit test: a stand-in `parec` on `PATH` (a 440 Hz tone at the requested
+  rate) puts audio on the microphone channel while the fake PBX's tone fills
+  the peer channel, the transcriber is a script that answers `*.me.wav` one way
+  and anything else another, and the suite then asserts `channels=2` with a
+  peak above the silence floor in both halves (`9000`/`11900` here), the
+  stored transcript `Me: I will call you back` / `Peer: can you hear me now`,
+  and that `recordings/` holds only the WAV afterwards.
 - Observed by hand against a hand-written `calls.jsonl`: `summarize last` with
   `transcribe_cmd = "sh -c \"printf ' hello from the call ' \""` and no
   `api_key` printed `Transcript: hello from the call` and exited 0, the stored
