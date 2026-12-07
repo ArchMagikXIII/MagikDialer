@@ -120,19 +120,65 @@ A file that is not stereo 16-bit PCM - an old recording, or something else with
 a `.wav` name - returns null and goes through as a single file, which is also
 what the API path did before.
 
-The order is not interleaved in time: each side is transcribed on its own, so
-the join is chronological only per speaker. That is honest about what can be
-recovered without word timestamps, which is the next step if turn-taking
-matters.
+### Why the turns are not interleaved
+
+Two one-sided transcripts joined `Me` then `Peer` are chronological only per
+speaker: someone who spoke second but started first reads as if they answered
+first. The obvious fix is the timestamps `whisper-cli -oj` writes beside each
+file, so this was built - `mergeTurns` sorted both sides' segments by
+`offsets.from` and started a new paragraph at every change of speaker - and
+then measured, which is where it fell apart.
+
+`whisper-cli` 1.9.6 does not report when a side started speaking. A side that
+opens with silence gets a first segment from 0, and a long call gets segments
+that begin at 0 and 30 s because those are the windows, not the words. Measured
+on a 60 s stereo clip with the local side talking at 0-11 s and 40-51 s and the
+peer at 20-31 s, both sides reported `0-30000` and `30000-60000`; `-ml 60`
+moved one boundary to 16.32 s but still started the peer's side at 0, 20 s
+before it said anything. Merging on those offsets would print `Me` and `Peer`
+blocks in an order the call never had - worse than the honest two blocks, since
+a reader believes turn order. The code was removed; what is left is the
+measurement, and the sidecar (when a command writes one) is deleted with the
+scratch copies rather than left in the recordings directory.
+
+The real fix is voice activity detection, not timestamps: split each side at
+the silences, transcribe the chunks, and place each chunk by the time it really
+started. That is a different pipeline (many short model runs, or a VAD pass
+first) and it is not in this build.
+
+Splitting costs one more pass over a call's length of audio per side. Measured
+here with `ggml-base.en` on a 55 s clip repeated from the jfk sample: two runs
+(55 s per side) took 9.9 s against 9.3 s for one run on the mixed file, about
+6% - whisper spends very little time on the silence either side spells out.
+The 5.5 s clip was 2.0 s against 0.94 s, where a second model load dominates.
+
+### Both channels hearing the same thing
+
+A capture device that is a monitor of the sink, or an open speaker with no echo
+cancellation, puts the peer's voice on the microphone channel too, and then
+`Me:` is not the local side, it is both. `audio.copyChannels` already decodes
+every frame, so it also keeps a running Pearson correlation of the two channels
+on one frame in 64 (eight milliseconds at 8 kHz); `ChannelPeaks.mirror` is set
+when it reaches 0.99, which a scaled copy reaches too, as it should. Silence
+has no correlation to report and answers 0, so a one-sided recording is never
+flagged. `transcribeStereo` logs one warning when both sides were audible and
+mirror is set, naming `audio.capture_device` and headphones as the things to
+check, and stores the transcript anyway: a warning the caller can act on beats
+a quiet lie. It is a heuristic - a long stretch of double talk over a speaker
+is the case it misfires on - which is why it is a log line and not a doctor
+failure.
 
 ### Verification
 
 - `zig build`, `zig build check-windows`, `zig fmt --check build.zig src/`.
-- `zig build test --summary all`: 121/121. Five more alongside the four below:
-  a stereo WAV splits back into its two sides with the right peaks, a mono one
-  is not split at all, a stereo call with both sides audible comes back as
-  `Me:`/`Peer:`, a silent side is skipped and leaves no labels, and a recording
-  with nothing above the floor runs no command. Four from the first cut: the
+- `zig build test --summary all`: 124/124. Eight more alongside the four
+  below: a stereo WAV splits back into its two sides with the right peaks, a
+  mono one is not split at all, a stereo call with both sides audible comes
+  back as `Me:`/`Peer:`, a silent side is skipped and leaves no labels, and a
+  recording with nothing above the floor runs no command; identical channels
+  are flagged as a mirror while two tones and silence are not; and a
+  transcriber's `<input>.json` (`-oj`) is deleted with the copy it belongs to.
+  Four from the first cut: the
   command is split
   and quoted and `{wav}`/`{lang}` are substituted; a command without `{wav}`
   gets the path appended; a real `sh` command's stdout becomes the transcript
@@ -187,6 +233,20 @@ matters.
   `Peer: What your country can do for you, ask what you can do for your country.`
   The channel copies were gone afterwards. That is the "a few seconds per call"
   the README quotes, measured rather than guessed.
+- Observed by hand with the same model on an 11 s stereo recording whose two
+  channels hold the same sentence: `summarize last` logged `both sides of
+  /tmp/realmodel/mirror.wav carry the same audio: check audio.capture_device,
+  and use headphones if the speaker is open - 'Me' and 'Peer' may be the same
+  voice` and still stored both blocks. Recordings with a different voice on
+  each side logged no such line, so the warning is not noise on ordinary calls.
+- Checked by hand before building anything on them: `whisper-cli -oj` timestamps
+  on three stereo clips whose speech sits at known times. An 11 s clip with one
+  side speaking from 0 s gave `0-11000` for both sides; a 60 s clip with speech
+  at 0-11, 20-31 and 40-51 s gave `0-30000` and `30000-60000` on both; `-ml 60`
+  split at 16.32 s but still reported the peer's first words (at 20 s) as
+  starting at 0. That is why the interleaving was dropped: see "Why the turns
+  are not interleaved". Two runs against one mixed run on a 55 s clip were
+  9.9 s and 9.3 s.
 
 ### Known gaps
 
@@ -197,12 +257,15 @@ children are not killed with it, so a wrapper script that forks and keeps the
 stdout pipe open hides the timeout until those children exit. Stdout is taken
 as-is, so a tool that prints progress there will have that progress in the
 transcript; `whisper-cli -nt` keeps its logs on stderr. Speaker labels are per
-side, not per turn: the two transcripts are joined `Me` then `Peer` with no
-timestamps, so who spoke first within a call is lost. The local channel is the
-microphone, so an open speaker puts the peer's voice on it too (headphones or
-echo cancellation fix that), and two speaking sides mean two model runs plus
-two scratch copies taking as much disk again while they last. All of this is
-documented in `README.md` rather than left for the user to discover.
+side unless the transcriber writes timed segments: without `-oj` the two
+transcripts are joined `Me` then `Peer` so who spoke first is lost, and with it
+the turns are ordered but their boundaries are the model's. The local channel
+is the microphone, so an open speaker puts the peer's voice on it too
+(headphones or echo cancellation fix that, and the mirror warning names it),
+and two speaking sides mean two model runs - about 6% slower than one mixed
+pass when measured - plus two scratch copies taking as much disk again while
+they last. All of this is documented in `README.md` rather than left for the
+user to discover.
 
 ## Previous increment: contact names, redial, and one pass per inbox listing (complete)
 

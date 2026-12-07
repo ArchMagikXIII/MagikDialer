@@ -260,6 +260,12 @@ pub fn readWavInfoFile(file: std.fs.File) !WavInfo {
 pub const ChannelPeaks = struct {
     left: i32,
     right: i32,
+    /// The two sides hold the same audio, sample for sample up to a gain: the
+    /// capture device is recording what is played (a loopback or monitor
+    /// source), or the speaker is open and the microphone hears the far end.
+    /// Labels made from such a file would name the wrong side, so the caller
+    /// can say so rather than pretend.
+    mirror: bool = false,
 };
 
 /// Copy the left and right channel of a stereo WAV into two mono WAVs, so each
@@ -311,6 +317,48 @@ fn peakOf(peak: i32, sample: i16) i32 {
     return @max(peak, magnitude);
 }
 
+/// Above this Pearson coefficient the two channels are the same waveform. A
+/// scaled copy still scores 1.0, which is right: it is the same voice twice.
+const mirror_threshold: f64 = 0.99;
+
+/// One decimated frame in every `correlation_stride` goes into the sums, so a
+/// long call is judged from a few hundred thousand samples instead of all of
+/// them. Eight milliseconds at 8 kHz is plenty to tell two voices apart.
+const correlation_stride = 64;
+
+/// Running sums for the correlation of the two channels. Cheap enough to keep
+/// while copying, and it answers one question: did both sides record the same
+/// thing?
+const Correlation = struct {
+    n: f64 = 0,
+    sx: f64 = 0,
+    sy: f64 = 0,
+    sxx: f64 = 0,
+    syy: f64 = 0,
+    sxy: f64 = 0,
+
+    fn add(self: *Correlation, x: i16, y: i16) void {
+        const fx: f64 = @floatFromInt(x);
+        const fy: f64 = @floatFromInt(y);
+        self.n += 1;
+        self.sx += fx;
+        self.sy += fy;
+        self.sxx += fx * fx;
+        self.syy += fy * fy;
+        self.sxy += fx * fy;
+    }
+
+    /// 1.0 when one channel is a copy of the other. A side with no signal has
+    /// no correlation to report, so silence answers 0.
+    fn coefficient(self: Correlation) f64 {
+        const vx = self.n * self.sxx - self.sx * self.sx;
+        const vy = self.n * self.syy - self.sy * self.sy;
+        if (vx <= 0 or vy <= 0) return 0;
+        const r = (self.n * self.sxy - self.sx * self.sy) / @sqrt(vx * vy);
+        return @max(-1, @min(1, r));
+    }
+};
+
 fn copyChannels(
     src: std.fs.File,
     info: WavInfo,
@@ -323,6 +371,8 @@ fn copyChannels(
     try src.seekTo(info.data_offset);
 
     var peaks = ChannelPeaks{ .left = 0, .right = 0 };
+    var correlation = Correlation{};
+    var frames_seen: usize = 0;
     var remaining = info.data_len;
     while (remaining >= 4) {
         const want: usize = @intCast(@min(remaining, @as(u64, scratch.len)));
@@ -341,10 +391,13 @@ fn copyChannels(
             std.mem.writeInt(i16, right_pcm[i * 2 ..][0..2], right, .little);
             peaks.left = peakOf(peaks.left, left);
             peaks.right = peakOf(peaks.right, right);
+            if (frames_seen % correlation_stride == 0) correlation.add(left, right);
+            frames_seen += 1;
         }
         try left_w.writePcm(left_pcm[0 .. frames * 2]);
         try right_w.writePcm(right_pcm[0 .. frames * 2]);
     }
+    peaks.mirror = correlation.coefficient() >= mirror_threshold;
     return peaks;
 }
 
@@ -512,4 +565,55 @@ test "a mono recording is not split" {
     defer std.fs.cwd().deleteFile(right_path) catch {};
 
     try std.testing.expect((try splitStereo(std.testing.allocator, path, left_path, right_path)) == null);
+}
+
+/// One sample of a sine, for the stereo tests: a steady tone is enough to tell
+/// "the same audio" from "two different sounds".
+fn toneSample(index: usize, hz: f64, rate: f64) i16 {
+    const angle = 2.0 * std.math.pi * hz * @as(f64, @floatFromInt(index)) / rate;
+    return @intFromFloat(8000.0 * @sin(angle));
+}
+
+fn writeStereoPair(path: []const u8, left_hz: f64, right_hz: f64, frames: usize) !void {
+    var w = try WavWriter.createWithChannels(path, 8000, 2);
+    var frame: [4]u8 = undefined;
+    var i: usize = 0;
+    while (i < frames) : (i += 1) {
+        std.mem.writeInt(i16, frame[0..2], toneSample(i, left_hz, 8000), .little);
+        std.mem.writeInt(i16, frame[2..4], toneSample(i, right_hz, 8000), .little);
+        try w.writePcm(&frame);
+    }
+    w.close();
+}
+
+test "two sides carrying the same audio are flagged as a mirror" {
+    const path = "zig-cache-test-audio-mirror.wav";
+    try writeStereoPair(path, 440, 440, 4000);
+    defer std.fs.cwd().deleteFile(path) catch {};
+    const left_path = "zig-cache-test-audio-mirror-left.wav";
+    const right_path = "zig-cache-test-audio-mirror-right.wav";
+    defer std.fs.cwd().deleteFile(left_path) catch {};
+    defer std.fs.cwd().deleteFile(right_path) catch {};
+
+    const peaks = (try splitStereo(std.testing.allocator, path, left_path, right_path)).?;
+    try std.testing.expect(peaks.mirror);
+}
+
+test "two voices are not a mirror, and silence is not either" {
+    const path = "zig-cache-test-audio-voices.wav";
+    try writeStereoPair(path, 440, 660, 4000);
+    defer std.fs.cwd().deleteFile(path) catch {};
+    const left_path = "zig-cache-test-audio-voices-left.wav";
+    const right_path = "zig-cache-test-audio-voices-right.wav";
+    defer std.fs.cwd().deleteFile(left_path) catch {};
+    defer std.fs.cwd().deleteFile(right_path) catch {};
+
+    const peaks = (try splitStereo(std.testing.allocator, path, left_path, right_path)).?;
+    try std.testing.expect(!peaks.mirror);
+
+    const silent_path = "zig-cache-test-audio-silent.wav";
+    try writeStereoPair(silent_path, 0, 0, 400);
+    defer std.fs.cwd().deleteFile(silent_path) catch {};
+    const quiet = (try splitStereo(std.testing.allocator, silent_path, left_path, right_path)).?;
+    try std.testing.expect(!quiet.mirror);
 }

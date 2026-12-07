@@ -40,6 +40,17 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reading its control channel. It now runs on its own thread (bounded by
   `ai.transcribe_timeout_secs`), and `call`, `gui` and `daemon` wait for it
   only when they exit, so the transcript is still stored first.
+- A recording whose two channels carry the same audio — a monitor or loopback
+  capture device, or an open speaker the microphone also hears — was
+  transcribed and labelled `Me`/`Peer` as if the sides were different voices.
+  The split now also correlates the channels (in `audio.splitStereo`, on one
+  frame in 64), and when both sides were audible and identical the dialer logs
+  `both sides of … carry the same audio: check audio.capture_device …` before
+  storing the transcript.
+- A transcriber that writes timed output beside its input (`whisper-cli -oj`)
+  left a `<copy>.json` next to each of the two scratch copies, and so in the
+  recordings directory after the copies were deleted. The sidecar is now
+  deleted with the copy it belongs to.
 - `voipdialer summarize` required an API key even when a local transcriber was
   configured, and an empty transcript was still sent to the chat endpoint. The
   transcript is now stored and printed on its own, and a silent recording says

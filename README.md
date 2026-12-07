@@ -434,11 +434,21 @@ Me: I will call you back
 Peer: can you hear me now
 ```
 
+The blocks are per side, not per turn: the sides are transcribed one after the
+other, so who spoke first is not recovered. Segment timestamps look like they
+would fix that, but `whisper-cli` starts a side that opens with silence at 0:00
+and reports whole 30 s windows, so joining on them would invent turn changes.
+That is measured and written up in `NOTES.md` rather than promised here.
+
 A side that never rises above the silence floor is skipped, so a call with one
 voice in it gets an unlabelled transcript, and an older mono recording goes
 through in one piece. The mono copies are scratch files next to the recording
-and are deleted as soon as the command has read them. Either way the audio is
-what `whisper-cli` reads:
+and are deleted, with any JSON the transcriber wrote beside them, once the
+commands have run. When both channels carry the same audio - a monitor or
+loopback capture device, or an open speaker the microphone can hear - the
+labels would name the wrong side, so the dialer says so in its log rather than
+leaving the transcript to lie. Either way the audio is what `whisper-cli`
+reads:
 
 ```toml
 [ai]
@@ -708,9 +718,12 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   `ai.transcribe_cmd` is generic in the careless sense (whatever it prints on
   stdout is the transcript). Speaker labels come from the two recording
   channels, not from the model: the sides are transcribed one after the other
-  (two runs per call, joined in the order `Me` then `Peer`, not interleaved),
-  and with an open microphone the peer's voice arrives on the local channel
-  too, so headphones or echo cancellation matter. A local transcription runs
+  and joined as `Me` then `Peer`, with no word or turn timestamps, and with an
+  open microphone the peer's voice arrives on the local channel too, so
+  headphones or echo cancellation matter - the dialer warns when the two
+  channels ended up identical. Two runs mean two passes over a call's length
+  of audio, which on a laptop with `ggml-base.en` was about 6% slower than one
+  pass over the mixed file. A local transcription runs
   on its own thread and is killed after `ai.transcribe_timeout_secs`, but a
   command still running when the process exits (`call` after hangup, `gui` or
   `daemon` on SIGTERM) is waited for, up to that timeout.

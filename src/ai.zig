@@ -80,13 +80,27 @@ pub const Client = struct {
             return null;
         } orelse return null;
         defer {
-            std.fs.cwd().deleteFile(me_path) catch {};
-            std.fs.cwd().deleteFile(peer_path) catch {};
+            // The copies are scratch, and so is anything a transcriber left
+            // beside them: `whisper-cli -oj` writes `<input>.json`.
+            for ([_][]const u8{ me_path, peer_path }) |path| {
+                std.fs.cwd().deleteFile(path) catch {};
+                if (std.fmt.allocPrint(allocator, "{s}.json", .{path})) |json_path| {
+                    std.fs.cwd().deleteFile(json_path) catch {};
+                    allocator.free(json_path);
+                } else |_| {}
+            }
         }
 
         const heard_me = peaks.left > silence_floor;
         const heard_peer = peaks.right > silence_floor;
         if (!heard_me and !heard_peer) return try allocator.dupe(u8, "");
+
+        // Both sides holding the same audio means the labels would lie about
+        // who said what, which is worth a line even though the call goes on.
+        if (peaks.mirror and heard_me and heard_peer) {
+            util.warn("both sides of {s} carry the same audio: check audio.capture_device, " ++
+                "and use headphones if the speaker is open - 'Me' and 'Peer' may be the same voice", .{wav_path});
+        }
 
         const labelled = heard_me and heard_peer;
         var out = std.ArrayList(u8).init(allocator);
@@ -702,4 +716,42 @@ test "a failing transcriber is an error, not an empty transcript" {
 test "malformed responses are rejected" {
     try std.testing.expectError(Error.UnexpectedResponse, extractChatContent(std.testing.allocator, "{\"choices\":[]}"));
     try std.testing.expectError(Error.UnexpectedResponse, extractChatContent(std.testing.allocator, "not json"));
+}
+
+test "a sidecar JSON a transcriber writes is scratch like the copy" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const wav_path = try std.fmt.allocPrint(allocator, "{s}/call.wav", .{dir_path});
+    defer allocator.free(wav_path);
+    try writeTestStereo(wav_path, 3000, 4000, 160);
+
+    // `whisper-cli -oj` writes `<input>.json` next to the file it transcribed.
+    try tmp.dir.writeFile(.{ .sub_path = "t.sh", .data = 
+        \\printf 'a thing was said'
+        \\printf '{}' > "$1.json"
+        \\
+    });
+
+    var cfg = config.Config{
+        .allocator = allocator,
+        .table = @import("toml.zig").Table.init(allocator),
+        .path = try allocator.dupe(u8, "test"),
+    };
+    defer cfg.deinit();
+    cfg.ai.enabled = true;
+    cfg.ai.transcribe_cmd = try std.fmt.allocPrint(allocator, "sh {s}/t.sh", .{dir_path});
+    defer allocator.free(cfg.ai.transcribe_cmd);
+
+    var client = Client.init(allocator, &cfg);
+    const text = try client.transcribeWav(wav_path);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("Me: a thing was said\n\nPeer: a thing was said", text);
+
+    // Neither the copy nor the JSON it came with outlives the run.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access("call.wav.me.wav", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access("call.wav.me.wav.json", .{}));
 }
