@@ -92,6 +92,8 @@
   .bubble.pending { opacity: .55; }
   .bubble .at { display: block; color: var(--sub); font-size: 11px; margin-top: 2px; }
   .summary { background: var(--inset); border-left: 3px solid var(--yellow); padding: 8px 10px; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
+  .transcript { background: var(--inset); border-left: 3px solid var(--accent); padding: 8px 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 0; }
+  .list li button.tail { margin-left: auto; padding: 1px 6px; font-size: 11px; color: var(--sub); }
   .form { display: flex; flex-direction: column; gap: 6px; }
   .form h3 { margin: 12px 0 2px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--sub); }
   .fieldrow { display: flex; align-items: center; gap: 8px; }
@@ -198,6 +200,13 @@
         <button id="refreshcalls">refresh</button>
       </div>
       <ul class="list" id="calllist"></ul>
+      <div id="calltext-wrap" class="hidden">
+        <div class="row">
+          <span class="muted grow" id="calltext-peer"></span>
+          <button id="calltext-close" class="ghost">close</button>
+        </div>
+        <pre class="transcript" id="calltext"></pre>
+      </div>
     </section>
 
     <section id="tab-setup" class="hidden">
@@ -281,6 +290,7 @@ const S = {
   muted: false, held: false, recording: false, unread: 0,
   incoming: false, caller: "", notice: "", account: "", domain: "",
   tab: "dial", search: "", contacts: [], threads: [], history: [],
+  callId: "", callText: "",
   openPeer: "", threadItems: [], composing: false, pending: [],
   settingsValues: {}, settingsLoaded: false, configPath: "",
   captureDevices: [], playbackDevices: [], settingsGeneration: -1,
@@ -461,7 +471,27 @@ function renderCalls() {
       '<span class="tail">' + esc(c.status || "") +
       (c.duration ? " · " + esc(fmtDuration(c.duration)) : "") + "</span>" +
       '<span class="tail">' + esc(fmtTime(c.at)) + "</span>" +
+      '<button class="ghost tail" data-read="' + esc(c.id || "") + '" ' +
+        'title="show the transcript stored for this call">text</button>' +
     "</li>").join(""));
+  renderCallText();
+}
+
+// The transcript under the list. The dialer answers with the text it already
+// stored at hangup, so nothing is transcribed again to read it.
+function renderCallText() {
+  const open = S.callId.length > 0;
+  $("#calltext-wrap").classList.toggle("hidden", !open);
+  if (!open) return;
+  const row = S.history.find((c) => String(c.id || "") === S.callId);
+  $("#calltext-peer").textContent = row ? row.peer : S.callId;
+  $("#calltext").textContent = S.callText;
+}
+
+function closeCallText() {
+  S.callId = "";
+  S.callText = "";
+  renderCallText();
 }
 
 function settingValue(key) {
@@ -593,6 +623,16 @@ function handleLine(msg) {
   }
   if (msg.type === "history") {
     S.history = msg.items || [];
+    return;
+  }
+  if (msg.type === "transcript") {
+    // Only the row that asked; a stale reply for another call is dropped.
+    if (String(msg.id || "") !== S.callId) return;
+    const text = msg.text === null || msg.text === undefined ? "" : String(msg.text);
+    S.callText = text.length > 0 ? text
+      : "no transcript stored for this call - a recording is transcribed at " +
+        "hangup when ai.transcribe_cmd (or a key) is configured";
+    renderCallText();
     return;
   }
   if (msg.type === "probe") {
@@ -879,11 +919,27 @@ function wire() {
 
   $("#refreshcalls").addEventListener("click", () => send("history"));
   $("#calllist").addEventListener("click", (event) => {
+    // The transcript button reads the stored text; the rest of the row still
+    // puts the number in the dialer, which is what it did before.
+    const read = event.target.closest("button[data-read]");
+    if (read) {
+      const id = read.dataset.read || "";
+      if (S.callId === id) {
+        closeCallText();
+        return;
+      }
+      S.callId = id;
+      S.callText = "loading…";
+      renderCallText();
+      send("transcript " + id);
+      return;
+    }
     const row = event.target.closest("li[data-peer]");
     if (!row) return;
     $("#number").value = row.dataset.peer;
     switchTab("dial");
   });
+  $("#calltext-close").addEventListener("click", closeCallText);
 
   $("#rescan").addEventListener("click", () => {
     notice("asking the dialer for the devices again…");
