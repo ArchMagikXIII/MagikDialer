@@ -2005,13 +2005,18 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
     var ep_live = true;
     defer if (ep_live) ep.deinit();
 
-    if (cfg.server.register) _ = ep.register() catch false;
-
     const reader = try LineReader.start(allocator);
     defer reader.stop();
 
     const out = std.io.getStdOut().writer();
     try ipcEvent2(out, "ready", "account", cfg.localNumber(), "domain", cfg.sipDomain());
+
+    // Registering waits on the server, and the wait used to come before `ready`:
+    // a server that never answered kept the panel blank for the whole 8 s
+    // timeout, with the messages and calls already in the store unreadable
+    // behind it. The attempt now runs on the first pass that finds nothing
+    // queued, so the panel paints and its opening commands are answered first.
+    var register_pending = cfg.server.register;
 
     // Only state changes are written, so the GUI repaints instead of polling.
     var last_state: []u8 = try allocator.dupe(u8, "");
@@ -2105,15 +2110,19 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
             try out.writeByte('\n');
         }
 
-        // EOF ends the loop only once the queue is empty: `ipc` registers
-        // before it starts reading, so `printf 'history\ntranscript last\n' |
-        // voipdialer ipc` puts both commands in the pipe and closes it long
-        // before the first one runs - checking `isClosed` at the top of the
-        // loop threw the rest away.
-        const line = reader.next(50) orelse {
+        const queued = reader.next(50);
+        if (queued == null) {
+            // EOF ends the loop only once the queue is empty: a piped script
+            // is already at EOF when the first command runs, and checking
+            // `isClosed` at the top of the loop threw the rest away.
             if (reader.isClosed()) break;
+            if (register_pending) {
+                register_pending = false;
+                _ = ep.register() catch false;
+            }
             continue;
-        };
+        }
+        const line = queued.?;
         defer allocator.free(line);
 
         var words = std.mem.tokenizeAny(u8, line, " \t");
