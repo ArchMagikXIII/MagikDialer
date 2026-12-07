@@ -432,13 +432,18 @@ the transcript says who spoke:
 Me: I will call you back
 
 Peer: can you hear me now
+
+Talk time: Me 12s, Peer 9s
 ```
 
-The blocks are per side, not per turn: the sides are transcribed one after the
-other, so who spoke first is not recovered. Segment timestamps look like they
-would fix that, but `whisper-cli` starts a side that opens with silence at 0:00
-and reports whole 30 s windows, so joining on them would invent turn changes.
-That is measured and written up in `NOTES.md` rather than promised here.
+The blocks are per side, not per turn: each side is transcribed in one piece,
+so turns within a side are not separated. The side that clearly spoke first is
+printed first (the far end on an answered call, the local side when you dial),
+and the closing line says how long each side held speech, which a summary can
+weigh along with the words. Segment timestamps look like they would give real
+turns, but `whisper-cli` starts a side that opens with silence at 0:00 and
+reports whole 30 s windows, so joining on them would invent turn changes. That
+is measured and written up in `NOTES.md` rather than promised here.
 
 A side that never rises above the silence floor is skipped, so a call with one
 voice in it gets an unlabelled transcript, and an older mono recording goes
@@ -484,6 +489,12 @@ recorded — there is just no local microphone or speaker.
 Run `voipdialer audio-test` to check the whole local path before blaming the
 network: it records a few seconds, prints RMS/peak (and warns when the input is
 clipping), then plays a 440 Hz tone on the speaker.
+
+`voipdialer doctor` lists the capture and playback devices it will use and
+flags a capture device whose name ends in `.monitor`. Those PulseAudio and
+PipeWire sources record what the machine plays, not the microphone, so a call
+recorded through one has the far end on both channels and every line of the
+transcript says `Me`.
 
 ### Codecs
 
@@ -538,8 +549,8 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 121 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
-bash tests/integration_test.sh # 67 end-to-end checks against a fake UDP SIP server
+zig build test                 # 128 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+bash tests/integration_test.sh # 68 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 47 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
@@ -573,9 +584,8 @@ tests runs with a session timer armed. A final case points
 so registration can only succeed through the proxy route. A last case puts a
 stand-in `parec` on `PATH` so the microphone channel carries a tone, then
 asserts that the recording really is stereo with audio on both sides, that the
-transcript read back from `calls.jsonl` is labelled `Me:`/`Peer:` in the order
-the two sides were transcribed, and that the per-channel scratch copies are
-gone afterwards.
+transcript read back from `calls.jsonl` is labelled `Me:`/`Peer:`, and that the
+per-channel scratch copies are gone afterwards.
 
 The transport suite (`tests/fake_sip_tcp.py`) serves SIP over a plain TCP socket
 and over TLS with a throwaway self-signed certificate. It exercises REGISTER
@@ -718,8 +728,10 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   `ai.transcribe_cmd` is generic in the careless sense (whatever it prints on
   stdout is the transcript). Speaker labels come from the two recording
   channels, not from the model: the sides are transcribed one after the other
-  and joined as `Me` then `Peer`, with no word or turn timestamps, and with an
-  open microphone the peer's voice arrives on the local channel too, so
+  and joined as one block per side, the one that spoke first leading, with no
+  word timestamps. Talk time comes from 20 ms blocks above the speech floor, so
+  it is time spent talking rather than words, and it is rounded to the second.
+  With an open microphone the peer's voice arrives on the local channel too, so
   headphones or echo cancellation matter - the dialer warns when the two
   channels ended up identical. Two runs mean two passes over a call's length
   of audio, which on a laptop with `ggml-base.en` was about 6% slower than one

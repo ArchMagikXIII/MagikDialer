@@ -20,6 +20,15 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `voipdialer redial`, and `redial` / `r` in the interactive shell: call the
   peer of the most recent call record, incoming or missed included, the way a
   desk phone's redial key works. With no history it says so and exits 1.
+- Call transcripts close with `Talk time: Me 12s, Peer 9s`, measured from the
+  20 ms blocks above the speech floor on each channel, so a summary can weigh
+  who dominated the call; the side that clearly spoke first is printed first
+  (the far end on an answered call). A one-sided call keeps its short
+  unlabelled text.
+- `doctor` prints the capture and playback devices in an `audio` section and
+  flags a `capture_device` that is a `.monitor` source, since those record what
+  the machine plays rather than the microphone and make every transcript say
+  `Me`.
 - `packaging/.SRCINFO`, generated from `packaging/PKGBUILD` with
   `makepkg --printsrcinfo`, so publishing `voipdialer-bin` to the AUR is a copy
   of two files.
