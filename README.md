@@ -465,7 +465,11 @@ Talk time: Me 12s, Peer 9s
 
 `voipdialer calls` repeats those numbers under the call (`talk time: Me 12s,
 Peer 9s`), read back from the stored transcript rather than kept a second time
-in the call record. `voipdialer transcript <id|last>` prints the whole stored
+in the call record, and prints `turns: 3` for a labelled transcript: the number
+of turns it was cut into, which is also the number of transcriber runs behind
+it (one per utterance with `ai.split_turns`, one per side without it).
+`voipdialer summarize` logs how many turns it transcribed for the same reason
+when it has to run the model again. `voipdialer transcript <id|last>` prints the whole stored
 text, and the Calls tab of both panels does the same: the id in the listing is
 what it asks for. Neither runs a model, so a transcript can be read on a
 machine with no transcriber installed. `voipdialer calls <words>` searches that

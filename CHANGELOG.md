@@ -56,7 +56,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   panels draw it under the row.
 - `voipdialer calls` prints `talk time: Me 12s, Peer 9s` under a call once it
   has a transcript, read back from the stored text rather than kept a second
-  time in the call record.
+  time in the call record, and `turns: N` under a labelled one: the number of
+  turns the transcript was cut into, which is the number of transcriber runs
+  it cost (one per utterance with `ai.split_turns`, one per side without it).
+  `voipdialer summarize` logs the same count after transcribing.
 - The GUI call list (`gui/shell.qml` and `gui/panel.html`) shows that talk
   time under each call that has a transcript, from the same `talk` field the
   `history` snapshot now carries.

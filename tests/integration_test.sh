@@ -680,6 +680,9 @@ leftovers=$(ls "$tmp12"/data/recordings | wc -l)
 "$bin" --config "$tmp12/dialer.toml" calls --limit 1 > "$tmp12/calls.log" 2>&1
 grep -q "talk time: Me " "$tmp12/calls.log"
 check "the call listing shows who spoke for how long" "$?"
+# Two labelled blocks are two turns, and two transcriber runs.
+grep -q "turns: 2" "$tmp12/calls.log"
+check "the call listing says how many turns the transcript has" "$?"
 
 # The same read-back on a labelled transcript: both blocks and the closing
 # talk-time line, straight out of calls.jsonl.
@@ -714,6 +717,11 @@ grep -q 'Me: turn ' "$turns_calls" 2>/dev/null && grep -q 'Peer: turn ' "$turns_
 check "each side's utterance is labelled from its turn file" "$?"
 leftover_turns=$(ls /tmp/voipdialer-e2e-turns/data/recordings/*.turn.*.wav 2>/dev/null | wc -l)
 [ "${leftover_turns:-0}" -eq 0 ]; check "the turn WAVs are scratch, not recordings" "$?"
+# Transcribing again says how many runs it took, which is the cost of the
+# setting: the two stand-in sources are one turn each.
+PATH="$tmp12/bin:$PATH" "$bin" --config "$tmp12/turns.toml" summarize last > "$tmp12/turns_sum.log" 2>&1
+grep -q "transcribed 2 turns" "$tmp12/turns_sum.log"
+check "summarize says how many turns it transcribed" "$?"
 
 # `doctor --capture` records one second from the configured source. The same
 # stand-in `parec` answers, so the check has to see a level, not silence.

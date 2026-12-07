@@ -1586,6 +1586,11 @@ fn cmdCalls(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []c
         if (ai.transcriptTalkTime(rec.transcript)) |talk| {
             std.debug.print("        talk time: {s}\n", .{talk});
         }
+        // How many times the transcriber ran for this call: one per utterance
+        // with `ai.split_turns`, one per side without it.
+        if (ai.transcriptTurns(rec.transcript)) |turns| {
+            std.debug.print("        turns: {d}\n", .{turns});
+        }
         // What matched, unless it is the line above anyway: a transcript line
         // is the useful one, since the summary's first line is already shown.
         if (query.items.len > 0) {
@@ -1673,6 +1678,9 @@ fn cmdSummarize(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args:
         util.info("no speech detected in {s}", .{call.recording});
         return 0;
     }
+    // The turns are also the transcriber runs, which is what a split
+    // transcript costs more of.
+    if (ai.transcriptTurns(transcript)) |turns| util.info("transcribed {d} turns", .{turns});
 
     // A local transcriber needs no key, so a transcript on its own is a
     // complete result here: only the summary needs the chat endpoint.
