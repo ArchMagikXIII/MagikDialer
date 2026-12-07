@@ -193,6 +193,29 @@ check "inbox lists messages" "$?"
 grep -q "hello from server" "$tmp/inbox.log"; check "inbound message stored" "$?"
 grep -q "hello from the dialer" "$tmp/inbox.log"; check "outbound message stored" "$?"
 
+# The inbox search reads the message text, which is the part of a conversation
+# no peer list or summary shows, and needs every word to be there.
+echo "== searching the inbox =="
+"$bin" --config "$tmp/dialer.toml" inbox --find server > "$tmp/inbox_find.log" 2>&1
+check "inbox --find exits 0" "$?"
+grep -q "1 of 3 messages match 'server'" "$tmp/inbox_find.log"
+check "it says how many messages match" "$?"
+grep -q "hello from server" "$tmp/inbox_find.log"; check "the matching message is printed" "$?"
+if grep -q "hello from the dialer" "$tmp/inbox_find.log"; then
+    check "messages without the word are left out" 1
+else
+    check "messages without the word are left out" 0
+fi
+"$bin" --config "$tmp/dialer.toml" inbox --find nosuchword > "$tmp/inbox_none.log" 2>&1
+[ "$?" -eq 0 ] && grep -q "No messages match 'nosuchword' (3 stored)" "$tmp/inbox_none.log"
+check "a word no message holds says so and still exits 0" "$?"
+(printf 'threads server\nthreads nosuchword\nquit\n') |
+    "$bin" --config "$tmp/dialer.toml" ipc > "$tmp/inbox_ipc.log" 2>/dev/null
+grep -q '"peer":"1002","unread":0,"count":1,"last":"hello from server"' "$tmp/inbox_ipc.log"
+check "ipc threads <words> filters the inbox the same way" "$?"
+grep -q '"items":\[\]' "$tmp/inbox_ipc.log"
+check "and an unmatched word comes back empty" "$?"
+
 echo "== call history =="
 "$bin" --config "$tmp/dialer.toml" calls > "$tmp/calls.log" 2>&1
 check "calls lists history" "$?"

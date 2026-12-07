@@ -172,6 +172,9 @@
     <section id="tab-msgs" class="hidden">
       <div id="msgs-index">
         <div class="row">
+          <input id="threadfind" class="grow" placeholder="find conversations - words that were written">
+        </div>
+        <div class="row">
           <button id="newmsg" class="grow">+ new message</button>
           <input id="newpeer" class="hidden grow" placeholder="number or contact name">
           <button id="newopen" class="hidden">open</button>
@@ -290,7 +293,7 @@ const S = {
   muted: false, held: false, recording: false, unread: 0,
   incoming: false, caller: "", notice: "", account: "", domain: "",
   tab: "dial", search: "", contacts: [], threads: [], history: [],
-  historyQuery: "",
+  historyQuery: "", threadQuery: "",
   callId: "", callText: "",
   openPeer: "", threadItems: [], composing: false, pending: [],
   settingsValues: {}, settingsLoaded: false, configPath: "",
@@ -346,9 +349,16 @@ function historyCommand() {
   return words.length > 0 ? "history 20 " + words : "history";
 }
 
+// Same for the inbox: the page does not hold the messages, so the words go to
+// the dialer and only the conversations with a matching message come back.
+function threadsCommand() {
+  const words = S.threadQuery.trim();
+  return words.length > 0 ? "threads " + words : "threads";
+}
+
 function refresh() {
   send("contacts");
-  send("threads");
+  send(threadsCommand());
   send(historyCommand());
 }
 
@@ -432,6 +442,10 @@ function renderContacts() {
 }
 
 function renderThreads() {
+  if (S.threads.length === 0 && S.threadQuery.trim().length > 0) {
+    setHTML("#threadlist", '<li class="muted">no conversations match</li>');
+    return;
+  }
   setHTML("#threadlist", S.threads.map((t) =>
     '<li data-peer="' + esc(t.peer) + '">' +
       '<span class="name">' + esc(t.peer) + "</span>" +
@@ -800,7 +814,7 @@ function switchTab(tab) {
   }
   if (tab === "setup") send("settings");
   else if (tab !== "dial") refresh();
-  if (tab === "msgs" && S.openPeer.length === 0) send("threads");
+  if (tab === "msgs" && S.openPeer.length === 0) send(threadsCommand());
   render();
 }
 
@@ -886,6 +900,18 @@ function wire() {
     const row = event.target.closest("li[data-peer]");
     if (row) openThread(row.dataset.peer);
   });
+  // One command per pause in typing, as in the calls tab.
+  let threadTimer = 0;
+  $("#threadfind").addEventListener("input", (event) => {
+    S.threadQuery = event.target.value;
+    clearTimeout(threadTimer);
+    threadTimer = setTimeout(() => send(threadsCommand()), 180);
+  });
+  $("#threadfind").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    clearTimeout(threadTimer);
+    send(threadsCommand());
+  });
   $("#newmsg").addEventListener("click", () => {
     S.composing = !S.composing;
     $("#newpeer").classList.toggle("hidden", !S.composing);
@@ -912,7 +938,7 @@ function wire() {
     S.pending = [];
     S.summaryText = "";
     dropRendered("#bubbles");
-    send("threads");
+    send(threadsCommand());
     render();
   });
   $("#threadcall").addEventListener("click", () => {

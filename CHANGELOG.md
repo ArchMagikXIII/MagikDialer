@@ -33,6 +33,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   leaves a call with no microphone, and `doctor --capture` records one second
   from the configured source and reports its level (rms/peak, no audio, a
   silent second, or clipping). Plain `doctor` still never opens the microphone.
+- `voipdialer inbox --find <words>` searches the message text: it prints the
+  messages holding every word, newest first, above `N of M messages match
+  '<words>'`, and leaves unread counts alone. `ipc` takes the same words on
+  `threads`, which both panels send from a find box above the conversation
+  list; a filtered row then shows the message that matched rather than the
+  thread's newest line.
 - `voipdialer calls <words>` searches the history: every word has to appear in
   the peer, the status, the summary or the stored transcript, and the listing
   says `N of M calls match '<words>'` before the table. Both panels put a find
