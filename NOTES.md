@@ -13,7 +13,7 @@ Last updated: 2026-12-07.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 114 tests passed"
+zig test src/main.zig -lc       # same tests, prints "All 116 tests passed"
 bash tests/integration_test.sh  # 63 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
@@ -73,15 +73,42 @@ stores and prints the transcript and exits 0 with `No summary: ai.api_key is
 empty.` `config.problems` and the doctor's AI section likewise stopped calling
 the missing key a failure when a local command is set.
 
+### Off the call thread, with a deadline
+
+The first cut ran the command inside `endCall`, so `whisper-cli` on a long call
+stopped the whole dialer for as long as it took to transcribe: the daemon
+stopped answering and a `shell` ignored its next command until it returned. The work
+now runs in `AiJob`, on its own thread, exactly the way the CLI already runs a
+contacts download or a thread summary ("a slow HTTP server or model never
+stalls the control channel"). The job owns copies of the recording path, the
+record id and the peer, plus pointers to the config and the store - both of
+which outlive the endpoint - and writes through the store's lock, so nothing
+it touches is freed by `endCall`. `Endpoint.ai_pending` is incremented before
+the thread starts and decremented by the job when it is done; `deinit` waits
+for it to reach zero, which is what keeps a one-shot `voipdialer call` from
+exiting before the transcript is stored.
+
+`Child.run` has no deadline, so a transcriber that never exits held the
+endpoint forever. `ai.transcribe_timeout_secs` (default 900, `0` waits
+forever) bounds it: `runCommand` reads the pipes on the calling thread while a
+one-thread watchdog waits on a condition variable for the deadline, then sends
+`SIGTERM` and, after a one-second grace, `SIGKILL`. The watchdog never reaps:
+the owner joins it before `child.wait()`, so a signal cannot land on a reused
+pid, and the pipes still reach EOF from the child's death, which is what ends
+the read. The timeout is the reason the wait in `deinit` is bounded too.
+
 ### Verification
 
 - `zig build`, `zig build check-windows`, `zig fmt --check build.zig src/`.
-- `zig build test --summary all`: 114/114. Four new tests: the command is split
+- `zig build test --summary all`: 116/116. Four new tests: the command is split
   and quoted and `{wav}`/`{lang}` are substituted; a command without `{wav}`
   gets the path appended; a real `sh` command's stdout becomes the transcript
   (trimmed, and `available()` false without a key); a failing or missing
-  command is `TranscribeFailed` rather than an empty transcript. The settings
-  round-trip test now covers `ai.transcribe_cmd` through JSON, save and reload.
+  command is `TranscribeFailed` rather than an empty transcript. The deadline
+  has two more: `exec sleep 30` with a one-second limit comes back with
+  `timed_out`, and a shell that ignores `SIGTERM` (`trap '' TERM; exec sleep
+  30`) is stopped by the `SIGKILL` after the grace. The settings round-trip
+  test now covers `ai.transcribe_cmd` through JSON, save and reload.
 - `tests/panel_test.sh` 47/47, `tests/tcp_test.sh` 49/0,
   `tests/integration_test.sh` 63/0. Two of those checks are new: the suite's
   config now sets `transcribe_cmd` to a `printf`, so the recorded call is
@@ -93,16 +120,28 @@ the missing key a failure when a local command is set.
   record gained `"transcript":"hello from the call"`, and `doctor` showed
   `[ok] local transcription: ...` next to `[ ] no ai.api_key - transcripts are
   stored, summaries are skipped`.
+- Observed by hand with a transcriber that sleeps eight seconds, against the
+  fake server in `daemon` mode: `daemon: the call is over after 4s` and
+  `transcribing call audio...` are logged in the same second (the loop kept
+  going), `SIGTERM` at seven seconds logged `daemon: stopped` and then
+  `waiting for call transcription to finish...`, the transcript was stored
+  seven seconds later, and the daemon exited 0 with
+  `"transcript":"slow but saved"` in `calls.jsonl`. With
+  `transcribe_cmd = "sh -c \"exec sleep 60\""` and
+  `transcribe_timeout_secs = 2`, `summarize last` exited 1 after two seconds
+  with `transcriber 'sh' was stopped after 2s (ai.transcribe_timeout_secs)`.
 
 ### Known gaps
 
-The command runs synchronously inside `endCall`, as the HTTP transcription
-already did, so a slow model delays the end of the call handling rather than
-running after it, and there is no timeout: a transcriber that hangs holds the
-endpoint thread. Stdout is taken as-is, so a tool that prints progress there
-will have that progress in the transcript; `whisper-cli -nt` keeps its logs on
-stderr. The recording is one mixed channel, so no
-speaker labels are possible without splitting the two directions first. All of
+Transcription is serialised with nothing but the store's lock, so a call that
+ends while an earlier transcription is still running starts a second command;
+both are bounded by the timeout but they compete for the CPU. A command's own
+children are not killed with it, so a wrapper script that forks and keeps the
+stdout pipe open hides the timeout until those children exit. Stdout is taken
+as-is, so a tool that prints progress there will have that progress in the
+transcript; `whisper-cli -nt` keeps its logs on stderr. The recording is one
+mixed channel, so no speaker labels are possible without splitting the two
+directions first. All of
 this is documented in `README.md` rather than left for the user to discover.
 
 ## Previous increment: contact names, redial, and one pass per inbox listing (complete)

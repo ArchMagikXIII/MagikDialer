@@ -297,6 +297,8 @@ fn cmdInit(allocator: std.mem.Allocator, config_path: ?[]const u8, args: []const
         \\# Local transcriber run instead of the API, e.g.
         \\# "whisper-cli -m ggml-base.bin -f {{wav}} -l {{lang}}". Empty = use the API.
         \\transcribe_cmd = ""
+        \\# Seconds a local transcriber may run before it is stopped (0 = forever).
+        \\transcribe_timeout_secs = 900
         \\language = "en"
         \\max_tokens = 400
         \\auto_summarize = true
@@ -577,6 +579,11 @@ fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []
         report.missing("disabled (set ai.enabled = true to summarize calls)", .{});
     } else if (cfg.ai.transcribe_cmd.len > 0) {
         report.ok("local transcription: {s}", .{cfg.ai.transcribe_cmd});
+        if (cfg.ai.transcribe_timeout_secs > 0) {
+            report.ok("transcriber timeout: {d}s", .{cfg.ai.transcribe_timeout_secs});
+        } else {
+            report.missing("no transcriber timeout (a wedged command is never stopped)", .{});
+        }
         if (cfg.ai.api_key.len == 0) {
             report.missing("no ai.api_key - transcripts are stored, summaries are skipped", .{});
         } else {

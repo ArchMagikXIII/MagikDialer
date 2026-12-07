@@ -404,6 +404,7 @@ api_key = "sk-..."
 model = "gpt-4o-mini"          # chat model
 transcribe_model = "whisper-1" # speech-to-text model
 transcribe_cmd = ""            # local transcriber instead (see below)
+transcribe_timeout_secs = 900  # stop a local transcriber after this long
 ```
 
 Each call is recorded to `storage.dir/recordings/*.wav`; when the call ends the
@@ -417,8 +418,11 @@ The `base_url` must serve both endpoints. If you only have a chat provider, leav
 
 To keep the audio on this machine, set `transcribe_cmd` instead. The command is
 run with `{wav}` replaced by the recording path and `{lang}` by `ai.language`
-(no `{wav}` appends the path), and its stdout becomes the transcript. Recordings
-are already 16 kHz mono 16-bit WAV, which is what `whisper-cli` reads:
+(no `{wav}` appends the path), and its stdout becomes the transcript. It runs on
+its own thread, so the dialer keeps answering calls while a model works, and a
+command still running after `ai.transcribe_timeout_secs` (default 900, `0`
+waits forever) is sent `SIGTERM` and then `SIGKILL`. Recordings are already
+16 kHz mono 16-bit WAV, which is what `whisper-cli` reads:
 
 ```toml
 [ai]
@@ -508,7 +512,7 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 114 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+zig build test                 # 116 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 63 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 47 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
@@ -681,8 +685,11 @@ RTP sockets and threads for capture, playback, recording, and optional video.
 - Video is H.264 only and experimental; received video needs `ffplay`.
 - Summaries still need an external chat API; only transcription can be local.
   `ai.transcribe_cmd` is generic in the careless sense (whatever it prints on
-  stdout is the transcript), runs synchronously at hangup with no timeout, and
-  reads the single mixed recording, so a transcript has no speaker labels.
+  stdout is the transcript) and reads the single mixed recording, so a
+  transcript has no speaker labels. A local transcription runs on its own
+  thread and is killed after `ai.transcribe_timeout_secs`, but a command still
+  running when the process exits (`call` after hangup, `gui` or `daemon` on
+  SIGTERM) is waited for, up to that timeout.
 - Windows: the console binary cross-compiles and has a WASAPI audio backend
   plus the `%APPDATA%` config fallback, but none of it has run on real
   Windows; it always uses the default audio devices, and the GUI there is the

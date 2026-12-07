@@ -14,6 +14,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the call's transcript. No API key and no upload are involved, so
   `whisper-cli -m ggml-base.en.bin -f {wav} -l {lang}` is enough for
   transcripts; summaries still need the OpenAI-compatible endpoint.
+- `ai.transcribe_timeout_secs` (default 900, `0` waits forever): a local
+  transcriber that runs longer is sent `SIGTERM`, then `SIGKILL` a second
+  later, and the call keeps no transcript. `doctor` shows the limit.
 - `voipdialer redial`, and `redial` / `r` in the interactive shell: call the
   peer of the most recent call record, incoming or missed included, the way a
   desk phone's redial key works. With no history it says so and exits 1.
@@ -23,6 +26,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A local transcription ran inside `endCall`, so a model that took minutes
+  froze the dialer for that long: the `daemon` declined callers and stopped
+  reading its control channel. It now runs on its own thread (bounded by
+  `ai.transcribe_timeout_secs`), and `call`, `gui` and `daemon` wait for it
+  only when they exit, so the transcript is still stored first.
 - `voipdialer summarize` required an API key even when a local transcriber was
   configured, and an empty transcript was still sent to the chat endpoint. The
   transcript is now stored and printed on its own, and a silent recording says

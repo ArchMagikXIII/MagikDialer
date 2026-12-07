@@ -16,22 +16,22 @@ pub const Config = config.Config;
 
 /// Every editable setting, in the order the panel lists them.
 pub const keys = [_][]const u8{
-    "server.host",           "server.port",            "server.transport",
-    "server.register",       "server.tls_verify",      "server.outbound_proxy",
-    "server.local_ip",       "server.local_port",      "server.expiry",
-    "server.keepalive_secs", "account.username",       "account.auth_id",
-    "account.password",      "account.display_name",   "account.number",
-    "audio.enabled",         "audio.capture",          "audio.playback",
-    "audio.codec",           "audio.capture_device",   "audio.playback_device",
-    "audio.record",          "audio.srtp",             "video.enabled",
-    "video.source",          "video.device",           "video.width",
-    "video.height",          "video.fps",              "video.display",
-    "ai.enabled",            "ai.base_url",            "ai.api_key",
-    "ai.model",              "ai.transcribe_model",    "ai.transcribe_cmd",
-    "ai.language",           "ai.max_tokens",          "ai.auto_summarize",
-    "dial.auto_answer",      "dial.ring_timeout_secs", "dial.strip_prefix",
-    "dial.dial_prefix",      "contacts.url",           "contacts.tls_verify",
-    "storage.dir",
+    "server.host",                "server.port",          "server.transport",
+    "server.register",            "server.tls_verify",    "server.outbound_proxy",
+    "server.local_ip",            "server.local_port",    "server.expiry",
+    "server.keepalive_secs",      "account.username",     "account.auth_id",
+    "account.password",           "account.display_name", "account.number",
+    "audio.enabled",              "audio.capture",        "audio.playback",
+    "audio.codec",                "audio.capture_device", "audio.playback_device",
+    "audio.record",               "audio.srtp",           "video.enabled",
+    "video.source",               "video.device",         "video.width",
+    "video.height",               "video.fps",            "video.display",
+    "ai.enabled",                 "ai.base_url",          "ai.api_key",
+    "ai.model",                   "ai.transcribe_model",  "ai.transcribe_cmd",
+    "ai.transcribe_timeout_secs", "ai.language",          "ai.max_tokens",
+    "ai.auto_summarize",          "dial.auto_answer",     "dial.ring_timeout_secs",
+    "dial.strip_prefix",          "dial.dial_prefix",     "contacts.url",
+    "contacts.tls_verify",        "storage.dir",
 };
 
 /// The config as one JSON object, no surrounding envelope.
@@ -77,6 +77,7 @@ pub fn toJson(allocator: std.mem.Allocator, cfg: *const Config) ![]u8 {
     try out.str("ai.model", cfg.ai.model);
     try out.str("ai.transcribe_model", cfg.ai.transcribe_model);
     try out.str("ai.transcribe_cmd", cfg.ai.transcribe_cmd);
+    try out.num("ai.transcribe_timeout_secs", cfg.ai.transcribe_timeout_secs);
     try out.str("ai.language", cfg.ai.language);
     try out.num("ai.max_tokens", cfg.ai.max_tokens);
     try out.flag("ai.auto_summarize", cfg.ai.auto_summarize);
@@ -142,6 +143,7 @@ pub fn apply(cfg: *Config, arena: std.mem.Allocator, text: []const u8) Error!voi
     if (try str(arena, obj, "ai.model")) |v| next.ai.model = v;
     if (try str(arena, obj, "ai.transcribe_model")) |v| next.ai.transcribe_model = v;
     if (try str(arena, obj, "ai.transcribe_cmd")) |v| next.ai.transcribe_cmd = v;
+    if (try num(obj, "ai.transcribe_timeout_secs")) |v| next.ai.transcribe_timeout_secs = try count(v);
     if (try str(arena, obj, "ai.language")) |v| next.ai.language = v;
     if (try num(obj, "ai.max_tokens")) |v| next.ai.max_tokens = try count(v);
     if (try flag(obj, "ai.auto_summarize")) |v| next.ai.auto_summarize = v;
@@ -279,6 +281,7 @@ pub fn save(cfg: *const Config) !void {
     try keyString(w, "model", cfg.ai.model);
     try keyString(w, "transcribe_model", cfg.ai.transcribe_model);
     try keyString(w, "transcribe_cmd", cfg.ai.transcribe_cmd);
+    try w.print("transcribe_timeout_secs = {d}\n", .{cfg.ai.transcribe_timeout_secs});
     try keyString(w, "language", cfg.ai.language);
     try w.print("max_tokens = {d}\n", .{cfg.ai.max_tokens});
     try w.print("auto_summarize = {s}\n", .{boolText(cfg.ai.auto_summarize)});
@@ -399,6 +402,7 @@ test "settings round-trip through json and back to a file" {
     cfg.ai.enabled = true;
     cfg.ai.model = "gpt-4o";
     cfg.ai.transcribe_cmd = "sh -c \"printf hi\" -f {wav}";
+    cfg.ai.transcribe_timeout_secs = 42;
     cfg.storage.dir = "/tmp/voipdialer-test";
 
     const json = try toJson(allocator, &cfg);
@@ -408,6 +412,7 @@ test "settings round-trip through json and back to a file" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"video.source\":\"v4l2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"ai.model\":\"gpt-4o\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"ai.transcribe_cmd\":\"sh -c") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"ai.transcribe_timeout_secs\":42") != null);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -427,6 +432,7 @@ test "settings round-trip through json and back to a file" {
     try std.testing.expect(edited.ai.enabled);
     try std.testing.expectEqualStrings("gpt-4o", edited.ai.model);
     try std.testing.expectEqualStrings("sh -c \"printf hi\" -f {wav}", edited.ai.transcribe_cmd);
+    try std.testing.expectEqual(@as(u32, 42), edited.ai.transcribe_timeout_secs);
     try std.testing.expectEqualStrings("/tmp/voipdialer-test", edited.storage.dir);
 
     try save(&edited);
@@ -441,6 +447,7 @@ test "settings round-trip through json and back to a file" {
     try std.testing.expect(reloaded.ai.enabled);
     try std.testing.expectEqualStrings("gpt-4o", reloaded.ai.model);
     try std.testing.expectEqualStrings("sh -c \"printf hi\" -f {wav}", reloaded.ai.transcribe_cmd);
+    try std.testing.expectEqual(@as(u32, 42), reloaded.ai.transcribe_timeout_secs);
     try std.testing.expectEqualStrings("/tmp/voipdialer-test", reloaded.storage.dir);
 }
 

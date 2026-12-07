@@ -4,6 +4,7 @@
 //! speech-to-text and `/chat/completions` for the summary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const config = @import("config.zig");
 const http = @import("http.zig");
 const util = @import("util.zig");
@@ -87,16 +88,18 @@ pub const Client = struct {
         defer freeArgs(self.allocator, &args);
         if (args.items.len == 0) return Error.TranscribeFailed;
 
-        const result = std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = args.items,
-            .max_output_bytes = 16 << 20,
-        }) catch |e| {
+        const limit_s = self.cfg.ai.transcribe_timeout_secs;
+        const result = runCommand(self.allocator, args.items, limit_s) catch |e| {
             util.err("cannot run '{s}': {s}", .{ args.items[0], @errorName(e) });
             return Error.TranscribeFailed;
         };
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
+
+        if (result.timed_out) {
+            util.err("transcriber '{s}' was stopped after {d}s (ai.transcribe_timeout_secs)", .{ args.items[0], limit_s });
+            return Error.TranscribeFailed;
+        }
 
         const ok = switch (result.term) {
             .Exited => |code| code == 0,
@@ -264,6 +267,116 @@ fn freeArgs(allocator: std.mem.Allocator, args: *std.ArrayList([]u8)) void {
     args.deinit();
 }
 
+/// The most a transcriber may print on stdout or on stderr: enough for an
+/// hour of speech, not enough to exhaust memory on a runaway loop.
+const max_output_bytes = 16 << 20;
+
+/// How long a transcriber that ignores SIGTERM gets before SIGKILL. It is for
+/// a wrapper that swallows the first signal, not for a model doing real work.
+const kill_grace_ns = 1 * std.time.ns_per_s;
+
+const Run = struct {
+    term: std.process.Child.Term,
+    stdout: []u8,
+    stderr: []u8,
+    /// The deadline passed and the process was signalled; `term` still says
+    /// how it ended.
+    timed_out: bool = false,
+};
+
+/// Run `argv` and collect its output, stopping it once it has run for
+/// `limit_s` seconds (0 waits forever). `Child.run` has no deadline, so the
+/// wait is done here: this thread reads the pipes while a watchdog thread
+/// sends SIGTERM (SIGKILL after `kill_grace_ns`) when the deadline comes first.
+/// The watchdog never reaps, and the child is only reaped after the watchdog
+/// has been joined, so a signal can never land on a reused pid.
+fn runCommand(allocator: std.mem.Allocator, argv: []const []const u8, limit_s: u32) !Run {
+    var child = std.process.Child.init(argv, allocator);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Pipe;
+    try child.spawn();
+    errdefer _ = child.kill() catch {};
+
+    var guard = Guard{ .child = &child, .timeout_ns = @as(u64, limit_s) * std.time.ns_per_s };
+    if (limit_s > 0) guard.start();
+    // Runs before `child.kill` above and before `child.wait` below: the pid
+    // stays ours until the watchdog has stopped.
+    defer guard.stop();
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var errors: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer errors.deinit(allocator);
+
+    // The pipes reach EOF when the child is gone, whether it exited or was
+    // killed, and the timeout is what guarantees it does not run forever.
+    try child.collectOutput(allocator, &out, &errors, max_output_bytes);
+    guard.stop();
+
+    return .{
+        .term = try child.wait(),
+        .stdout = try out.toOwnedSlice(allocator),
+        .stderr = try errors.toOwnedSlice(allocator),
+        .timed_out = guard.timed_out,
+    };
+}
+
+/// The deadline half of `runCommand`: one thread of `Guard.stop`, one of the
+/// watchdog, which signals the child while the other thread reads its pipes.
+const Guard = struct {
+    child: *std.process.Child,
+    timeout_ns: u64,
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    /// Set by the owner once the output is complete; the watchdog must not
+    /// signal after that.
+    finished: bool = false,
+    timed_out: bool = false,
+    thread: ?std.Thread = null,
+
+    fn start(self: *Guard) void {
+        self.thread = std.Thread.spawn(.{}, Guard.watch, .{self}) catch null;
+    }
+
+    /// Called by the owner: the child's output is complete (or the run is
+    /// being abandoned), so the deadline no longer matters. Joins the watchdog.
+    fn stop(self: *Guard) void {
+        self.mutex.lock();
+        self.finished = true;
+        self.cond.broadcast();
+        self.mutex.unlock();
+        if (self.thread) |t| {
+            self.thread = null;
+            t.join();
+        }
+    }
+
+    fn watch(self: *Guard) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (!self.finished) self.cond.timedWait(&self.mutex, self.timeout_ns) catch {};
+        if (self.finished) return;
+
+        self.timed_out = true;
+        signalChild(self.child.id, false);
+        // A moment to exit on SIGTERM, then the signal nothing can ignore.
+        self.cond.timedWait(&self.mutex, kill_grace_ns) catch {};
+        if (!self.finished) signalChild(self.child.id, true);
+    }
+};
+
+/// Stop a child from the watchdog thread. Only signals: reaping belongs to the
+/// thread that spawned it.
+fn signalChild(id: std.process.Child.Id, force: bool) void {
+    if (comptime builtin.os.tag == .windows) {
+        std.os.windows.TerminateProcess(id, 1) catch {};
+    } else {
+        std.posix.kill(id, if (force) std.posix.SIG.KILL else std.posix.SIG.TERM) catch {};
+    }
+}
+
 fn apiFailure(allocator: std.mem.Allocator, what: []const u8, resp: http.Response) Error {
     var message: []const u8 = "";
     if (std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{})) |parsed| {
@@ -378,6 +491,28 @@ test "local transcription takes the command's stdout" {
     const text = try client.transcribeWav("/tmp/call.wav");
     defer allocator.free(text);
     try std.testing.expectEqualStrings("hello there", text);
+}
+
+test "a transcriber that outlives the deadline is stopped" {
+    const allocator = std.testing.allocator;
+    // `exec` so the shell becomes the process holding the pipes: a shell that
+    // forks would leave the pipe open and hide the timeout.
+    const started = util.monoMs();
+    const result = try runCommand(allocator, &.{ "sh", "-c", "exec sleep 30" }, 1);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expect(result.timed_out);
+    try std.testing.expect(util.monoMs() - started < 5 * std.time.ms_per_s);
+}
+
+test "a transcriber that ignores SIGTERM is killed" {
+    const allocator = std.testing.allocator;
+    const started = util.monoMs();
+    const result = try runCommand(allocator, &.{ "sh", "-c", "trap '' TERM; exec sleep 30" }, 1);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expect(result.timed_out);
+    try std.testing.expect(util.monoMs() - started < 10 * std.time.ms_per_s);
 }
 
 test "a failing transcriber is an error, not an empty transcript" {
