@@ -13,11 +13,11 @@ Last updated: 2026-12-07.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 128 tests passed"
-bash tests/integration_test.sh  # 68 checks, fake UDP SIP server
+zig test src/main.zig -lc       # same tests, prints "All 129 tests passed"
+bash tests/integration_test.sh  # 71 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
-bash tests/panel_test.sh        # 47 checks, the browser panel's HTTP API
+bash tests/panel_test.sh        # 50 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
@@ -232,6 +232,32 @@ the microphone is not something a diagnostic should do unasked; plain `doctor`
 still only looks at names. `audio-test` remains the full check, since it also
 plays a tone back.
 
+### The same answers in the two panels
+
+The panel could list calls and edit devices but never said who spoke or whether
+the microphone worked, so the two things `calls` and `doctor` had just learned
+stayed in a terminal. Each item of the `history` snapshot now carries `talk` -
+the same `ai.transcriptTalkTime` read-back, `null` until a transcript exists -
+and both GUIs print it under the row (`gui/shell.qml` adds a line and grows the
+row height, `gui/panel.html` a tail). Nothing new is stored: the transcript
+still owns the numbers.
+
+The Setup tab's `test mic` button is the doctor's probe behind the same one
+second of `parec`. The measurement moved into `probeCapture`, which answers a
+tagged union (`unavailable`, `failed`, `empty`, `level`) instead of printing,
+so `captureProbe` keeps doctor's wording and the new `probe` IPC command words
+it for the footer, and only one place opens the microphone. `probe` replies
+with one `{"type":"probe","state":...,"message":...}` line - `ok`, `silent`,
+`none` or `failed` - and each GUI shows that message beside the button. It is a
+command, not something the panel does when the tab opens, so the microphone
+still only opens because a user asked: the rule plain `doctor` already keeps.
+
+One difference from the doctor: this probe runs on the dialer's control loop,
+which also carries call state. A `parec` that connects and then delivers
+nothing would block that read forever, so each 20 ms frame is waited for with
+`poll` (100 ms, POSIX only) and the probe gives up instead. `doctor --capture`
+and `audio-test` run the same wait now, so a stuck device ends them too.
+
 ### Verification
 
 - `zig build`, `zig build check-windows`, `zig fmt --check build.zig src/`.
@@ -259,8 +285,11 @@ plays a tone back.
   `timed_out`, and a shell that ignores `SIGTERM` (`trap '' TERM; exec sleep
   30`) is stopped by the `SIGKILL` after the grace. The settings round-trip
   test now covers `ai.transcribe_cmd` through JSON, save and reload.
-- `tests/panel_test.sh` 47/47, `tests/tcp_test.sh` 49/0,
-  `tests/integration_test.sh` 71/0. Two of those checks are new: the suite's
+- `tests/panel_test.sh` 50/50, `tests/tcp_test.sh` 49/0,
+  `tests/integration_test.sh` 71/0. The panel's three new checks are the mic
+  button in the served page, a `probe` posted through the API answering with a
+  `probe` line, and that line carrying one of the four states plus a message.
+  Two of the older checks were new in this increment: the suite's
   config now sets `transcribe_cmd` to a `printf`, so the recorded call is
   transcribed at hangup and `calls.jsonl` holds the text, with the "summary
   skipped" line instead of a key error.
@@ -284,6 +313,17 @@ plays a tone back.
   record gained `"transcript":"hello from the call"`, and `doctor` showed
   `[ok] local transcription: ...` next to `[ ] no ai.api_key - transcripts are
   stored, summaries are skipped`.
+- The history JSON test now adds a second call whose transcript ends in
+  `Talk time: Me 4s, Peer 2s` and asserts the snapshot's newest item carries
+  exactly that `talk` string while the older one without a transcript carries
+  `null`.
+- Observed by hand through `voipdialer ipc` on this machine, whose default
+  source is full-scale noise: `probe` answered
+  `{"type":"probe","state":"ok","message":"rms 25311, peak 32768 over 1s
+  from the default source - the input hits full scale, lower the microphone
+  level"}` (the rms moves run to run), which is the clipping nudge the panel
+  then shows under the button. The whole reply arrives in about a second, so
+  the control loop is free again for the next command.
 - Observed by hand with a transcriber that sleeps eight seconds, against the
   fake server in `daemon` mode: `daemon: the call is over after 4s` and
   `transcribing call audio...` are logged in the same second (the loop kept

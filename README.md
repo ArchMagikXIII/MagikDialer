@@ -212,13 +212,17 @@ wherever you like on the screen; the position is remembered for next time
   messages appear as a faded bubble until the server accepts them, and the
   composer stays usable while that is in flight. Opening a thread marks only
   that conversation read.
-- **Calls** — recent calls with direction, duration, status and the AI
-  summary when one exists, refreshed when a call ends.
+- **Calls** — recent calls with direction, duration, status, the AI summary
+  when one exists and, under it, `talk Me 12s, Peer 9s` from the stored
+  transcript, refreshed when a call ends.
 - **Setup** — the whole working configuration: SIP server, account, audio
   (codec, devices, recording, SRTP), video, AI summaries, dialling rules,
   phone-book URL and data directory. The audio device rows list what the sound
   server reports (`pactl`) with `system default` first, and clicking one fills
-  the field; without `pactl` they stay typable. `save and reconnect` writes
+  the field; without `pactl` they stay typable. `test mic` records one second
+  from the configured input and prints the level, the same check
+  `doctor --capture` runs, so a silent or wrong device is found here instead
+  of in a transcript missing one side. `save and reconnect` writes
   `dialer.toml` and rebuilds the dialer's session in place without restarting
   the process, so every change takes effect at once and a call in progress
   ends. It rewrites the file, which means hand-written comments are not
@@ -267,16 +271,18 @@ config its dialer uses; otherwise the normal lookup applies. The panel keeps one
 On that channel, stdin takes one command per line — `call <target>`, `answer`,
 `decline`, `hangup`, `mute`, `hold`, `swap`, `transfer <target>`, `record`,
 `dtmf <digits>`, `register`, `contacts [query]`, `threads`, `thread <peer>`,
-`sms <peer> <text>`, `history [n]`, `sync`, `summary <peer>`, `settings`,
-`save-settings <json>`, `status`, `quit` — and stdout carries
+`sms <peer> <text>`, `history [n]`, `probe`, `sync`, `summary <peer>`,
+`settings`, `save-settings <json>`, `status`, `quit` — and stdout carries
 `state` snapshots (written on change only, with `muted`, `held`,
 `recording`, `waiting` and the peer of the call on hold in `parked`), the
 `settings` reply (the editable configuration, its path and
 the detected audio devices), `settings_applied` with the new account/domain
-after a save, the `contacts`/`threads`/`thread`/`history` snapshots, one `sms`
-acknowledgement per queued message, `sync`/`summary` progress, and `event`
-lines for incoming calls, messages, delivery (`message_sent`,
-`message_failed`), registration and errors.
+after a save, the `contacts`/`threads`/`thread`/`history` snapshots (a call
+carries its `talk` line, or `null` before it has a transcript), the `probe`
+reply from the Setup tab's mic test (`ok`, `silent`, `none` or `failed`, and
+the message the tab shows), one `sms` acknowledgement per queued message,
+`sync`/`summary` progress, and `event` lines for incoming calls, messages,
+delivery (`message_sent`, `message_failed`), registration and errors.
 
 `sms` only queues the message: the MESSAGE transaction runs inside the dialer's
 idle loop with its own retransmissions and digest retry, so the panel keeps
@@ -569,7 +575,7 @@ confirm the signalling and RTP path.
 zig build test                 # 129 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 71 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 47 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/panel_test.sh       # 50 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows

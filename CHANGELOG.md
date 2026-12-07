@@ -36,6 +36,14 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `voipdialer calls` prints `talk time: Me 12s, Peer 9s` under a call once it
   has a transcript, read back from the stored text rather than kept a second
   time in the call record.
+- The GUI call list (`gui/shell.qml` and `gui/panel.html`) shows that talk
+  time under each call that has a transcript, from the same `talk` field the
+  `history` snapshot now carries.
+- The Setup tab has a `test microphone` button in both GUIs: it runs the
+  `doctor --capture` one-second probe through a new `probe` command on the
+  control channel and prints the level, the silence nudge, the missing device
+  or the clipping warning under the button. Nothing opens the microphone
+  unasked — the dialer records only because the button was pressed.
 - `packaging/.SRCINFO`, generated from `packaging/PKGBUILD` with
   `makepkg --printsrcinfo`, so publishing `voipdialer-bin` to the AUR is a copy
   of two files.
