@@ -24,6 +24,15 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `makepkg --printsrcinfo`, so publishing `voipdialer-bin` to the AUR is a copy
   of two files.
 
+### Changed
+
+- Call recordings are now stereo: the microphone on the left, the far end on
+  the right. Transcriptions are made per side and say who spoke (`Me: ...`,
+  `Peer: ...`) when both sides had audio; a one-sided call keeps an unlabelled
+  transcript, and older mono recordings are still transcribed in one piece.
+  The single mono mix is gone, so `audio.record` files played back are the same
+  call heard with the two sides on separate channels.
+
 ### Fixed
 
 - A local transcription ran inside `endCall`, so a model that took minutes

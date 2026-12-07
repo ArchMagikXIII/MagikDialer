@@ -334,7 +334,9 @@ pub const Session = struct {
         const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}-{s}.wav", .{ dir, safe, rand });
         errdefer self.allocator.free(path);
 
-        self.recorder = try audio.WavWriter.createWithRate(path, self.kind.sampleRate());
+        // Stereo: the local side on the left, the peer on the right. Keeping
+        // them apart is what lets a transcript say who spoke.
+        self.recorder = try audio.WavWriter.createWithChannels(path, self.kind.sampleRate(), 2);
         self.allocator.free(self.rec_path);
         self.rec_path = path;
     }
@@ -902,18 +904,16 @@ pub const Session = struct {
         defer self.rec_mutex.unlock();
         var rec = &(self.recorder orelse return);
 
-        if (self.has_local and pcm.len >= self.frame_pcm_bytes) {
-            var mixed: [audio.max_frame_samples]i16 = undefined;
-            var i: usize = 0;
-            while (i < self.frame_samples) : (i += 1) {
-                const remote = std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little);
-                const sum: i32 = @as(i32, remote) + @as(i32, self.last_local[i]);
-                mixed[i] = @intCast(std.math.clamp(sum, std.math.minInt(i16), std.math.maxInt(i16)));
-            }
-            rec.writeSamples(mixed[0..self.frame_samples]) catch {};
-        } else {
-            rec.writePcm(pcm) catch {};
+        const have_remote = pcm.len >= self.frame_pcm_bytes;
+        var frame: [audio.max_frame_pcm_bytes * 2]u8 = undefined;
+        var i: usize = 0;
+        while (i < self.frame_samples) : (i += 1) {
+            const remote: i16 = if (have_remote) std.mem.readInt(i16, pcm[i * 2 ..][0..2], .little) else 0;
+            const local: i16 = if (self.has_local) self.last_local[i] else 0;
+            std.mem.writeInt(i16, frame[i * 4 ..][0..2], local, .little);
+            std.mem.writeInt(i16, frame[i * 4 + 2 ..][0..2], remote, .little);
         }
+        rec.writePcm(frame[0 .. self.frame_samples * 4]) catch {};
     }
 
     pub fn stop(self: *Session) void {

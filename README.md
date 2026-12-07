@@ -36,8 +36,9 @@ $ voipdialer calls
   are acknowledged with PRACK (RFC 3262).
 - **Audio** — PCMU, PCMA, G.722 and Opus, negotiated in SDP with a G.711
   fallback, 20 ms packetisation, a jitter buffer with reordering and loss
-  tolerance, symmetric RTP latching, and call recording to WAV (microphone and
-  far end mixed into one mono track at the codec's sample rate).
+  tolerance, symmetric RTP latching, and call recording to WAV (the microphone
+  on the left channel and the far end on the right, at the codec's sample
+  rate).
 - **Media monitoring (RTCP)** — a compound sender/receiver report every 5 s
   (RFC 3550), so the peer learns our loss and jitter and `s` shows the loss,
   jitter and round trip time it reports back. On an SRTP call the reports
@@ -421,8 +422,23 @@ run with `{wav}` replaced by the recording path and `{lang}` by `ai.language`
 (no `{wav}` appends the path), and its stdout becomes the transcript. It runs on
 its own thread, so the dialer keeps answering calls while a model works, and a
 command still running after `ai.transcribe_timeout_secs` (default 900, `0`
-waits forever) is sent `SIGTERM` and then `SIGKILL`. Recordings are already
-16 kHz mono 16-bit WAV, which is what `whisper-cli` reads:
+waits forever) is sent `SIGTERM` and then `SIGKILL`.
+
+Calls are recorded as 16 kHz 16-bit stereo WAV, the microphone on the left and
+the peer on the right, so the command is run once per side on a mono copy and
+the transcript says who spoke:
+
+```
+Me: I will call you back
+
+Peer: can you hear me now
+```
+
+A side that never rises above the silence floor is skipped, so a call with one
+voice in it gets an unlabelled transcript, and an older mono recording goes
+through in one piece. The mono copies are scratch files next to the recording
+and are deleted as soon as the command has read them. Either way the audio is
+what `whisper-cli` reads:
 
 ```toml
 [ai]
@@ -512,7 +528,7 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 116 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+zig build test                 # 121 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 63 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 47 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
@@ -685,11 +701,14 @@ RTP sockets and threads for capture, playback, recording, and optional video.
 - Video is H.264 only and experimental; received video needs `ffplay`.
 - Summaries still need an external chat API; only transcription can be local.
   `ai.transcribe_cmd` is generic in the careless sense (whatever it prints on
-  stdout is the transcript) and reads the single mixed recording, so a
-  transcript has no speaker labels. A local transcription runs on its own
-  thread and is killed after `ai.transcribe_timeout_secs`, but a command still
-  running when the process exits (`call` after hangup, `gui` or `daemon` on
-  SIGTERM) is waited for, up to that timeout.
+  stdout is the transcript). Speaker labels come from the two recording
+  channels, not from the model: the sides are transcribed one after the other
+  (two runs per call, joined in the order `Me` then `Peer`, not interleaved),
+  and with an open microphone the peer's voice arrives on the local channel
+  too, so headphones or echo cancellation matter. A local transcription runs
+  on its own thread and is killed after `ai.transcribe_timeout_secs`, but a
+  command still running when the process exits (`call` after hangup, `gui` or
+  `daemon` on SIGTERM) is waited for, up to that timeout.
 - Windows: the console binary cross-compiles and has a WASAPI audio backend
   plus the `%APPDATA%` config fallback, but none of it has run on real
   Windows; it always uses the default audio devices, and the GUI there is the

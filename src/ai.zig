@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const audio = @import("audio.zig");
 const config = @import("config.zig");
 const http = @import("http.zig");
 const util = @import("util.zig");
@@ -44,10 +45,69 @@ pub const Client = struct {
         return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ base, suffix });
     }
 
-    /// Transcribe a WAV file: with `ai.transcribe_cmd` locally, otherwise with
-    /// the API's speech-to-text model.
+    /// Transcribe a call recording. Calls are recorded as stereo, the local
+    /// side on the left and the peer on the right, so each side is transcribed
+    /// on its own and the text can say who spoke. A side that never rose above
+    /// the silence floor is skipped, and a call with one voice in it is not
+    /// labelled at all; a mono file (an older recording) goes through in one
+    /// piece.
     pub fn transcribeWav(self: *Client, wav_path: []const u8) ![]u8 {
         if (!self.cfg.ai.enabled) return Error.Disabled;
+        if (!self.canTranscribe()) return Error.MissingApiKey;
+
+        if (try self.transcribeStereo(wav_path)) |text| return text;
+        return self.transcribeFile(wav_path);
+    }
+
+    /// Below this peak a side of the call counts as silence, in 16-bit units
+    /// (about -42 dBFS): a telephone line hums well under it, speech is far
+    /// above.
+    const silence_floor: i32 = 256;
+
+    /// Transcribe each side of a stereo recording separately, labelled as `Me`
+    /// and `Peer` when both sides spoke. Null when the file is not stereo.
+    fn transcribeStereo(self: *Client, wav_path: []const u8) !?[]u8 {
+        const allocator = self.allocator;
+        const me_path = try std.fmt.allocPrint(allocator, "{s}.me.wav", .{wav_path});
+        defer allocator.free(me_path);
+        const peer_path = try std.fmt.allocPrint(allocator, "{s}.peer.wav", .{wav_path});
+        defer allocator.free(peer_path);
+
+        const peaks = audio.splitStereo(allocator, wav_path, me_path, peer_path) catch |e| {
+            if (e != error.FileNotFound) {
+                util.warn("cannot split {s} into its two sides: {s}", .{ wav_path, @errorName(e) });
+            }
+            return null;
+        } orelse return null;
+        defer {
+            std.fs.cwd().deleteFile(me_path) catch {};
+            std.fs.cwd().deleteFile(peer_path) catch {};
+        }
+
+        const heard_me = peaks.left > silence_floor;
+        const heard_peer = peaks.right > silence_floor;
+        if (!heard_me and !heard_peer) return try allocator.dupe(u8, "");
+
+        const labelled = heard_me and heard_peer;
+        var out = std.ArrayList(u8).init(allocator);
+        errdefer out.deinit();
+        if (heard_me) try self.appendSide(&out, if (labelled) "Me" else null, me_path);
+        if (heard_peer) try self.appendSide(&out, if (labelled) "Peer" else null, peer_path);
+        return try out.toOwnedSlice();
+    }
+
+    fn appendSide(self: *Client, out: *std.ArrayList(u8), label: ?[]const u8, path: []const u8) !void {
+        const text = try self.transcribeFile(path);
+        defer self.allocator.free(text);
+        if (text.len == 0) return;
+        if (out.items.len > 0) try out.appendSlice("\n\n");
+        if (label) |l| try out.writer().print("{s}: ", .{l});
+        try out.appendSlice(text);
+    }
+
+    /// One file through the configured transcriber: the local command, or the
+    /// API's speech-to-text model.
+    fn transcribeFile(self: *Client, wav_path: []const u8) ![]u8 {
         if (self.cfg.ai.transcribe_cmd.len > 0) return self.transcribeLocal(wav_path);
         if (self.cfg.ai.api_key.len == 0) return Error.MissingApiKey;
 
@@ -491,6 +551,112 @@ test "local transcription takes the command's stdout" {
     const text = try client.transcribeWav("/tmp/call.wav");
     defer allocator.free(text);
     try std.testing.expectEqualStrings("hello there", text);
+}
+
+/// A stereo recording of one steady tone per side, in the shape calls are
+/// written in.
+fn writeTestStereo(path: []const u8, left: i16, right: i16, frames: usize) !void {
+    var w = try audio.WavWriter.createWithChannels(path, 8000, 2);
+    var buf: [4]u8 = undefined;
+    var i: usize = 0;
+    while (i < frames) : (i += 1) {
+        std.mem.writeInt(i16, buf[0..2], left, .little);
+        std.mem.writeInt(i16, buf[2..4], right, .little);
+        try w.writePcm(&buf);
+    }
+    w.close();
+}
+
+test "a stereo call is transcribed side by side and labelled" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const wav_path = try std.fmt.allocPrint(allocator, "{s}/call.wav", .{dir_path});
+    defer allocator.free(wav_path);
+    try writeTestStereo(wav_path, 3000, 4000, 160);
+
+    // The path is appended to the command, so it arrives as $1.
+    try tmp.dir.writeFile(.{ .sub_path = "t.sh", .data = 
+        \\case "$1" in
+        \\  *.me.wav) printf 'hello from me' ;;
+        \\  *) printf 'hello from peer' ;;
+        \\esac
+        \\
+    });
+
+    var cfg = config.Config{
+        .allocator = allocator,
+        .table = @import("toml.zig").Table.init(allocator),
+        .path = try allocator.dupe(u8, "test"),
+    };
+    defer cfg.deinit();
+    cfg.ai.enabled = true;
+    cfg.ai.transcribe_cmd = try std.fmt.allocPrint(allocator, "sh {s}/t.sh", .{dir_path});
+    defer allocator.free(cfg.ai.transcribe_cmd);
+
+    var client = Client.init(allocator, &cfg);
+    const text = try client.transcribeWav(wav_path);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("Me: hello from me\n\nPeer: hello from peer", text);
+
+    // The channel copies are scratch files, not a second recording.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access("call.wav.me.wav", .{}));
+}
+
+test "a one-sided call is transcribed without labels" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const wav_path = try std.fmt.allocPrint(allocator, "{s}/call.wav", .{dir_path});
+    defer allocator.free(wav_path);
+    // Nobody at this end said anything: only the peer's side has audio.
+    try writeTestStereo(wav_path, 0, 4000, 160);
+
+    var cfg = config.Config{
+        .allocator = allocator,
+        .table = @import("toml.zig").Table.init(allocator),
+        .path = try allocator.dupe(u8, "test"),
+    };
+    defer cfg.deinit();
+    cfg.ai.enabled = true;
+    cfg.ai.transcribe_cmd = "sh -c \"printf 'a recorded call'\"";
+
+    var client = Client.init(allocator, &cfg);
+    const text = try client.transcribeWav(wav_path);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("a recorded call", text);
+}
+
+test "a recording with no voice on either side runs no transcriber" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const wav_path = try std.fmt.allocPrint(allocator, "{s}/call.wav", .{dir_path});
+    defer allocator.free(wav_path);
+    try writeTestStereo(wav_path, 0, 0, 160);
+
+    var cfg = config.Config{
+        .allocator = allocator,
+        .table = @import("toml.zig").Table.init(allocator),
+        .path = try allocator.dupe(u8, "test"),
+    };
+    defer cfg.deinit();
+    cfg.ai.enabled = true;
+    cfg.ai.transcribe_cmd = "sh -c \"exit 7\"";
+
+    var client = Client.init(allocator, &cfg);
+    const text = try client.transcribeWav(wav_path);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("", text);
 }
 
 test "a transcriber that outlives the deadline is stopped" {

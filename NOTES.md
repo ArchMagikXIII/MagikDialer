@@ -13,7 +13,7 @@ Last updated: 2026-12-07.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 116 tests passed"
+zig test src/main.zig -lc       # same tests, prints "All 121 tests passed"
 bash tests/integration_test.sh  # 63 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
@@ -47,7 +47,7 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
 The AI path could only send a recording to an OpenAI-compatible
 `/audio/transcriptions` endpoint. Anyone who wanted a transcript of a call
 without uploading it - or without a key at all - could not have one, even
-though the recordings are plain 16 kHz mono WAV that any local model reads.
+though the recordings are plain 16 kHz WAV that any local model reads.
 
 ### A command, not a linked inference engine
 
@@ -97,10 +97,43 @@ the owner joins it before `child.wait()`, so a signal cannot land on a reused
 pid, and the pipes still reach EOF from the child's death, which is what ends
 the read. The timeout is the reason the wait in `deinit` is bounded too.
 
+### Speaker labels from a stereo recording
+
+A transcript that cannot say who spoke is half a transcript, and no
+speech-to-text tool can recover that from one mixed track. The separation has
+to happen while the call is up, so `Session` now writes the recording as stereo
+- microphone on the left, peer on the right - instead of summing the two. The
+frame written per 20 ms tick is built exactly where the mixed one was, in
+`recordRemote`, from `last_local` and the decoded packet; a tick with no local
+sample writes silence on the left rather than shifting the two apart. The file
+is still one WAV of the same length, so playback, `calls.jsonl` and the
+`recording` field are unchanged; an older mono recording stays readable.
+
+`transcribeWav` splits before it transcribes: `audio.splitStereo` streams the
+file in 64 KB chunks into two mono WAVs next to it (`<name>.wav.me.wav` and
+`.peer.wav`), tracking the peak of each side on the way, and deletes both
+copies once the commands have run. A side whose peak never passes
+`silence_floor` (256, about -42 dBFS) held no speech and is not sent at all,
+so a one-sided call costs one run and keeps the old unlabelled transcript; both
+sides speaking gives `Me: ...` and then `Peer: ...`, separated by a blank line.
+A file that is not stereo 16-bit PCM - an old recording, or something else with
+a `.wav` name - returns null and goes through as a single file, which is also
+what the API path did before.
+
+The order is not interleaved in time: each side is transcribed on its own, so
+the join is chronological only per speaker. That is honest about what can be
+recovered without word timestamps, which is the next step if turn-taking
+matters.
+
 ### Verification
 
 - `zig build`, `zig build check-windows`, `zig fmt --check build.zig src/`.
-- `zig build test --summary all`: 116/116. Four new tests: the command is split
+- `zig build test --summary all`: 121/121. Five more alongside the four below:
+  a stereo WAV splits back into its two sides with the right peaks, a mono one
+  is not split at all, a stereo call with both sides audible comes back as
+  `Me:`/`Peer:`, a silent side is skipped and leaves no labels, and a recording
+  with nothing above the floor runs no command. Four from the first cut: the
+  command is split
   and quoted and `{wav}`/`{lang}` are substituted; a command without `{wav}`
   gets the path appended; a real `sh` command's stdout becomes the transcript
   (trimmed, and `available()` false without a key); a failing or missing
@@ -130,6 +163,22 @@ the read. The timeout is the reason the wait in `deinit` is bounded too.
   `transcribe_cmd = "sh -c \"exec sleep 60\""` and
   `transcribe_timeout_secs = 2`, `summarize last` exited 1 after two seconds
   with `transcriber 'sh' was stopped after 2s (ai.transcribe_timeout_secs)`.
+- Observed by hand against the fake server with a stand-in `parec` on `PATH`
+  (a 440 Hz tone at the requested rate, so the microphone side carries
+  audio): the recorded call is `channels 2` at 8 kHz, left peak 9000 and right
+  peak 11900, and `calls.jsonl` holds
+  `"transcript":"Me: I will call you back\n\nPeer: can you hear me now"` from
+  a stand-in transcriber that branches on `*.me.wav`. Only the recording is
+  left in `recordings/` afterwards.
+- Observed by hand with a real model instead of a stand-in: `whisper.cpp`
+  built release, `ggml-base.en.bin` (142 MB), and a stereo 8 kHz recording made
+  from `samples/jfk.wav` pushed through a mu-law round trip (so it is telephony
+  audio) with half the sentence on each channel. `summarize last` took 2.0 s
+  for the call - two whisper runs of 5.5 s each - and stored
+  `Me: And so my fellow Americans ask not` and
+  `Peer: What your country can do for you, ask what you can do for your country.`
+  The channel copies were gone afterwards. That is the "a few seconds per call"
+  the README quotes, measured rather than guessed.
 
 ### Known gaps
 
@@ -139,10 +188,13 @@ both are bounded by the timeout but they compete for the CPU. A command's own
 children are not killed with it, so a wrapper script that forks and keeps the
 stdout pipe open hides the timeout until those children exit. Stdout is taken
 as-is, so a tool that prints progress there will have that progress in the
-transcript; `whisper-cli -nt` keeps its logs on stderr. The recording is one
-mixed channel, so no speaker labels are possible without splitting the two
-directions first. All of
-this is documented in `README.md` rather than left for the user to discover.
+transcript; `whisper-cli -nt` keeps its logs on stderr. Speaker labels are per
+side, not per turn: the two transcripts are joined `Me` then `Peer` with no
+timestamps, so who spoke first within a call is lost. The local channel is the
+microphone, so an open speaker puts the peer's voice on it too (headphones or
+echo cancellation fix that), and two speaking sides mean two model runs plus
+two scratch copies taking as much disk again while they last. All of this is
+documented in `README.md` rather than left for the user to discover.
 
 ## Previous increment: contact names, redial, and one pass per inbox listing (complete)
 
@@ -1882,7 +1934,8 @@ Verified working end to end against fake servers:
 - Digest auth (MD5, `qop=auth`), OPTIONS, REGISTER, INVITE/ACK/BYE, CANCEL →
   487, duplicate INVITEs, inbound calls, RFC 4733 DTMF, MESSAGE both ways.
 - PCMU, PCMA, G.722, Opus (PT 111, 16 kHz); 20 ms packetisation, jitter
-  buffer, symmetric RTP latching, WAV recording (mic + far end mixed).
+  buffer, symmetric RTP latching, stereo WAV recording (mic left, far end
+  right).
 - SDES-SRTP and SRTCP with AES_CM_128_HMAC_SHA1_80, replay windows, both
   directions.
 - H.264 video via ffmpeg/ffplay (experimental, single NAL + FU-A).
