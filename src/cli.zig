@@ -476,13 +476,91 @@ fn isMonitorSource(device: []const u8) bool {
     return std.mem.endsWith(u8, device, ".monitor");
 }
 
+/// Device names are exact strings: a stale or mistyped `audio.capture_device`
+/// makes `parec` exit at once, so the call connects without a microphone and
+/// the transcript loses one side. When no sound server answers both lists come
+/// back empty, which is not a verdict either way.
+fn checkDeviceName(report: *DoctorReport, allocator: std.mem.Allocator, capture: bool, name: []const u8) void {
+    if (name.len == 0) return;
+    var list = devices.detect(allocator, capture);
+    defer list.deinit();
+    if (list.items.len == 0) return;
+    for (list.items) |d| {
+        if (std.mem.eql(u8, d.name, name)) return;
+    }
+    report.failed("{s} '{s}' is not in `pactl list {s}` - fix the name, or leave it empty for the default", .{
+        if (capture) "capture device" else "playback device",
+        name,
+        if (capture) "sources" else "sinks",
+    });
+}
+
+/// Record one second from the configured capture device and report what came
+/// back. Only `doctor --capture` does this: it opens the microphone, which a
+/// doctor run should not do unless asked. `audio-test` checks both directions.
+fn captureProbe(allocator: std.mem.Allocator, cfg: *Config, report: *DoctorReport) !void {
+    if (comptime win_audio.enabled) {
+        report.missing("capture probe: needs `parec`; Windows audio is not checked here", .{});
+        return;
+    }
+
+    const rate: u32 = 16000;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var argv = std.ArrayList([]const u8).init(a);
+    const rate_arg = try std.fmt.allocPrint(a, "--rate={d}", .{rate});
+    try argv.appendSlice(&.{ "parec", "--format=s16le", rate_arg, "--channels=1", "--latency-msec=20" });
+    if (cfg.audio.capture_device.len > 0) {
+        try argv.append(try std.fmt.allocPrint(a, "--device={s}", .{cfg.audio.capture_device}));
+    }
+
+    var child = std.process.Child.init(argv.items, a);
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore;
+    child.spawn() catch |e| {
+        report.failed("capture probe: cannot start parec ({s})", .{@errorName(e)});
+        return;
+    };
+
+    const frame_bytes = @as(usize, rate / 50) * 2; // 20 ms of 16-bit mono
+    var buf: [2048]u8 = undefined;
+    var level = Level{};
+    var frames: u32 = 0;
+    while (frames < 50) : (frames += 1) {
+        readFully(child.stdout.?, buf[0..frame_bytes]) catch break;
+        level.add(buf[0..frame_bytes]);
+    }
+    _ = child.kill() catch {};
+    _ = child.wait() catch {};
+
+    const where = if (cfg.audio.capture_device.len == 0) "the default source" else cfg.audio.capture_device;
+    if (level.samples == 0) {
+        report.failed("capture probe: no audio from {s} (device busy, or the wrong name)", .{where});
+    } else if (level.rms() < 30) {
+        // One silent second is ordinary when nobody is talking, so this is a
+        // nudge rather than a failure.
+        report.missing("capture probe: 1s was silent (rms {d:.0}) - speak while it records, and check the input is unmuted", .{level.rms()});
+    } else {
+        report.ok("capture probe: rms {d:.0}, peak {d} over 1s", .{ level.rms(), level.peak });
+        if (level.peak >= 32760) {
+            report.missing("capture probe: the input hits full scale - lower the microphone level for cleaner calls", .{});
+        }
+    }
+}
+
 fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []const []const u8) !u8 {
     var json = false;
+    var probe = false;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--json")) {
             json = true;
+        } else if (std.mem.eql(u8, arg, "--capture")) {
+            probe = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            std.debug.print("usage: voipdialer doctor [--json]\n", .{});
+            std.debug.print("usage: voipdialer doctor [--json] [--capture]\n", .{});
             return 0;
         } else {
             util.warn("ignoring unknown option '{s}'", .{arg});
@@ -547,6 +625,9 @@ fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []
         report.missing("capture is a monitor source: it records what is played, not the microphone, " ++
             "so a call recording cannot tell the two sides apart", .{});
     }
+    checkDeviceName(&report, allocator, true, cfg.audio.capture_device);
+    checkDeviceName(&report, allocator, false, cfg.audio.playback_device);
+    if (probe) try captureProbe(allocator, cfg, &report);
 
     report.heading("codecs");
     const configured = codec.Kind.fromName(cfg.audio.codec);
@@ -1335,6 +1416,11 @@ fn cmdCalls(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []c
                 std.debug.print("        {s}\n", .{line});
                 break;
             }
+        }
+        // The transcript already carries the per-side numbers, so the listing
+        // shows them without a second copy in the call record.
+        if (ai.transcriptTalkTime(rec.transcript)) |talk| {
+            std.debug.print("        talk time: {s}\n", .{talk});
         }
     }
     std.debug.print("\nFull summary: voipdialer summarize <id|last>\n", .{});

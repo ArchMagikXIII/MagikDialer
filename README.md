@@ -349,7 +349,7 @@ signalling.
 | Command | What it does |
 | --- | --- |
 | `init` | Write a starter `dialer.toml` (`--host --port --user --password --domain --number --force`) |
-| `doctor [--json]` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings; `--json` prints them on stdout |
+| `doctor [--json] [--capture]` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings; `--json` prints them on stdout, `--capture` also records one second from the capture device |
 | `audio-test [--seconds N]` | Record from the microphone, report level/clipping, play a tone |
 | `register` | Register and exit (credential check) |
 | `daemon` | Stay registered and take incoming calls with nobody at the keyboard |
@@ -361,7 +361,7 @@ signalling.
 | `contacts sync` | Download the phone book from `contacts.url` and cache it |
 | `contacts find <name>` | Search names and numbers |
 | `inbox [peer] [--summarize]` | List conversations (contact names where known) or one thread; opening a thread clears only its unread count; AI summary optional |
-| `calls [--limit N]` | Call history, durations and one-line summaries |
+| `calls [--limit N]` | Call history, durations and one-line summaries, plus who spoke for how long once a call has a transcript |
 | `summarize <id\|last>` | Re-run transcription + summary for a recording |
 | `shell` | Interactive mode (default with no command) |
 | `gui` | Open the Quickshell panel (the browser panel when `qs` is missing, and always on Windows) |
@@ -436,14 +436,21 @@ Peer: can you hear me now
 Talk time: Me 12s, Peer 9s
 ```
 
+`voipdialer calls` repeats those numbers under the call (`talk time: Me 12s,
+Peer 9s`), read back from the stored transcript rather than kept a second time
+in the call record.
+
 The blocks are per side, not per turn: each side is transcribed in one piece,
 so turns within a side are not separated. The side that clearly spoke first is
 printed first (the far end on an answered call, the local side when you dial),
 and the closing line says how long each side held speech, which a summary can
 weigh along with the words. Segment timestamps look like they would give real
 turns, but `whisper-cli` starts a side that opens with silence at 0:00 and
-reports whole 30 s windows, so joining on them would invent turn changes. That
-is measured and written up in `NOTES.md` rather than promised here.
+reports whole 30 s windows, so joining on them would invent turn changes.
+Splitting each side at its own silences and running the transcriber per
+utterance does recover the real turn order, but every utterance costs a model
+run of about a second, so it stays a measured next step (see `NOTES.md`)
+rather than a promise here.
 
 A side that never rises above the silence floor is skipped, so a call with one
 voice in it gets an unlabelled transcript, and an older mono recording goes
@@ -495,6 +502,16 @@ flags a capture device whose name ends in `.monitor`. Those PulseAudio and
 PipeWire sources record what the machine plays, not the microphone, so a call
 recorded through one has the far end on both channels and every line of the
 transcript says `Me`.
+
+Device names are exact strings, and a stale one (a card that moved to another
+slot, a typo from a copy-paste) makes `parec` exit at once, leaving a call with
+no microphone and a transcript with one side. So `doctor` also looks the
+configured names up in `pactl list sources` / `pactl list sinks` and fails the
+run when they are not there; when no sound server answers, the lists are empty
+and the check stays quiet. `doctor --capture` goes one step further and records
+one second from the configured source, reporting the level (or that nothing
+arrived, or that nobody spoke during it). Plain `doctor` never opens the
+microphone.
 
 ### Codecs
 
@@ -549,8 +566,8 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 128 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
-bash tests/integration_test.sh # 68 end-to-end checks against a fake UDP SIP server
+zig build test                 # 129 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+bash tests/integration_test.sh # 71 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 47 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
