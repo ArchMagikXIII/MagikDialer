@@ -53,7 +53,7 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A filtered call row shows `match: <line>`, read out of the summary or the
   stored transcript, so the listing says why the call is there; `history`
   carries it as `match` (`null` when no single line holds a word) and both
-  panels draw it under the row.
+  panels draw it under the row with the searched-for words marked in it.
 - `voipdialer calls` prints `talk time: Me 12s, Peer 9s` under a call once it
   has a transcript, read back from the stored text rather than kept a second
   time in the call record, and `turns: N` under a labelled one: the number of

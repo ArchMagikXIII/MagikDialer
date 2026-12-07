@@ -474,8 +474,9 @@ text, and the Calls tab of both panels does the same: the id in the listing is
 what it asks for. Neither runs a model, so a transcript can be read on a
 machine with no transcriber installed. `voipdialer calls <words>` searches that
 stored text along with the number and the summary, and prints `match: <line>`
-under a row so the reason it is in the list is visible; the Calls tab's find box
-asks the dialer the same question and shows the same line.
+under a row so the reason it is in the list is visible, with the searched-over
+words marked inside it; the Calls tab's find box asks the dialer the same
+question and shows the same line, marked the same way.
 
 By default the blocks are per side, not per turn: each side is transcribed in
 one piece, so turns within a side are not separated, and the side that clearly
