@@ -13,7 +13,7 @@ Last updated: 2026-12-06.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 108 tests passed"
+zig test src/main.zig -lc       # same tests, prints "All 110 tests passed"
 bash tests/integration_test.sh  # 61 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
@@ -41,7 +41,76 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: every command exits cleanly on a busy port (complete)
+## Latest increment: contact names, redial, and one pass per inbox listing (complete)
+
+Three things a phone should have had, plus the scan behind the inbox list. No
+version change: this sits under `Unreleased`, and `0.1.1` stays the released
+tag.
+
+### Reading one conversation no longer reads them all
+
+`cmdInbox` ended a thread view with `store.markAllRead()`, which cleared the
+unread flag on every incoming message. `store.markRead(peer)` already existed
+for the panel (which shows threads side by side), so the terminal path was the
+odd one out: `inbox <peer>` now clears only that thread and the other rows keep
+their `N unread`. `markAllRead` had no other caller and was removed; the store
+round-trip test uses `markRead`.
+
+### Names where a number was
+
+`inbox` labels each row `Ada Lovelace <1001>` when the cached phone book owns
+the number, and the thread header does the same. `contacts.Book.findByNumber`
+compares digits only, so `+1 (555) 010-0199` and `+15550100199` are the same
+line; the fuzzy `find` used for dialling by name is unchanged. The book is
+opened once per listing, not once per row.
+
+### `redial`
+
+`voipdialer redial` (and `redial` / `r` in the shell) calls the peer of the most
+recent call record, incoming or missed included - on a handset that key means
+"call that person back". With no history it says so and exits 1. The shell path
+reuses the existing `call` branch instead of opening a second endpoint.
+
+### One pass instead of one pass per conversation
+
+`inbox`'s list and `ipc threads` both did `store.peers()` and then
+`store.messagesWith(p)` per peer: each of those walked the whole message list
+and copied every body, only to count messages and show the last one, so a
+listing was O(conversations x messages) and allocated once per message.
+`store.threadSummaries` walks the list backwards once, keeps a hash map from
+peer to row, and copies only each thread's last body. Both callers use it and
+the JSON shape is unchanged.
+
+Measured on a 200-conversation, 200-message store (7.5 MB of
+`messages.jsonl`), `voipdialer -c ... inbox`, wall clock, five runs each, Debug
+build:
+
+| binary | runs (ms) |
+| --- | --- |
+| before | 1424, 1433, 1411, 1394, 1412 |
+| after | 784, 796, 781, 791, 783 |
+
+About 0.64 s of the 1.42 s was the repeated scan; the rest is reading and
+parsing the JSON lines at startup, which neither version changed. A release
+build shrinks both, but the ratio is the point: 200 scans of 40k records became
+one.
+
+### Verification
+
+- `zig build`, `zig build check-windows`, `zig fmt --check build.zig src/`.
+- `zig build test --summary all`: 110/110. Two new tests: thread summaries are
+  one row per peer, newest first, with the right count/unread/last line; and
+  `findByNumber` matches through punctuation. `store round trip` now uses
+  `markRead`.
+- `tests/panel_test.sh` 47/47, `tests/integration_test.sh` 61/0,
+  `tests/tcp_test.sh` 49/0.
+- Observed on a two-thread store: `inbox 1001` left `1 unread` on the 1002 row
+  (the old binary cleared both); the listing and header showed
+  `Bob Builder <1002>` from a `contacts.jsonl` entry written as `10 02`;
+  `redial` with an empty history exited 1, and with a call record it printed
+  `redialling 1002` before dialling.
+
+## Previous increment: every command exits cleanly on a busy port (complete)
 
 The last record closed the busy-port gap for `daemon` and left one behind it:
 `register`, `call`, `sms`, `shell` and `ipc` bind the same socket, so they got

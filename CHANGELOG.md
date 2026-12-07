@@ -8,12 +8,18 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `voipdialer redial`, and `redial` / `r` in the interactive shell: call the
+  peer of the most recent call record, incoming or missed included, the way a
+  desk phone's redial key works. With no history it says so and exits 1.
 - `packaging/.SRCINFO`, generated from `packaging/PKGBUILD` with
   `makepkg --printsrcinfo`, so publishing `voipdialer-bin` to the AUR is a copy
   of two files.
 
 ### Fixed
 
+- `voipdialer inbox <peer>` marked every incoming message read, so reading one
+  conversation cleared the unread count of all the others in `inbox` and on the
+  panel's badge. It now marks only the thread that was shown.
 - `voipdialer daemon` on a pinned `server.local_port` that another instance
   holds failed with `cannot bind SIP port …: AddressInUse` followed by
   `fatal: AddressInUse`. The bind now prints the sentence the frontends print
@@ -28,6 +34,14 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The `inbox` conversation list and the panel's `threads` command build their
+  rows in one pass over the message store (and copy one body per thread)
+  instead of rescanning the whole list once per conversation. On a
+  200-conversation, 200-message store `voipdialer inbox` went from about 1.42 s
+  to 0.78 s (Debug build, five runs each); the JSON shape is unchanged.
+- `inbox` rows and the thread header show the cached contact's name next to the
+  number (`Ada Lovelace <1001>`); the lookup compares digits only, so numbers
+  stored as `+1 (555) 010-0199` match `+15550100199`.
 - The shared-allocator fix no longer rests on the stress suite alone: a unit
   test holds the heap's lock and checks that an allocation from another thread
   waits for it, which a heap wired to the bare arena fails every time.

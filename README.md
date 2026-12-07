@@ -51,7 +51,8 @@ $ voipdialer calls
   (`a=crypto`, AES_CM_128_HMAC_SHA1_80) with replay protection, in both
   directions, for outbound and inbound calls.
 - **Text messages** — SIP MESSAGE send/receive, stored locally, per-peer
-  threads, unread counts, optional AI summary of a conversation.
+  threads labelled with contact names, unread counts, optional AI summary of a
+  conversation.
 - **AI call summaries** — each recorded call is transcribed
   (`/audio/transcriptions`) and summarised (`/chat/completions`) as soon as it
   ends. Works with OpenAI or any compatible endpoint (self-hosted gateways
@@ -351,11 +352,12 @@ signalling.
 | `daemon` | Stay registered and take incoming calls with nobody at the keyboard |
 | `call <target> [--video]` | Place a call; interactive keys while connected |
 | `video <target>` | Call with H.264 video (requires `video.enabled`) |
+| `redial` | Call the peer of the most recent call again (also `redial` / `r` in the shell) |
 | `sms <target> [text]` | Send a SIP text message |
 | `contacts [list]` | Show the cached phone book |
 | `contacts sync` | Download the phone book from `contacts.url` and cache it |
 | `contacts find <name>` | Search names and numbers |
-| `inbox [peer] [--summarize]` | List conversations or one thread; AI summary optional |
+| `inbox [peer] [--summarize]` | List conversations (contact names where known) or one thread; opening a thread clears only its unread count; AI summary optional |
 | `calls [--limit N]` | Call history, durations and one-line summaries |
 | `summarize <id\|last>` | Re-run transcription + summary for a recording |
 | `shell` | Interactive mode (default with no command) |
@@ -485,7 +487,7 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 108 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+zig build test                 # 110 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 61 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 47 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
