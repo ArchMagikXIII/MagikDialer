@@ -53,7 +53,10 @@ playback = false
 record = true
 
 [ai]
-enabled = false
+enabled = true
+auto_summarize = true
+# Stand-in for a local model: the transcript is this command's stdout.
+transcribe_cmd = "sh -c \"printf 'a recorded call' \""
 
 [dial]
 ring_timeout_secs = 8
@@ -110,6 +113,12 @@ sys.exit(0 if rms > 300 else 1)
 PY
     check "recording contains the received tone" "$?"
 fi
+
+echo "== local transcription at hangup =="
+grep -q '"transcript":"a recorded call"' /tmp/voipdialer-e2e/data/calls.jsonl 2>/dev/null
+check "hangup transcribed the recording with ai.transcribe_cmd" "$?"
+grep -q "call transcript saved (no ai.api_key" "$tmp/call.log"
+check "no api key: transcript stored, summary skipped" "$?"
 
 echo "== inbox (inbound message received mid-call) =="
 "$bin" --config "$tmp/dialer.toml" inbox 1002 > "$tmp/inbox.log" 2>&1

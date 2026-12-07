@@ -8,6 +8,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ai.transcribe_cmd` for local, offline transcription: the command is run with
+  `{wav}` replaced by the recording path and `{lang}` by `ai.language` (a
+  command with no `{wav}` gets the path appended), and its stdout is stored as
+  the call's transcript. No API key and no upload are involved, so
+  `whisper-cli -m ggml-base.en.bin -f {wav} -l {lang}` is enough for
+  transcripts; summaries still need the OpenAI-compatible endpoint.
 - `voipdialer redial`, and `redial` / `r` in the interactive shell: call the
   peer of the most recent call record, incoming or missed included, the way a
   desk phone's redial key works. With no history it says so and exits 1.
@@ -17,6 +23,13 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `voipdialer summarize` required an API key even when a local transcriber was
+  configured, and an empty transcript was still sent to the chat endpoint. The
+  transcript is now stored and printed on its own, and a silent recording says
+  so instead of summarizing nothing.
+- `doctor` reported `ai.enabled is true but ai.api_key is empty` as a failure
+  with `ai.transcribe_cmd` set, although that needs no key. It now reports the
+  local command and only notes that summaries are skipped.
 - `voipdialer inbox <peer>` marked every incoming message read, so reading one
   conversation cleared the unread count of all the others in `inbox` and on the
   panel's badge. It now marks only the thread that was shown.

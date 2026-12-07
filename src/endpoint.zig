@@ -2188,7 +2188,7 @@ pub const Endpoint = struct {
     }
 
     fn summarizeCall(self: *Endpoint, duration: u32, recording: []const u8) void {
-        if (!self.ai_client.available() or !self.cfg.ai.auto_summarize) return;
+        if (!self.cfg.ai.auto_summarize or !self.ai_client.canTranscribe()) return;
         if (recording.len == 0 or self.call_record_id.len == 0) return;
 
         util.info("transcribing call audio...", .{});
@@ -2201,6 +2201,13 @@ pub const Endpoint = struct {
 
         if (transcript.len == 0) {
             util.info("call ended (no speech detected)", .{});
+            return;
+        }
+
+        // Local transcription needs no key: the stored transcript is the whole
+        // result unless a summary endpoint is configured too.
+        if (!self.ai_client.available()) {
+            util.info("call transcript saved (no ai.api_key, so no summary)", .{});
             return;
         }
 

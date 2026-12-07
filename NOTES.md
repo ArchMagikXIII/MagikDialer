@@ -5,7 +5,7 @@ changed most recently, how it was verified, and what is known to be missing.
 User-facing documentation lives in `README.md`; this file is the record of
 decisions and state.
 
-Last updated: 2026-12-06.
+Last updated: 2026-12-07.
 
 ## Build and test
 
@@ -13,8 +13,8 @@ Last updated: 2026-12-06.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 110 tests passed"
-bash tests/integration_test.sh  # 61 checks, fake UDP SIP server
+zig test src/main.zig -lc       # same tests, prints "All 114 tests passed"
+bash tests/integration_test.sh  # 63 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 47 checks, the browser panel's HTTP API
@@ -34,14 +34,78 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   `dlopen`, so a build without them still works and `doctor` reports what is
   available.
 - Audio I/O shells out to `parec`/`pacat` on Linux and talks to WASAPI
-  (`src/win_audio.zig`) on Windows; video to `ffmpeg`/`ffplay`.
+  (`src/win_audio.zig`) on Windows; video to `ffmpeg`/`ffplay`, and
+  transcription to whatever `ai.transcribe_cmd` names.
 - The project is a git repository (`github.com/ArchMagikXIII/MagikDialer`,
   branch `main`, `LICENSE` is GPL-3.0). `.toolchain/`, the caches, the
   recordings and the real `dialer.toml` stay out of it (see `.gitignore`),
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: contact names, redial, and one pass per inbox listing (complete)
+## Latest increment: local transcription, no API key needed (complete)
+
+The AI path could only send a recording to an OpenAI-compatible
+`/audio/transcriptions` endpoint. Anyone who wanted a transcript of a call
+without uploading it - or without a key at all - could not have one, even
+though the recordings are plain 16 kHz mono WAV that any local model reads.
+
+### A command, not a linked inference engine
+
+The dialer stays one static binary with no third-party packages, so the model
+goes behind a process instead of into the build: `ai.transcribe_cmd` is run and
+its stdout is the transcript. The tokenizer is the small part of a shell this
+needs - whitespace separates arguments, double quotes group one that contains
+spaces, `{wav}` becomes the recording path and `{lang}` the configured
+language, and a command with no `{wav}` gets the path appended, so
+`whisper-cli -m ggml-base.en.bin` works without knowing about placeholders. A
+non-zero exit, a signal, or a command that cannot be started means no
+transcript: each is reported - with the first 300 bytes of stderr rather than
+swallowed - as `TranscribeFailed`.
+
+### Transcription without a key, summary without a key
+
+`Client.available()` meant "the chat endpoint is configured" and was gating
+transcription too, so a local setup was impossible without a dummy key.
+`canTranscribe()` is now its own question (`ai.transcribe_cmd` set, or a key),
+and the two callers use the right one: `Endpoint.summarizeCall` transcribes
+whatever it can and only then asks whether a summary is possible; `summarize`
+stores and prints the transcript and exits 0 with `No summary: ai.api_key is
+empty.` `config.problems` and the doctor's AI section likewise stopped calling
+the missing key a failure when a local command is set.
+
+### Verification
+
+- `zig build`, `zig build check-windows`, `zig fmt --check build.zig src/`.
+- `zig build test --summary all`: 114/114. Four new tests: the command is split
+  and quoted and `{wav}`/`{lang}` are substituted; a command without `{wav}`
+  gets the path appended; a real `sh` command's stdout becomes the transcript
+  (trimmed, and `available()` false without a key); a failing or missing
+  command is `TranscribeFailed` rather than an empty transcript. The settings
+  round-trip test now covers `ai.transcribe_cmd` through JSON, save and reload.
+- `tests/panel_test.sh` 47/47, `tests/tcp_test.sh` 49/0,
+  `tests/integration_test.sh` 63/0. Two of those checks are new: the suite's
+  config now sets `transcribe_cmd` to a `printf`, so the recorded call is
+  transcribed at hangup and `calls.jsonl` holds the text, with the "summary
+  skipped" line instead of a key error.
+- Observed by hand against a hand-written `calls.jsonl`: `summarize last` with
+  `transcribe_cmd = "sh -c \"printf ' hello from the call ' \""` and no
+  `api_key` printed `Transcript: hello from the call` and exited 0, the stored
+  record gained `"transcript":"hello from the call"`, and `doctor` showed
+  `[ok] local transcription: ...` next to `[ ] no ai.api_key - transcripts are
+  stored, summaries are skipped`.
+
+### Known gaps
+
+The command runs synchronously inside `endCall`, as the HTTP transcription
+already did, so a slow model delays the end of the call handling rather than
+running after it, and there is no timeout: a transcriber that hangs holds the
+endpoint thread. Stdout is taken as-is, so a tool that prints progress there
+will have that progress in the transcript; `whisper-cli -nt` keeps its logs on
+stderr. The recording is one mixed channel, so no
+speaker labels are possible without splitting the two directions first. All of
+this is documented in `README.md` rather than left for the user to discover.
+
+## Previous increment: contact names, redial, and one pass per inbox listing (complete)
 
 Three things a phone should have had, plus the scan behind the inbox list. No
 version change: this sits under `Unreleased`, and `0.1.1` stays the released

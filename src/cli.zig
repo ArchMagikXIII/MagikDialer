@@ -294,6 +294,9 @@ fn cmdInit(allocator: std.mem.Allocator, config_path: ?[]const u8, args: []const
         \\api_key = ""
         \\model = "gpt-4o-mini"
         \\transcribe_model = "whisper-1"
+        \\# Local transcriber run instead of the API, e.g.
+        \\# "whisper-cli -m ggml-base.bin -f {{wav}} -l {{lang}}". Empty = use the API.
+        \\transcribe_cmd = ""
         \\language = "en"
         \\max_tokens = 400
         \\auto_summarize = true
@@ -572,6 +575,13 @@ fn cmdDoctor(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []
     report.heading("AI");
     if (!cfg.ai.enabled) {
         report.missing("disabled (set ai.enabled = true to summarize calls)", .{});
+    } else if (cfg.ai.transcribe_cmd.len > 0) {
+        report.ok("local transcription: {s}", .{cfg.ai.transcribe_cmd});
+        if (cfg.ai.api_key.len == 0) {
+            report.missing("no ai.api_key - transcripts are stored, summaries are skipped", .{});
+        } else {
+            report.ok("summaries: {s} ({s})", .{ cfg.ai.base_url, cfg.ai.model });
+        }
     } else if (cfg.ai.api_key.len == 0) {
         report.failed("ai.enabled but ai.api_key is empty", .{});
     } else {
@@ -1328,8 +1338,8 @@ fn cmdSummarize(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args:
     }
 
     var client = ai.Client.init(allocator, cfg);
-    if (!client.available()) {
-        util.err("AI is not configured (ai.enabled / ai.api_key)", .{});
+    if (!client.canTranscribe()) {
+        util.err("transcription is not configured (ai.transcribe_cmd, or ai.enabled and ai.api_key)", .{});
         return 1;
     }
     if (call.recording.len == 0) {
@@ -1344,6 +1354,18 @@ fn cmdSummarize(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args:
     };
     defer allocator.free(transcript);
     _ = store.updateCall(call.id, .{ .transcript = transcript });
+
+    if (transcript.len == 0) {
+        util.info("no speech detected in {s}", .{call.recording});
+        return 0;
+    }
+
+    // A local transcriber needs no key, so a transcript on its own is a
+    // complete result here: only the summary needs the chat endpoint.
+    if (!client.available()) {
+        std.debug.print("\nTranscript:\n{s}\n\nNo summary: ai.api_key is empty.\n", .{transcript});
+        return 0;
+    }
 
     util.info("summarizing...", .{});
     const summary = client.summarizeTranscript(transcript, call.peer, call.duration_s) catch |e| {

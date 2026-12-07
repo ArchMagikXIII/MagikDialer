@@ -13,6 +13,7 @@ pub const Error = error{
     MissingApiKey,
     ApiError,
     UnexpectedResponse,
+    TranscribeFailed,
     OutOfMemory,
 };
 
@@ -24,8 +25,17 @@ pub const Client = struct {
         return .{ .allocator = allocator, .cfg = cfg };
     }
 
+    /// True when the chat side (summaries) is configured. A local transcriber
+    /// needs no key, so this is not the same question as `canTranscribe`.
     pub fn available(self: *const Client) bool {
         return self.cfg.ai.enabled and self.cfg.ai.api_key.len > 0;
+    }
+
+    /// True when call audio can be turned into text: either a local command is
+    /// set, or there is an API key for `/audio/transcriptions`.
+    pub fn canTranscribe(self: *const Client) bool {
+        if (!self.cfg.ai.enabled) return false;
+        return self.cfg.ai.transcribe_cmd.len > 0 or self.cfg.ai.api_key.len > 0;
     }
 
     fn endpoint(self: *const Client, suffix: []const u8) ![]u8 {
@@ -33,9 +43,11 @@ pub const Client = struct {
         return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ base, suffix });
     }
 
-    /// Transcribe a WAV file with the configured speech-to-text model.
+    /// Transcribe a WAV file: with `ai.transcribe_cmd` locally, otherwise with
+    /// the API's speech-to-text model.
     pub fn transcribeWav(self: *Client, wav_path: []const u8) ![]u8 {
         if (!self.cfg.ai.enabled) return Error.Disabled;
+        if (self.cfg.ai.transcribe_cmd.len > 0) return self.transcribeLocal(wav_path);
         if (self.cfg.ai.api_key.len == 0) return Error.MissingApiKey;
 
         const wav = util.readFileAlloc(self.allocator, wav_path, 64 << 20) catch |e| {
@@ -65,6 +77,42 @@ pub const Client = struct {
 
         const text = try extractTextField(self.allocator, resp.body, "text");
         return text;
+    }
+
+    /// Run `ai.transcribe_cmd` and take its stdout as the transcript. Keeping
+    /// the model behind a process is what lets a build with no C libraries and
+    /// no network still transcribe a call.
+    fn transcribeLocal(self: *Client, wav_path: []const u8) ![]u8 {
+        var args = try commandArgs(self.allocator, self.cfg.ai.transcribe_cmd, wav_path, self.cfg.ai.language);
+        defer freeArgs(self.allocator, &args);
+        if (args.items.len == 0) return Error.TranscribeFailed;
+
+        const result = std.process.Child.run(.{
+            .allocator = self.allocator,
+            .argv = args.items,
+            .max_output_bytes = 16 << 20,
+        }) catch |e| {
+            util.err("cannot run '{s}': {s}", .{ args.items[0], @errorName(e) });
+            return Error.TranscribeFailed;
+        };
+        defer self.allocator.free(result.stdout);
+        defer self.allocator.free(result.stderr);
+
+        const ok = switch (result.term) {
+            .Exited => |code| code == 0,
+            else => false,
+        };
+        if (!ok) {
+            const stderr = std.mem.trim(u8, result.stderr, " \t\r\n");
+            util.err("transcriber '{s}' failed{s}{s}", .{
+                args.items[0],
+                if (stderr.len > 0) ": " else "",
+                stderr[0..@min(stderr.len, 300)],
+            });
+            return Error.TranscribeFailed;
+        }
+
+        return self.allocator.dupe(u8, std.mem.trim(u8, result.stdout, " \t\r\n"));
     }
 
     /// Summarise a call transcript.
@@ -148,6 +196,74 @@ fn randHex(allocator: std.mem.Allocator, bytes: usize) ![]u8 {
     return util.randomHex(allocator, bytes);
 }
 
+/// Split a transcriber command line into arguments. Whitespace separates
+/// arguments and double quotes group one that contains spaces; `{wav}` becomes
+/// the recording path and `{lang}` the configured language. A command without
+/// `{wav}` gets the path appended, so `whisper-cli -m model.bin` works without
+/// knowing about the placeholder.
+fn commandArgs(
+    allocator: std.mem.Allocator,
+    cmd: []const u8,
+    wav_path: []const u8,
+    language: []const u8,
+) !std.ArrayList([]u8) {
+    var args = std.ArrayList([]u8).init(allocator);
+    errdefer freeArgs(allocator, &args);
+
+    var i: usize = 0;
+    var saw_wav = false;
+    while (i < cmd.len) {
+        while (i < cmd.len and std.ascii.isWhitespace(cmd[i])) i += 1;
+        if (i >= cmd.len) break;
+
+        var arg = std.ArrayList(u8).init(allocator);
+        errdefer arg.deinit();
+
+        var quoted = false;
+        while (i < cmd.len) {
+            const c = cmd[i];
+            if (c == '"') {
+                quoted = !quoted;
+                i += 1;
+                continue;
+            }
+            if (!quoted and std.ascii.isWhitespace(c)) break;
+            if (c == '{') {
+                const rest = cmd[i..];
+                if (std.mem.startsWith(u8, rest, "{wav}")) {
+                    try arg.appendSlice(wav_path);
+                    saw_wav = true;
+                    i += "{wav}".len;
+                    continue;
+                }
+                if (std.mem.startsWith(u8, rest, "{lang}")) {
+                    try arg.appendSlice(language);
+                    i += "{lang}".len;
+                    continue;
+                }
+            }
+            try arg.append(c);
+            i += 1;
+        }
+
+        const owned = try arg.toOwnedSlice();
+        errdefer allocator.free(owned);
+        try args.append(owned);
+    }
+
+    if (!saw_wav and args.items.len > 0) {
+        const owned = try allocator.dupe(u8, wav_path);
+        errdefer allocator.free(owned);
+        try args.append(owned);
+    }
+    return args;
+}
+
+fn freeArgs(allocator: std.mem.Allocator, args: *std.ArrayList([]u8)) void {
+    for (args.items) |arg| allocator.free(arg);
+    args.deinit();
+}
+
 fn apiFailure(allocator: std.mem.Allocator, what: []const u8, resp: http.Response) Error {
     var message: []const u8 = "";
     if (std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{})) |parsed| {
@@ -224,6 +340,62 @@ test "extract transcription text" {
     const text = try extractTextField(std.testing.allocator, body, "text");
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("hello there", text);
+}
+
+test "a transcriber command is split, quoted and substituted" {
+    const allocator = std.testing.allocator;
+    var args = try commandArgs(allocator, "  whisper-cli -m \"/opt/my models/ggml-base.bin\" -f {wav} -l {lang} -nt ", "/tmp/call.wav", "en");
+    defer freeArgs(allocator, &args);
+    const want = [_][]const u8{ "whisper-cli", "-m", "/opt/my models/ggml-base.bin", "-f", "/tmp/call.wav", "-l", "en", "-nt" };
+    try std.testing.expectEqual(want.len, args.items.len);
+    for (want, args.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "a transcriber command without {wav} gets the recording appended" {
+    const allocator = std.testing.allocator;
+    var args = try commandArgs(allocator, "vosk-transcriber -i", "/tmp/call.wav", "en");
+    defer freeArgs(allocator, &args);
+    try std.testing.expectEqual(@as(usize, 3), args.items.len);
+    try std.testing.expectEqualStrings("vosk-transcriber", args.items[0]);
+    try std.testing.expectEqualStrings("-i", args.items[1]);
+    try std.testing.expectEqualStrings("/tmp/call.wav", args.items[2]);
+}
+
+test "local transcription takes the command's stdout" {
+    const allocator = std.testing.allocator;
+    var cfg = config.Config{
+        .allocator = allocator,
+        .table = @import("toml.zig").Table.init(allocator),
+        .path = try allocator.dupe(u8, "test"),
+    };
+    defer cfg.deinit();
+    cfg.ai.enabled = true;
+    cfg.ai.transcribe_cmd = "sh -c \"printf '  hello there  '\"";
+
+    var client = Client.init(allocator, &cfg);
+    try std.testing.expect(client.canTranscribe());
+    try std.testing.expect(!client.available());
+    const text = try client.transcribeWav("/tmp/call.wav");
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("hello there", text);
+}
+
+test "a failing transcriber is an error, not an empty transcript" {
+    const allocator = std.testing.allocator;
+    var cfg = config.Config{
+        .allocator = allocator,
+        .table = @import("toml.zig").Table.init(allocator),
+        .path = try allocator.dupe(u8, "test"),
+    };
+    defer cfg.deinit();
+    cfg.ai.enabled = true;
+
+    var client = Client.init(allocator, &cfg);
+    cfg.ai.transcribe_cmd = "sh -c \"echo boom >&2; exit 3\"";
+    try std.testing.expectError(Error.TranscribeFailed, client.transcribeWav("/tmp/call.wav"));
+
+    cfg.ai.transcribe_cmd = "/nonexistent/voipdialer-transcriber {wav}";
+    try std.testing.expectError(Error.TranscribeFailed, client.transcribeWav("/tmp/call.wav"));
 }
 
 test "malformed responses are rejected" {
