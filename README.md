@@ -374,7 +374,7 @@ signalling.
 | Command | What it does |
 | --- | --- |
 | `init` | Write a starter `dialer.toml` (`--host --port --user --password --domain --number --force`) |
-| `doctor [--json] [--capture]` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings; `--json` prints them on stdout, `--capture` also records one second from the capture device |
+| `doctor [--json] [--capture] [--transcribe]` | Config problems, DNS, server ping, registration, tools, codecs, SRTP, AI settings; `--json` prints them on stdout, `--capture` also records one second from the capture device, `--transcribe` also times one run of `ai.transcribe_cmd` |
 | `audio-test [--seconds N]` | Record from the microphone, report level/clipping, play a tone |
 | `register` | Register and exit (credential check) |
 | `daemon` | Stay registered and take incoming calls with nobody at the keyboard |
@@ -491,7 +491,10 @@ blocks above.
 Turning it on costs one model run per turn: a run takes about 0.9 s with
 `whisper-cli` and `ggml-base.en` here whether the file is a 2 s utterance or a
 12 s side, because starting the model dominates, so a 20-turn call is roughly
-18 s instead of two runs. Segment timestamps look like they would give turns
+18 s instead of two runs. `voipdialer doctor --transcribe` times one run on
+this machine and says what ten turns would cost, and the AI section of a plain
+`doctor` run says whether the setting is on; the model is never started unless
+that flag is given, and a remote transcription endpoint is never called. Segment timestamps look like they would give turns
 for free, but `whisper-cli` starts a side that opens with silence at 0:00 and
 reports whole 30 s windows, so joining on them would invent turn changes.
 

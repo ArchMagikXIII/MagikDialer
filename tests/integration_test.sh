@@ -733,6 +733,18 @@ PATH="$tmp12/bin:$PATH" "$bin" --config "$tmp12/dialer.toml" doctor > "$tmp12/do
 grep -q "capture probe" "$tmp12/doctor_plain.log"
 [ "$?" -eq 1 ]; check "the capture probe runs only when asked" "$?"
 
+# `doctor --transcribe` times one run of the configured command, which is what
+# `ai.split_turns` multiplies by the number of turns.
+PATH="$tmp12/bin:$PATH" "$bin" --config "$tmp12/turns.toml" doctor --transcribe > "$tmp12/doctor_ai.log" 2>&1
+grep -q "transcriber probe: one run took " "$tmp12/doctor_ai.log"
+check "doctor --transcribe times one transcriber run" "$?"
+grep -q "turn splitting: on - one transcriber run per turn" "$tmp12/doctor_ai.log"
+check "doctor says split turns cost one run each" "$?"
+grep -q "at that rate a 10-turn call is about " "$tmp12/doctor_ai.log"
+check "and turns that timing into a per-call estimate" "$?"
+grep -q "transcriber probe" "$tmp12/doctor_plain.log"
+[ "$?" -eq 1 ]; check "the transcriber probe runs only when asked" "$?"
+
 echo
 echo "total passed: $pass   failed: $fail"
 [ "$fail" -eq 0 ]

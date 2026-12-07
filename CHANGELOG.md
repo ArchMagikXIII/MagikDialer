@@ -22,6 +22,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ai.transcribe_timeout_secs` (default 900, `0` waits forever): a local
   transcriber that runs longer is sent `SIGTERM`, then `SIGKILL` a second
   later, and the call keeps no transcript. `doctor` shows the limit.
+- `doctor --transcribe` times one run of `ai.transcribe_cmd` on a one-second
+  scratch WAV and reports the rate, with a per-call estimate when
+  `ai.split_turns` is on - one run per turn is what that setting costs. The AI
+  section of any `doctor` run also says whether turn splitting is on. Plain
+  `doctor` never runs the command, and a remote endpoint is never called.
 - `voipdialer redial`, and `redial` / `r` in the interactive shell: call the
   peer of the most recent call record, incoming or missed included, the way a
   desk phone's redial key works. With no history it says so and exits 1.
