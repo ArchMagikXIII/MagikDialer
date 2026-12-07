@@ -1820,6 +1820,7 @@ ShellRoot {
                   // however tall the wrapped text is.
                   height: 46 + (modelData.summary.length > 0 ? 16 : 0)
                     + ((modelData.talk || "").length > 0 ? 14 : 0)
+                    + (String(modelData.match || "").length > 0 ? 14 : 0)
                     + (callTranscript.visible ? callTranscript.implicitHeight + 6 : 0)
                   radius: 10
                   color: root.surface
@@ -1882,6 +1883,18 @@ ShellRoot {
                       Layout.fillWidth: true
                       visible: (modelData.talk || "").length > 0
                       text: "talk " + (modelData.talk || "")
+                      color: root.subtext
+                      font.pixelSize: 10
+                      font.family: "monospace"
+                      elide: Text.ElideRight
+                    }
+
+                    // Why the row is in a filtered list: the line of the
+                    // summary or the stored transcript that held the words.
+                    Text {
+                      Layout.fillWidth: true
+                      visible: String(modelData.match || "").length > 0
+                      text: "match: " + (modelData.match || "")
                       color: root.subtext
                       font.pixelSize: 10
                       font.family: "monospace"

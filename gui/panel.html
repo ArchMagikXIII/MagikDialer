@@ -86,6 +86,10 @@
   .list li .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .list li .tail { margin-left: auto; color: var(--sub); font-size: 12px; white-space: nowrap; }
   .list li .unread { color: #11111b; background: var(--red); border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 700; }
+  /* A filtered call row puts the line that matched on its own line below. */
+  .list li.wrap { flex-wrap: wrap; }
+  .list li .hit { flex-basis: 100%; color: var(--sub); font-size: 11px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .bubbles { display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
   .bubble { max-width: 80%; padding: 7px 10px; border-radius: 10px; background: var(--surface); white-space: pre-wrap; word-break: break-word; }
   .bubble.out { align-self: flex-end; background: #2f4f74; }
@@ -490,8 +494,12 @@ function renderCalls() {
     renderCallText();
     return;
   }
-  setHTML("#calllist", S.history.map((c) =>
-    '<li data-peer="' + esc(c.peer) + '">' +
+  setHTML("#calllist", S.history.map((c) => {
+    // Why a filtered row is here: the line the dialer found the words on. It is
+    // under the row rather than in a tail, because it is the longest part.
+    const hit = c.match && String(c.match).length > 0
+      ? '<span class="hit">match: ' + esc(c.match) + "</span>" : "";
+    return '<li data-peer="' + esc(c.peer) + '"' + (hit ? ' class="wrap"' : "") + ">" +
       '<span class="name">' + (c.dir === "out" ? "→ " : "← ") + esc(c.peer) + "</span>" +
       (c.talk ? '<span class="tail" title="who spoke for how long">' + esc(c.talk) + "</span>" : "") +
       (c.summary ? '<span class="tail">' + esc(String(c.summary).slice(0, 40)) + "</span>" : "") +
@@ -500,7 +508,9 @@ function renderCalls() {
       '<span class="tail">' + esc(fmtTime(c.at)) + "</span>" +
       '<button class="ghost tail" data-read="' + esc(c.id || "") + '" ' +
         'title="show the transcript stored for this call">text</button>' +
-    "</li>").join(""));
+      hit +
+    "</li>";
+  }).join(""));
   renderCallText();
 }
 

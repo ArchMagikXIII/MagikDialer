@@ -219,7 +219,8 @@ wherever you like on the screen; the position is remembered for next time
   Opening a thread marks only that conversation read.
 - **Calls** — recent calls with direction, duration, status, the AI summary
   when one exists and, under it, `talk Me 12s, Peer 9s` from the stored
-  transcript, refreshed when a call ends.
+  transcript, refreshed when a call ends. A filtered row also shows
+  `match: …`, the line the words were found on.
 - **Setup** — the whole working configuration: SIP server, account, audio
   (codec, devices, recording, SRTP), video, AI summaries, dialling rules,
   phone-book URL and data directory. The audio device rows list what the sound
@@ -467,8 +468,9 @@ in the call record. `voipdialer transcript <id|last>` prints the whole stored
 text, and the Calls tab of both panels does the same: the id in the listing is
 what it asks for. Neither runs a model, so a transcript can be read on a
 machine with no transcriber installed. `voipdialer calls <words>` searches that
-stored text along with the number and the summary, and the Calls tab's find box
-asks the dialer the same question.
+stored text along with the number and the summary, and prints `match: <line>`
+under a row so the reason it is in the list is visible; the Calls tab's find box
+asks the dialer the same question and shows the same line.
 
 The blocks are per side, not per turn: each side is transcribed in one piece,
 so turns within a side are not separated. The side that clearly spoke first is
@@ -597,9 +599,9 @@ confirm the signalling and RTP path.
 
 ```bash
 zig build test                 # 129 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
-bash tests/integration_test.sh # 95 end-to-end checks against a fake UDP SIP server
+bash tests/integration_test.sh # 97 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 70 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/panel_test.sh       # 72 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows

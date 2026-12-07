@@ -45,6 +45,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   box above the call list and send `history <n> <words>`, so a word that was
   said at last finds its call; the transcript is filtered in the dialer and
   still only leaves it when a row is opened.
+- A filtered call row shows `match: <line>`, read out of the summary or the
+  stored transcript, so the listing says why the call is there; `history`
+  carries it as `match` (`null` when no single line holds a word) and both
+  panels draw it under the row.
 - `voipdialer calls` prints `talk time: Me 12s, Peer 9s` under a call once it
   has a transcript, read back from the stored text rather than kept a second
   time in the call record.

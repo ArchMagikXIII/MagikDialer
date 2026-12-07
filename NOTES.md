@@ -14,10 +14,10 @@ Last updated: 2026-12-07.
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 129 tests passed"
-bash tests/integration_test.sh  # 95 checks, fake UDP SIP server
+bash tests/integration_test.sh  # 97 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
-bash tests/panel_test.sh        # 70 checks, the browser panel's HTTP API
+bash tests/panel_test.sh        # 72 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
@@ -336,6 +336,18 @@ in both, so a query costs one round trip and no page ever holds a transcript it
 was not asked to show. The rows are unchanged otherwise - the stored text still
 only leaves the store when a row is clicked.
 
+A filtered list said which calls matched but not why, and a number with a
+summary line says nothing about a word that was said. Each matching row now
+carries `match:` - the line of the summary or the stored transcript holding
+the most of the query's words, first line wins a tie - so `calls recorded`
+shows `match: a recorded call` under the call. The line is a slice of the
+stored text: no copy, no new field in `calls.jsonl`. The terminal listing
+leaves it out when it is the summary line already printed above, and an
+unfiltered list carries no excerpt at all. `history` sends it as `match`
+(string, or `null` when no single line holds a word: a query can still match
+the peer or two separate lines), and both panels draw it under the row in
+the transcript's monospace, elided rather than wrapped.
+
 ### Finding a conversation by what was said
 
 The inbox listing showed one line per conversation - the newest - so a word
@@ -384,8 +396,13 @@ same words on Enter.
   `timed_out`, and a shell that ignores `SIGTERM` (`trap '' TERM; exec sleep
   30`) is stopped by the `SIGKILL` after the grace. The settings round-trip
   test now covers `ai.transcribe_cmd` through JSON, save and reload.
-- `tests/panel_test.sh` 70/70, `tests/tcp_test.sh` 49/0,
-  `tests/integration_test.sh` 95/0. Seven of the new checks hold the inbox
+- `tests/panel_test.sh` 72/72, `tests/tcp_test.sh` 49/0,
+  `tests/integration_test.sh` 97/0. Two more cover the matching line:
+  `calls recorded` prints `match: a recorded call` under the call, and the
+  filtered `history` row carries `"match":"a recorded call"`; the panel suite
+  checks that a search answer carries a `match` field (null here, since those
+  calls were not recorded) and that the page draws it. Seven of the new checks
+  hold the inbox
   search: `inbox --find server` prints `1 of 3 messages match 'server'` with
   only that message under it, `--find nosuchword` says
   `No messages match 'nosuchword' (3 stored)` and exits 0, and one piped `ipc`

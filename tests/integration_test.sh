@@ -229,6 +229,8 @@ check "calls <word> exits 0" "$?"
 grep -q "calls match 'recorded'" "$tmp/calls_find.log"
 check "it says how many calls match" "$?"
 grep -q "1002" "$tmp/calls_find.log"; check "a word said in the call finds it" "$?"
+grep -q "match: a recorded call" "$tmp/calls_find.log"
+check "the listing shows the line the word was on" "$?"
 "$bin" --config "$tmp/dialer.toml" calls nosuchword > "$tmp/calls_none.log" 2>&1
 [ "$?" -eq 0 ] && grep -q "No calls match 'nosuchword'" "$tmp/calls_none.log"
 check "a word no call holds says so and still exits 0" "$?"
@@ -236,6 +238,8 @@ check "a word no call holds says so and still exits 0" "$?"
     "$bin" --config "$tmp/dialer.toml" ipc > "$tmp/calls_ipc.log" 2>/dev/null
 grep -q '"items":\[{"id"' "$tmp/calls_ipc.log"
 check "ipc history <words> filters the same way" "$?"
+grep -q '"match":"a recorded call"' "$tmp/calls_ipc.log"
+check "the ipc row carries the line that matched" "$?"
 grep -q '"items":\[\]' "$tmp/calls_ipc.log"
 check "and an unmatched word comes back empty" "$?"
 

@@ -1483,6 +1483,42 @@ fn callMatches(rec: store_mod.CallRecord, words: []const []const u8) bool {
     return true;
 }
 
+/// The line that made a search match, for showing under a row: the line of the
+/// summary or the stored transcript holding the most of the query's words, and
+/// the first such line when two hold as many. Null when no single line holds
+/// one - the words can still match the peer, or across different lines - and
+/// the caller then shows no excerpt.
+fn callMatchLine(rec: store_mod.CallRecord, words: []const []const u8) ?[]const u8 {
+    if (words.len == 0) return null;
+    var best: ?[]const u8 = null;
+    var best_hits: usize = 0;
+    for ([_][]const u8{ rec.summary, rec.transcript }) |text| {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0) continue;
+            var hits: usize = 0;
+            for (words) |word| {
+                if (std.ascii.indexOfIgnoreCase(line, word) != null) hits += 1;
+            }
+            if (hits > best_hits) {
+                best_hits = hits;
+                best = line;
+            }
+        }
+    }
+    return best;
+}
+
+/// The first non-empty line of a summary, which is what the listing prints.
+fn firstLine(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len > 0) return line;
+    }
+    return null;
+}
+
 fn cmdCalls(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []const []const u8) !u8 {
     _ = cfg;
     var limit: usize = 20;
@@ -1543,18 +1579,20 @@ fn cmdCalls(allocator: std.mem.Allocator, cfg: *Config, store: *Store, args: []c
             dur.items,
             rec.status,
         });
-        if (rec.summary.len > 0) {
-            var lines = std.mem.splitScalar(u8, rec.summary, '\n');
-            while (lines.next()) |line| {
-                if (line.len == 0) continue;
-                std.debug.print("        {s}\n", .{line});
-                break;
-            }
-        }
+        const summary_line = firstLine(rec.summary);
+        if (summary_line) |line| std.debug.print("        {s}\n", .{line});
         // The transcript already carries the per-side numbers, so the listing
         // shows them without a second copy in the call record.
         if (ai.transcriptTalkTime(rec.transcript)) |talk| {
             std.debug.print("        talk time: {s}\n", .{talk});
+        }
+        // What matched, unless it is the line above anyway: a transcript line
+        // is the useful one, since the summary's first line is already shown.
+        if (query.items.len > 0) {
+            if (callMatchLine(rec, query.items)) |line| {
+                const already = summary_line != null and std.mem.eql(u8, summary_line.?, line);
+                if (!already) std.debug.print("        match: {s}\n", .{line});
+            }
         }
     }
     std.debug.print("\nFull summary: voipdialer summarize <id|last>\nTranscript:   voipdialer transcript <id|last>\n", .{});
@@ -2625,6 +2663,13 @@ fn ipcHistory(store: *Store, out: anytype, limit: usize, query: []const []const 
         } else {
             try out.writeAll("null");
         }
+        // The line that matched, so a filtered row can say why it is there.
+        try out.writeAll(",\"match\":");
+        if (callMatchLine(rec, query)) |line| {
+            try writeJsonString(out, line);
+        } else {
+            try out.writeAll("null");
+        }
         try out.writeByte('}');
     }
     try out.writeAll("]}\n");
@@ -2942,6 +2987,9 @@ test "ipc conversation and history lines are valid json" {
             if (history_seen > 1) {
                 try std.testing.expect(items.len == 1);
                 try std.testing.expectEqualStrings(newest.id, items[0].object.get("id").?.string);
+                // The word matched one line of the transcript, so the row
+                // carries it: that is what a panel shows under the number.
+                try std.testing.expectEqualStrings("Peer: hello", items[0].object.get("match").?.string);
                 seen += 1;
                 continue;
             }
@@ -2949,6 +2997,9 @@ test "ipc conversation and history lines are valid json" {
             try std.testing.expectEqual(@as(i64, 61), items[0].object.get("duration").?.integer);
             try std.testing.expectEqualStrings("Me 4s, Peer 2s", items[0].object.get("talk").?.string);
             try std.testing.expect(items[1].object.get("talk").? == .null);
+            // No query, no excerpt to explain.
+            try std.testing.expect(items[0].object.get("match").? == .null);
+            try std.testing.expect(items[1].object.get("match").? == .null);
             // `transcript <id>` takes what the row carries, so it has to name
             // the call: the newest row is the one the store just made.
             try std.testing.expectEqualStrings(newest.id, items[0].object.get("id").?.string);
