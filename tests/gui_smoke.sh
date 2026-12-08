@@ -325,6 +325,14 @@ check "the panel reported usable coordinates" $?
 open_compose
 check "click on '+ new message' opens the compose field" $?
 
+# The field takes keyboard focus as it appears, so the text goes in without a
+# second click. Only the placeholder sits in the probe slice while the field is
+# empty, so a change there means the typed text reached it.
+row "$tmp/row-compose.png"
+wtype "1002"
+wait_until 20 row_differs "$tmp/row-compose.png"
+check "typing goes into the compose field" $?
+
 collapse_compose
 check "Escape collapses the compose field" $?
 

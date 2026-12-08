@@ -99,6 +99,13 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wait with a new CSeq, as RFC 3261 asks. The fake servers hold the caller mid-call, and the transport
   and integration suites check the 200, the ACK, the parked call and that the
   call stays up.
+- A re-INVITE that ends without `200` now says why: `408` or a transaction
+  timeout and `487` report that the call was left as it was, `481` reports
+  that the dialog is gone, and a retry that stays `491` reports that the far
+  end never gave way instead of one generic rejection line.
+- Typing into the GUI's new-conversation field is covered by the smoke test:
+  the typed number has to replace the placeholder before Escape collapses the
+  row.
 - Both GUI call lists show `N turns` under the talk line, from the `history`
   snapshot's `turns` field.
 - `packaging/.SRCINFO`, generated from `packaging/PKGBUILD` with

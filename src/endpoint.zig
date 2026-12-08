@@ -2361,10 +2361,7 @@ pub const Endpoint = struct {
         const dlg = if (self.dialog) |*d| d else return error.NoActiveCall;
 
         const want = !session.isHeld();
-        self.reinvite(dlg, session, want) catch |e| {
-            util.err("{s} rejected: {s}", .{ if (want) "hold" else "resume", @errorName(e) });
-            return error.CallRejected;
-        };
+        self.reinvite(dlg, session, want) catch return error.CallRejected;
         util.info("{s}", .{if (want) "call on hold" else "call resumed"});
         return want;
     }
@@ -2373,7 +2370,7 @@ pub const Endpoint = struct {
     /// re-INVITE carries the RFC 4028 session timer when one is running, so
     /// the 200 OK re-arms it.
     fn reinvite(self: *Endpoint, dlg: *Dialog, session: *Session, held: bool) !void {
-        var resp = try self.reinviteOnce(dlg, session, held);
+        var resp = try self.reinviteTry(dlg, session, held);
         if (resp.status == 491) {
             // Glare: the far end had its own re-INVITE in flight. RFC 3261
             // 14.1 says to wait a random 2.1-4 s and try again with a fresh
@@ -2382,11 +2379,21 @@ pub const Endpoint = struct {
             const wait_ms = 2100 + util.randomU32() % 1900;
             util.info("re-INVITE glare: retrying in {d} ms", .{wait_ms});
             std.Thread.sleep(@as(u64, wait_ms) * std.time.ns_per_ms);
-            resp = try self.reinviteOnce(dlg, session, held);
+            resp = try self.reinviteTry(dlg, session, held);
         }
         defer resp.deinit();
         if (resp.status != 200) {
-            util.err("re-INVITE rejected: {d} {s}", .{ resp.status, resp.reason });
+            // Name the outcome: a call that is gone (481), was cancelled
+            // (487) or timed out (408) needs a different answer from the
+            // user than a plain refusal, and a retry that stays 491 means
+            // the far end never gave way.
+            switch (resp.status) {
+                408 => util.err("re-INVITE timed out ({d} {s}): call left as it was", .{ resp.status, resp.reason }),
+                481 => util.err("re-INVITE refused: that dialog is gone ({d} {s})", .{ resp.status, resp.reason }),
+                487 => util.err("re-INVITE cancelled by the far end ({d} {s}): call left as it was", .{ resp.status, resp.reason }),
+                491 => util.err("re-INVITE still colliding after the retry ({d} {s})", .{ resp.status, resp.reason }),
+                else => util.err("re-INVITE rejected: {d} {s}", .{ resp.status, resp.reason }),
+            }
             return error.CallRejected;
         }
         const contact = sip.Message.addressUri(&resp, "contact") orelse dlg.target_uri;
@@ -2396,6 +2403,17 @@ pub const Endpoint = struct {
 
         session.setHeld(held);
         if (sessionTimerInfo(&resp)) |timer| self.armSessionTimer(timer.secs, timer.we_refresh);
+    }
+
+    /// One in-dialog re-INVITE transaction, reporting a transaction timeout
+    /// (as opposed to a response) itself so the caller can leave the call as
+    /// it was with a message that says so.
+    fn reinviteTry(self: *Endpoint, dlg: *Dialog, session: *Session, held: bool) !sip.Message {
+        return self.reinviteOnce(dlg, session, held) catch |e| {
+            if (e == error.Timeout)
+                util.err("re-INVITE timed out: no answer, call left as it was", .{});
+            return e;
+        };
     }
 
     /// One in-dialog re-INVITE transaction. The pending flag makes an

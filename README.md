@@ -788,7 +788,8 @@ RTP sockets and threads for capture, playback, recording, and optional video.
 - A TCP/TLS reconnect re-registers and re-anchors an active call with a
   re-INVITE, and RTP keeps flowing because the media socket is separate. If
   the server ended the dialog when the connection dropped, its rejection of
-  that re-INVITE is logged and the call is left up for the user to hang up.
+  that re-INVITE is logged with the cause (`481` gone, `487` cancelled, `408`
+  or a timeout) and the call is left up for the user to hang up.
 - RTCP is audio-only and limited to SR/RR: `s` in a call shows loss, jitter
   and round trip time, wrapped in SRTCP when the call is encrypted, but there
   is no AVPF feedback (NACK/PLI/REMB) and the video stream has none.

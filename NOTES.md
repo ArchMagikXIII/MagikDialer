@@ -15,7 +15,7 @@ zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
 bash tests/integration_test.sh  # 109 checks, fake UDP SIP server
-bash tests/tcp_test.sh          # 77 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
+bash tests/tcp_test.sh          # 83 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
@@ -82,17 +82,30 @@ asked for the re-INVITE (the command thread, or the pump for re-anchoring and
 session refresh), never on the RX thread, so incoming signalling is still
 read while it waits.
 
+### A refused re-INVITE says why
+
+A re-INVITE that does not end in 200 used to print one generic line, so a
+call the far end had already ended (`481`), an offer it cancelled (`487`) and
+one it never answered (the transaction timeout, or a `408`) read the same.
+`reinvite()` now names the cause: `408`/timeout and `487` say the call is left
+as it was, `481` says the dialog is gone, and a retry that comes back `491`
+again says the far end never gave way. `reinviteTry()` reports the timeout so
+the caller does not also print the error name, and `toggleHold()` no longer
+adds its own "rejected: CallRejected" line on top.
+
 ### Verification (2026-12-07)
 
 - `zig build`, `zig fmt --check src/` clean.
-- `tests/tcp_test.sh`: 77 checks, 0 failed. The fake server sends a
+- `tests/tcp_test.sh`: 83 checks, 0 failed. The fake server sends a
   `sendonly` re-INVITE two seconds into a call, ACKs the 200 and logs it; the
   checks cover the accepted hold, the SDP answer, `held: yes` in `status`, and
   that a later BYE still ends the call normally. Three more send an offer
   with only Opus on a PCMU call: it must come back `488`, be logged, and leave
   the call up. Eight drive glare: the server drops the connection, then crosses
   the re-anchor re-INVITE with one of its own. The caller answers that `491`,
-  waits, retries with a new CSeq, and the retry re-anchors the call.
+  waits, retries with a new CSeq, and the retry re-anchors the call. Six
+  more refuse the re-anchor with `487`: the client names the cancellation, the
+  re-anchor is reported failed, and the call stays up until BYE.
 - `tests/integration_test.sh`: 109 checks, 0 failed (3 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
@@ -101,7 +114,7 @@ read while it waits.
 - `zig test src/main.zig -lc`: 139 tests (2 new: `dialogClaimed` accepts only
   the matching Call-ID and our To tag, and `offerKeepsCodec` rejects an offer
   without the settled codec or without audio).
-- `tests/gui_smoke.sh`: 10 passed, 0 failed. It no longer carries a copy of
+- `tests/gui_smoke.sh`: 11 passed, 0 failed. It no longer carries a copy of
   the layout: with `VOIPDIALER_PANEL_LAYOUT=1` the shell prints
   `voipdialer-panel-layout` (card, tab row, compose row, probe) through
   `printLayout()` and again on every tab change, and the test reads those
@@ -109,7 +122,9 @@ read while it waits.
   narrowed to 60 px: at 110 px it caught the button label, which sits a
   subpixel differently after the compose row collapses, so a correct Escape
   still looked like a failure. The pointer is parked off the panel before
-  every capture, since hovering the button tints it.
+  every capture, since hovering the button tints it. One check types `1002`
+  into the open compose field and waits for the probe slice to change from
+  the placeholder text, then Escape still collapses the row.
 - `tests/panel_test.sh` 73/73 and `tests/stress_test.sh` 3/3 unchanged.
 
 ## Previous increment: local transcription, no API key needed (complete)

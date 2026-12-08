@@ -368,6 +368,57 @@ EOF
         "grep -q 'call connected' '$WORK/call-glare.log' && ! grep -q 'remote party hung up' '$WORK/call-glare.log'"
 }
 
+# The far end cancels our re-INVITE with 487: it is not a glare and cannot be
+# retried, so the client says so by name and leaves the call up.
+run_reinvite_reject_case() {
+    local cfg="$WORK/dialer-reject.toml"
+    local slog="$WORK/server-reject.log"
+
+    mkdir -p "$WORK/data-reject"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25078
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-reject"
+EOF
+
+    # The drop makes the caller re-anchor with a re-INVITE, which is refused.
+    REJECT_REINVITE=487 DROP_AFTER=2 DROP_ONCE=1 LOG="$slog" MEDIA_PORT=26060 \
+        python3 tests/fake_sip_tcp.py 25078 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    ( sleep 6; echo status; sleep 1; echo hangup ) | timeout 25 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-reject.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== re-INVITE rejected 487 =="
+    check "487: call exited cleanly" "[ $rc -eq 0 ]"
+    check "487: the server refused the re-INVITE" \
+        "grep -q \"caller's re-INVITE answered 487\" '$slog'"
+    check "487: the client names the cancellation" \
+        "grep -q 're-INVITE cancelled by the far end (487 Request Terminated)' '$WORK/call-reject.log'"
+    check "487: the re-anchor was reported as failed" \
+        "grep -q 'call not re-established after reconnect: CallRejected' '$WORK/call-reject.log'"
+    check "487: the call stayed up" \
+        "grep -q 'call connected' '$WORK/call-reject.log' && ! grep -q 'remote party hung up' '$WORK/call-reject.log'"
+    check "487: BYE still ended the call" "grep -q 'BYE' '$slog'"
+}
+
 run_case tcp tcp 25070 0 26000
 run_case tls tls 25071 1 26010
 run_case opus tcp 25072 0 26020 opus true
@@ -376,6 +427,7 @@ run_reconnect_case
 run_reconnect_call_case
 run_reinvite_case
 run_glare_case
+run_reinvite_reject_case
 
 echo
 echo "final: passed: $pass   failed: $fail   skipped: $skips"
