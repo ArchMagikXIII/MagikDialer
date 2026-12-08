@@ -760,6 +760,33 @@ ShellRoot {
 
   Component.onCompleted: stateDirProcess.running = true
 
+  // tests/gui_smoke.sh clicks blind, so it asks the panel where its targets
+  // are instead of carrying a copy of the layout. Off unless the test sets
+  // the variable; the line is reprinted whenever the layout can move.
+  readonly property bool reportLayout: Quickshell.env("VOIPDIALER_PANEL_LAYOUT") === "1"
+
+  function printLayout() {
+    if (!reportLayout) return
+    const tab = tabRow.mapToItem(null, 0, 0)
+    const compose = composeRow.mapToItem(null, 0, 0)
+    console.log("voipdialer-panel-layout",
+      "tabname=" + root.tab,
+      "card=" + Math.round(card.x) + "," + Math.round(card.y) + "," + card.width + "," + card.height,
+      "tab=" + Math.round(tab.x + tabRow.width / 2) + "," + Math.round(tab.y + tabRow.height / 2),
+      "compose=" + Math.round(compose.x + composeRow.width / 2) + "," + Math.round(compose.y + composeRow.height / 2),
+      "probe=" + Math.round(compose.x + 40) + "," + Math.round(compose.y + 4))
+  }
+
+  Timer {
+    id: layoutTimer
+    interval: 300
+    running: root.reportLayout
+    repeat: false
+    onTriggered: root.printLayout()
+  }
+
+  onTabChanged: layoutTimer.restart()
+
   // The panel is a layer-shell surface, and wlr-layer-shell has no move
   // request: a surface's place is its anchors plus margins, and margin writes
   // are double-buffered with no "applied" signal, so dragging one while
@@ -916,6 +943,7 @@ ShellRoot {
 
           // Tabs.
           RowLayout {
+            id: tabRow
             Layout.fillWidth: true
             spacing: 6
 

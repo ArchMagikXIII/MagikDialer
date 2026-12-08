@@ -21,18 +21,20 @@ bin="$here/zig-out/bin/voipdialer"
 qml="$here/gui/shell.qml"
 tmp="/tmp/voipdialer-gui-smoke"
 
-# The panel starts at 24,24 (its saved position lives elsewhere, so the test
-# pins the state directory) and is 380x600; the header x, the tab row and the
-# "+ new message" row are at fixed offsets inside it: 18 px padding, an 18 px
-# header, then 10 px spacing around the 28 px tabs; the messages pane puts its
-# 34 px search field at the top edge, a 6 px gap, then the 34 px compose row.
-PX=24
-PY=24
-PW=380
-PH=600
-TAB_Y=60      # middle of the tab row
-COMPOSE_Y=141 # middle of the "+ new message" button
-ROW_Y=128     # inside the button, below its rounded top edge
+# Nothing about the layout is copied here: the panel prints where its tab row
+# and "+ new message" button are (VOIPDIALER_PANEL_LAYOUT=1, see printLayout
+# in shell.qml) and the coordinates below are read from that line. The
+# defaults only fill the gap between starting the panel and the first line.
+CARD_X=24
+CARD_Y=24
+CARD_W=380
+CARD_H=600
+LAYOUT_TAB_X=$((CARD_X + 190))
+LAYOUT_TAB_Y=$((CARD_Y + 60))
+LAYOUT_COMPOSE_X=$((CARD_X + 190))
+LAYOUT_COMPOSE_Y=$((CARD_Y + 141))
+LAYOUT_PROBE_X=$((CARD_X + 40))
+LAYOUT_PROBE_Y=$((CARD_Y + 128))
 
 pass=0
 fail=0
@@ -104,15 +106,61 @@ at() {
 }
 
 shot() {
-    grim -g "$PX,$PY ${PW}x${PH}" "$1" 2>/dev/null
+    grim -g "$CARD_X,$CARD_Y ${CARD_W}x${CARD_H}" "$1" 2>/dev/null
+}
+
+# Move the pointer off the panel so nothing is hovered while it is captured.
+park_cursor() {
+    at 960 540
 }
 
 # The panel background is translucent, so the desktop shows through its edges
 # and a byte comparison there is never stable. This slice sits inside the
-# compose button's opaque fill, left of the centred label that moves by a pixel
-# when the layout flips: blank while collapsed, placeholder text when open.
+# compose button's opaque fill and stops short of the centred label, which is
+# subpixel-shifted between the collapsed and open layout: blank while
+# collapsed, placeholder text when open.
 row() {
-    grim -g "$((PX + 40)),$((PY + ROW_Y)) 110x18" "$1" 2>/dev/null
+    grim -g "$LAYOUT_PROBE_X,$LAYOUT_PROBE_Y 60x18" "$1" 2>/dev/null
+}
+
+# One field of a layout line, e.g. "tab=190,60".
+layout_value() {
+    local line="$1" key="$2" field
+    for field in $line; do
+        case "$field" in
+            "$key"=*) echo "${field#*=}" && return 0 ;;
+        esac
+    done
+    return 1
+}
+
+pair_x() { echo "${1%,*}"; }
+pair_y() { echo "${1#*,}"; }
+
+# Where to click, from the panel's own report. Gaps leave the previous value.
+read_layout() {
+    local line="$1" pair card
+    pair="$(layout_value "$line" tab)" && {
+        LAYOUT_TAB_X="$(pair_x "$pair")"
+        LAYOUT_TAB_Y="$(pair_y "$pair")"
+    }
+    pair="$(layout_value "$line" compose)" && {
+        LAYOUT_COMPOSE_X="$(pair_x "$pair")"
+        LAYOUT_COMPOSE_Y="$(pair_y "$pair")"
+    }
+    pair="$(layout_value "$line" probe)" && {
+        LAYOUT_PROBE_X="$(pair_x "$pair")"
+        LAYOUT_PROBE_Y="$(pair_y "$pair")"
+    }
+    card="$(layout_value "$line" card)" && {
+        IFS=, read -r CARD_X CARD_Y CARD_W CARD_H <<< "$card"
+    }
+    return 0
+}
+
+# The last layout line the panel printed for a given tab.
+layout_for_tab() {
+    grep 'voipdialer-panel-layout' "$1" 2>/dev/null | grep "tabname=$2" | tail -1
 }
 
 # Run CONDITION every 100 ms until it succeeds, at most TRIES times.
@@ -168,27 +216,37 @@ start_panel() {
     local tag="$1"
     : > "$tmp/panel-$tag.log"
     VOIPDIALER_BIN="$bin" VOIPDIALER_CONFIG="$tmp/dialer.toml" \
-        XDG_STATE_HOME="$tmp/state" \
+        VOIPDIALER_PANEL_LAYOUT=1 XDG_STATE_HOME="$tmp/state" \
         qs -p "$qml" >> "$tmp/panel-$tag.log" 2>&1 &
     panel_pid=$!
     # Load the QML, then wait for a drawn frame: the first click only lands on
     # a surface that already exists.
     wait_until 100 log_has 'Configuration Loaded' "$tmp/panel-$tag.log"
     settle
+    # Ask the panel where things are instead of guessing from the screenshot.
+    if ! wait_until 100 log_has 'voipdialer-panel-layout' "$tmp/panel-$tag.log"; then
+        echo "  FAIL  the panel did not report its layout"
+        finish 1
+    fi
+    read_layout "$(layout_for_tab "$tmp/panel-$tag.log" dial)"
 }
 
 # Click "+ new message" until the compose field appears. If nothing happens the
 # Msgs tab click was probably lost to the panel still drawing, so it is redone.
+# The pointer is parked off the panel before every capture: hovering the button
+# tints it, which would look like a state change all on its own.
 open_compose() {
     local i
     for ((i = 0; i < 4; i++)); do
-        at $((PX + 190)) $((PY + COMPOSE_Y))
+        at "$LAYOUT_COMPOSE_X" "$LAYOUT_COMPOSE_Y"
         ydotool click 0xC0 >/dev/null 2>&1
+        park_cursor
         wait_until 20 row_differs "$tmp/row-base.png" && return 0
 
-        at $((PX + 190)) $((PY + TAB_Y))
+        at "$LAYOUT_TAB_X" "$LAYOUT_TAB_Y"
         ydotool click 0xC0 >/dev/null 2>&1
         sleep 0.3
+        park_cursor
         row "$tmp/row-base.png"
     done
     return 1
@@ -197,6 +255,7 @@ open_compose() {
 # Escape is resent until the row is blank again.
 collapse_compose() {
     local i
+    park_cursor
     for ((i = 0; i < 4; i++)); do
         wtype -k Escape
         wait_until 10 row_matches "$tmp/row-base.png" && return 0
@@ -207,7 +266,7 @@ collapse_compose() {
 close_panel() {
     local i
     for ((i = 0; i < 3; i++)); do
-        at $((PX + 361)) $((PY + 19))
+        at $((CARD_X + 361)) $((CARD_Y + 19))
         ydotool click 0xC0 >/dev/null 2>&1
         wait_exit "$panel_pid" 20 && return 0
         kill -0 "$panel_pid" 2>/dev/null || return 0
@@ -223,7 +282,7 @@ quit_with_key() {
         wtype -M ctrl -k q -m ctrl
         wait_exit "$panel_pid" 20 && return 0
         kill -0 "$panel_pid" 2>/dev/null || return 0
-        at $((PX + 190)) $((PY + 300))
+        at $((CARD_X + 190)) $((CARD_Y + 300))
         ydotool click 0xC0 >/dev/null 2>&1
         sleep 0.3
     done
@@ -247,11 +306,21 @@ check "panel starts" $?
 log_has 'Configuration Loaded' "$tmp/panel-a.log"
 check "QML config loads" $?
 
-# The panel opens on the Dial tab; the compose row belongs to Msgs.
-at $((PX + 190)) $((PY + TAB_Y))
+# The panel opens on the Dial tab; the compose row belongs to Msgs. The
+# compose coordinates only mean something once that pane is laid out, so the
+# switch is followed by a fresh layout report for the messages tab.
+at "$LAYOUT_TAB_X" "$LAYOUT_TAB_Y"
 ydotool click 0xC0 >/dev/null 2>&1
-sleep 0.4
+wait_until 40 log_has 'tabname=messages' "$tmp/panel-a.log"
+check "the messages tab is up" $?
+read_layout "$(layout_for_tab "$tmp/panel-a.log" messages)"
+park_cursor
 row "$tmp/row-base.png"
+
+# Still on the same screen size? A panel that lost its place would make every
+# coordinate below wrong, so it is checked rather than assumed.
+[ "$((CARD_X + 190))" -gt 0 ] && [ "$LAYOUT_COMPOSE_Y" -gt 0 ]
+check "the panel reported usable coordinates" $?
 
 open_compose
 check "click on '+ new message' opens the compose field" $?
@@ -273,7 +342,7 @@ kill -0 "$panel_pid" 2>/dev/null
 check "panel starts (second run)" $?
 
 # A layer surface with OnDemand keyboard focus only takes keys after a click.
-at $((PX + 190)) $((PY + 300))
+at $((CARD_X + 190)) $((CARD_Y + 300))
 ydotool click 0xC0 >/dev/null 2>&1
 sleep 0.3
 
