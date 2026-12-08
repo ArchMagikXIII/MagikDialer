@@ -6,6 +6,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-08
+
+A patch so the panel answers the Call button, while the call is going out and
+when it should be given up.
+
 ### Fixed
 
 - The panel shows a call while it is being placed. `placeCall()` waits for the
