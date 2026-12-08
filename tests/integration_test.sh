@@ -842,6 +842,51 @@ else
     check "the peer's audio is recorded as silence while held, and comes back" "1"
 fi
 
+# RFC 4028: a session timer is refreshed with an in-dialog re-INVITE that
+# repeats the current direction, so a call held longer than the timer must keep
+# offering `sendonly` - a refresh that offered `sendrecv` would quietly resume
+# the audio, and a timer nobody refreshes would end a perfectly good call.
+# The client offers 1800 s, so the fake server answers with 4 s instead.
+echo "== a session timer refreshes a held call without resuming it =="
+tmp14="/tmp/voipdialer-e2e-timer"
+rm -rf "$tmp14" && mkdir -p "$tmp14"
+sed -e 's/local_port = 25070/local_port = 25910/' \
+    -e 's/port = 25060/port = 25900/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-timer/data#' \
+    "$tmp/dialer.toml" > "$tmp14/dialer.toml"
+
+SESSION_TIMER=4 python3 "$here/tests/fake_sip_server.py" 25900 > "$tmp14/server.log" 2>&1 &
+server14_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid $server5_pid $server6_pid $server7_pid $server8_pid $server9_pid $server10_pid $server11_pid $server12_pid $server13_pid $server14_pid 2>/dev/null' EXIT
+sleep 0.6
+
+# The timer fires at half the interval: one refresh before the hold, then the
+# hold itself, then another refresh while held.
+( sleep 1; echo "call 1002"; sleep 3; echo "hold"; sleep 3; echo "hangup"; sleep 1; echo "quit" ) \
+    | "$bin" --config "$tmp14/dialer.toml" ipc > "$tmp14/ipc.log" 2>&1
+check "the timed call exits cleanly" "$?"
+grep -q "session timer: 4;refresher=uac" "$tmp14/server.log"; check "the server answered with the short timer" "$?"
+python3 - "$tmp14/server.log" <<'PY'
+import re, sys
+
+text = open(sys.argv[1]).read()
+directions = re.findall(r"re-INVITE in dialog, direction (\w+)", text)
+print("  re-INVITE directions:", " ".join(directions))
+try:
+    first_hold = directions.index("sendonly")
+except ValueError:
+    sys.exit(1)
+# A refresh before the hold proves the timer was running at all; a second
+# sendonly after it proves the refresh repeated the held direction, and no
+# sendrecv afterwards proves the refresh did not resume the audio.
+ok = "sendrecv" in directions[:first_hold] and "sendonly" in directions[first_hold + 1:] and "sendrecv" not in directions[first_hold + 1:]
+sys.exit(0 if ok else 1)
+PY
+check "a refresh runs before the hold, repeats sendonly while held, never resumes" "$?"
+grep -q "session timer expired" "$tmp14/ipc.log"
+[ "$?" -eq 1 ]; check "the timer never expires the held call" "$?"
+grep -q "BYE" "$tmp14/server.log"; check "the held call still ends with a BYE" "$?"
+
 echo
 echo "total passed: $pass   failed: $fail"
 [ "$fail" -eq 0 ]

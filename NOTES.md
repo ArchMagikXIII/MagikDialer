@@ -14,7 +14,7 @@ Last updated: 2026-12-08.
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
-bash tests/integration_test.sh  # 118 checks, fake UDP SIP server
+bash tests/integration_test.sh  # 123 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 90 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
@@ -140,7 +140,7 @@ things to look at:
   transaction has to run into its 8 s timeout, print `re-INVITE timed out: no
   answer`, report the re-anchor failed with the error name and not claim the
   call was re-established, with the call still active, unheld and BYE-able.
-- `tests/integration_test.sh`: 118 checks, 0 failed (12 new). Once the waiting
+- `tests/integration_test.sh`: 123 checks, 0 failed (17 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
   sent, answered `200` rather than `488`, and applied (`re-INVITE accepted:
@@ -159,6 +159,14 @@ things to look at:
   the state line the panel reads carries `"held":true` and then
   `"held":false` - the text `status` output is checked in the TCP suite
   instead, because `ipc status` only forces a state snapshot.
+- `tests/integration_test.sh`, held session refresh (5 of those checks): the
+  client offers `Session-Expires: 1800`, so the fake server answers
+  `SESSION_TIMER=4;refresher=uac` and echoes it on every in-dialog re-INVITE,
+  which is what re-arms the timer. The client refreshes at half the interval,
+  so the case sees `sendrecv` (the refresh before the hold), `sendonly` (the
+  hold) and another `sendonly` (the refresh while held, which repeats the
+  direction instead of resuming the audio), with no `session timer expired`
+  and a normal BYE at the end.
 - `zig test src/main.zig -lc`: 139 tests (2 new: `dialogClaimed` accepts only
   the matching Call-ID and our To tag, and `offerKeepsCodec` rejects an offer
   without the settled codec or without audio).
@@ -174,6 +182,9 @@ things to look at:
   into the open compose field and waits for the probe slice to change from
   the placeholder text, then Escape still collapses the row.
 - `tests/panel_test.sh` 73/73 and `tests/stress_test.sh` 3/3 unchanged.
+- The whole suite was re-run on 2026-12-08 after the hold-audio and timer
+  cases: `zig test src/main.zig -lc` 139/139, integration 123/123, TCP 90/90,
+  panel 73/73, stress 3/3 (180 calls, 0 aborted).
 - `tests/gui_smoke.sh` was run again on 2026-12-08 while cutting the tag -
   11 passed, 0 failed, no skips - so the panel was driven, not just compiled.
 

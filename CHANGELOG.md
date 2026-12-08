@@ -15,6 +15,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the recording as silence for the length of the hold. The fake server only
   counts the client's RTP when `COUNT_CLIENT_RTP=1` is set, so the other cases
   are unchanged.
+- A held call is also covered across a session-timer refresh: the fake server
+  answers `SESSION_TIMER=<secs>` (and echoes it on every in-dialog re-INVITE),
+  and the suite checks that the refresh runs before the hold, repeats
+  `sendonly` while held instead of resuming the audio, and never lets the
+  timer expire the call.
 
 ## [0.2.0] - 2026-12-08
 

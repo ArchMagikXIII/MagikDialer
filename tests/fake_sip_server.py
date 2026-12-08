@@ -38,6 +38,10 @@ RETRANSMIT = os.environ.get("RETRANSMIT") == "1"
 # Count the RTP the client sends, so a hold can be shown to stop it. Only the
 # case that asks for it pays for the extra reader on the media socket.
 COUNT_CLIENT_RTP = os.environ.get("COUNT_CLIENT_RTP") == "1"
+# Answer with a short RFC 4028 interval (the client offers 1800 s), so a
+# session refresh happens inside a test call. The value is echoed on every
+# in-dialog re-INVITE too, which is what re-arms the timer.
+SESSION_TIMER = os.environ.get("SESSION_TIMER")
 client_rtp = {"count": 0}
 client_rtp_lock = threading.Lock()
 incoming_started = {"value": False}
@@ -538,7 +542,15 @@ def handle_invite(req, addr):
             "a=rtpmap:0 PCMU/8000\r\n"
             "a=sendrecv\r\n" % port
         )
-        send(SOCK, build_response(req, 200, "OK", body=sdp.encode(), content_type="application/sdp"), addr)
+        extras = []
+        if SESSION_TIMER:
+            extras.append(f"Session-Expires: {SESSION_TIMER};refresher=uac")
+            log(f"re-INVITE timer: {SESSION_TIMER}s")
+        send(
+            SOCK,
+            build_response(req, 200, "OK", extra=extras, body=sdp.encode(), content_type="application/sdp"),
+            addr,
+        )
         return
 
     body = req.body.decode("utf-8", "replace")
@@ -583,10 +595,12 @@ def handle_invite(req, addr):
     extras = []
     expires = req.header("session-expires")
     if expires:
-        # Echo the client's session timer so it arms one on its side.
-        extras.append(f"Session-Expires: {expires}")
+        # Echo the client's session timer so it arms one on its side, or answer
+        # with SESSION_TIMER when a test wants the refresh inside the call.
+        agreed = f"{SESSION_TIMER};refresher=uac" if SESSION_TIMER else expires
+        extras.append(f"Session-Expires: {agreed}")
         extras.append("Supported: timer")
-        log("session timer:", expires)
+        log("session timer:", agreed)
     send(SOCK, build_response(req, 200, "OK", extra=extras, body=sdp, content_type="application/sdp"), addr)
     call_state["media_port"] = media_port
     call_state["dialog"] = {
