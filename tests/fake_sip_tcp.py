@@ -38,6 +38,9 @@ REINVITE_BAD_CODEC_AFTER = float(os.environ.get("REINVITE_BAD_CODEC_AFTER", "0")
 GLARE = os.environ.get("GLARE", "0") == "1"
 # Answer the caller's in-dialog re-INVITE with this status (0 = accept it).
 REJECT_REINVITE = int(os.environ.get("REJECT_REINVITE", "0"))
+# Swallow the caller's in-dialog re-INVITE without answering it at all, so the
+# transaction runs into its own timeout.
+IGNORE_REINVITE = os.environ.get("IGNORE_REINVITE") == "1"
 SRTP_LOCAL_INLINE = None
 
 _log = open(LOG_PATH, "w", buffering=1)
@@ -438,6 +441,9 @@ def handle(msg, send, state):
                 send(glare_invite(dialog))
                 send(response(msg, 491, "Request Pending"))
                 log("answered the caller's re-INVITE 491")
+                return
+            if IGNORE_REINVITE:
+                log("ignoring the caller's re-INVITE: no answer")
                 return
             if REJECT_REINVITE:
                 send(response(msg, REJECT_REINVITE, "Request Terminated"))

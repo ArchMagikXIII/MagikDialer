@@ -15,11 +15,11 @@ zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
 bash tests/integration_test.sh  # 109 checks, fake UDP SIP server
-bash tests/tcp_test.sh          # 83 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
+bash tests/tcp_test.sh          # 90 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
-bash tests/gui_smoke.sh         # 10 checks, real clicks/keys into the panel
+bash tests/gui_smoke.sh         # 11 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
 packaging/make-dist.sh          # release tarballs for four targets + SHA256SUMS
@@ -96,7 +96,7 @@ adds its own "rejected: CallRejected" line on top.
 ### Verification (2026-12-07)
 
 - `zig build`, `zig fmt --check src/` clean.
-- `tests/tcp_test.sh`: 83 checks, 0 failed. The fake server sends a
+- `tests/tcp_test.sh`: 90 checks, 0 failed. The fake server sends a
   `sendonly` re-INVITE two seconds into a call, ACKs the 200 and logs it; the
   checks cover the accepted hold, the SDP answer, `held: yes` in `status`, and
   that a later BYE still ends the call normally. Three more send an offer
@@ -105,7 +105,11 @@ adds its own "rejected: CallRejected" line on top.
   the re-anchor re-INVITE with one of its own. The caller answers that `491`,
   waits, retries with a new CSeq, and the retry re-anchors the call. Six
   more refuse the re-anchor with `487`: the client names the cancellation, the
-  re-anchor is reported failed, and the call stays up until BYE.
+  re-anchor is reported failed, and the call stays up until BYE. A last case
+  (`IGNORE_REINVITE=1`) swallows the re-anchor re-INVITE entirely: the
+  transaction has to run into its 8 s timeout, print `re-INVITE timed out: no
+  answer`, report the re-anchor failed with the error name and not claim the
+  call was re-established, with the call still active, unheld and BYE-able.
 - `tests/integration_test.sh`: 109 checks, 0 failed (3 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was

@@ -419,6 +419,60 @@ EOF
     check "487: BYE still ended the call" "grep -q 'BYE' '$slog'"
 }
 
+# The far end never answers a re-INVITE: the transaction has to run into its
+# own timeout, say so, and leave the call up rather than claiming a reconnect.
+run_reinvite_timeout_case() {
+    local cfg="$WORK/dialer-timeout.toml"
+    local slog="$WORK/server-timeout.log"
+
+    mkdir -p "$WORK/data-timeout"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25079
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-timeout"
+EOF
+
+    # The drop makes the caller re-anchor with a re-INVITE the server swallows.
+    IGNORE_REINVITE=1 DROP_AFTER=2 DROP_ONCE=1 LOG="$slog" MEDIA_PORT=26070 \
+        python3 tests/fake_sip_tcp.py 25079 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    # The re-INVITE waits 8 s for an answer, so the hangup comes after that.
+    ( sleep 14; echo status; sleep 1; echo hangup ) | timeout 30 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-timeout.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== re-INVITE never answered =="
+    check "timeout: call exited cleanly" "[ $rc -eq 0 ]"
+    check "timeout: the server saw the re-INVITE and stayed silent" \
+        "grep -q \"ignoring the caller's re-INVITE: no answer\" '$slog'"
+    check "timeout: the client reports the missing answer" \
+        "grep -q 're-INVITE timed out: no answer, call left as it was' '$WORK/call-timeout.log'"
+    check "timeout: the re-anchor was reported as failed" \
+        "grep -q 'call not re-established after reconnect: Timeout' '$WORK/call-timeout.log'"
+    check "timeout: the client did not claim a re-anchor" \
+        "! grep -q 'call re-established on the new signalling connection' '$WORK/call-timeout.log'"
+    check "timeout: the call stayed up and unheld" \
+        "grep -q 'state:      active' '$WORK/call-timeout.log' && ! grep -q 'held:       yes' '$WORK/call-timeout.log' && ! grep -q 'remote party hung up' '$WORK/call-timeout.log'"
+    check "timeout: BYE still ended the call" "grep -q 'BYE' '$slog'"
+}
+
 run_case tcp tcp 25070 0 26000
 run_case tls tls 25071 1 26010
 run_case opus tcp 25072 0 26020 opus true
@@ -428,6 +482,7 @@ run_reconnect_call_case
 run_reinvite_case
 run_glare_case
 run_reinvite_reject_case
+run_reinvite_timeout_case
 
 echo
 echo "final: passed: $pass   failed: $fail   skipped: $skips"

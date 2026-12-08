@@ -103,6 +103,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   timeout and `487` report that the call was left as it was, `481` reports
   that the dialog is gone, and a retry that stays `491` reports that the far
   end never gave way instead of one generic rejection line.
+- A re-INVITE the far end never answers is covered too: the transport suite
+  drops the signalling connection and has the fake server swallow the
+  re-anchor re-INVITE, so the client has to run into its own timeout, say the
+  call was left as it was, and keep the call up.
 - Typing into the GUI's new-conversation field is covered by the smoke test:
   the typed number has to replace the placeholder before Escape collapses the
   row.
