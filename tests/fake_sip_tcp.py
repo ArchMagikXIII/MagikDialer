@@ -50,6 +50,9 @@ REJECT_REINVITE = int(os.environ.get("REJECT_REINVITE", "0"))
 # Swallow the caller's in-dialog re-INVITE without answering it at all, so the
 # transaction runs into its own timeout.
 IGNORE_REINVITE = os.environ.get("IGNORE_REINVITE") == "1"
+# Refuse the initial INVITE with this status, the way a busy PBX does (0 = ring
+# and answer). The caller has to ACK the refusal inside its transaction.
+REJECT_CALL = int(os.environ.get("REJECT_CALL", "0"))
 SRTP_LOCAL_INLINE = None
 
 _log = open(LOG_PATH, "w", buffering=1)
@@ -319,6 +322,12 @@ def session_timer_extra():
     return [f"Session-Expires: {SESSION_TIMER};refresher=uac"] if SESSION_TIMER else []
 
 
+def cseq_of(msg):
+    """The CSeq number of a request or response, as a string."""
+    value = header(msg, "CSeq") or ""
+    return value.split()[0] if value else "?"
+
+
 def caller_direction(msg):
     """The SDP direction on a request: sendonly/inactive mean a held call."""
     body = msg.split(b"\r\n\r\n", 1)[-1]
@@ -509,6 +518,7 @@ def handle(msg, send, state):
                 send(glare_invite(dialog))
                 send(response(msg, 491, "Request Pending"))
                 log("answered the caller's re-INVITE 491")
+                state["expect_ack"] = cseq_of(msg)
                 return
             if IGNORE_REINVITE:
                 log("ignoring the caller's re-INVITE: no answer")
@@ -516,15 +526,16 @@ def handle(msg, send, state):
             if REJECT_REINVITE:
                 send(response(msg, REJECT_REINVITE, "Request Terminated"))
                 log(f"caller's re-INVITE answered {REJECT_REINVITE}")
+                state["expect_ack"] = cseq_of(msg)
                 return
             direction = caller_direction(msg)
-            cseq_header = header(msg, "CSeq") or ""
-            cseq_num = cseq_header.split()[0] if cseq_header else "?"
+            cseq_num = cseq_of(msg)
             log(f"caller's re-INVITE ({direction}) cseq {cseq_num}")
             if REFRESH_491 > state.get("refresh_491s", 0):
                 state["refresh_491s"] = state.get("refresh_491s", 0) + 1
                 send(response(msg, 491, "Request Pending"))
                 log(f"answered the caller's refresh 491 (cseq {cseq_num})")
+                state["expect_ack"] = cseq_num
                 return
             if REFRESH_GLARE and not state.get("refresh_glared"):
                 # Hold the caller's offer unanswered and cross it with our own:
@@ -547,6 +558,15 @@ def handle(msg, send, state):
                 MEDIA.target = (ip, port)
             send(response(msg, 200, "OK", body=answer_sdp(), extra=session_timer_extra()))
             log(f"re-INVITE accepted (cseq {cseq_num})")
+            return
+        if REJECT_CALL:
+            # A refused call is ACKed by the caller's transaction, not by the
+            # ACK that follows a 2xx: without it a UDP far end keeps sending
+            # the refusal until its timer F fires.
+            reason = "Busy Here" if REJECT_CALL == 486 else "Rejected"
+            send(response(msg, REJECT_CALL, reason))
+            log(f"call refused {REJECT_CALL} {reason}")
+            state["expect_ack"] = cseq_of(msg)
             return
         SRTP_LOCAL_INLINE = None
         if SRTP:
@@ -582,6 +602,10 @@ def handle(msg, send, state):
             threading.Thread(target=send_reinvite, args=(send, dialog), daemon=True).start()
     elif method == "ACK":
         log("ACK received")
+        want = state.get("expect_ack")
+        if want and cseq_of(msg) == want:
+            state.pop("expect_ack", None)
+            log(f"ACK for the refused INVITE (cseq {want})")
     elif method == "BYE":
         MEDIA.streaming = False
         send(response(msg, 200, "OK"))

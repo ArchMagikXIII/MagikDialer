@@ -359,6 +359,8 @@ EOF
         "grep -q \"answered the caller's re-INVITE 491\" '$slog'"
     check "glare: the caller refused our overlapping offer with 491" \
         "grep -q 'our glare re-INVITE answered 491' '$slog'"
+    check "glare: the caller ACKed the 491 it got" \
+        "grep -q 'ACK for the refused INVITE (cseq' '$slog'"
     check "glare: the caller retried after a random wait" \
         "grep -q 're-INVITE glare: retrying in' '$WORK/call-glare.log'"
     check "glare: the retry was accepted" "grep -q 're-INVITE accepted' '$slog'"
@@ -483,6 +485,8 @@ EOF
     check "refresh 491: the retry was accepted" "grep -q 're-INVITE accepted' '$slog'"
     check "refresh 491: the retry carried a fresh CSeq" \
         "[ -n '$refused' ] && [ -n '$retried' ] && [ '$retried' -gt '$refused' ]"
+    check "refresh 491: the refused refresh was ACKed" \
+        "grep -q 'ACK for the refused INVITE (cseq $refused)' '$slog'"
     check "refresh 491: the refresh did not fail" \
         "! grep -q 'session refresh failed' '$WORK/call-rretry.log'"
     check "refresh 491: the timer kept refreshing after the retry" \
@@ -490,6 +494,108 @@ EOF
     check "refresh 491: the call stayed up and unheld" \
         "grep -q 'state:      active' '$WORK/call-rretry.log' && ! grep -q 'held:       yes' '$WORK/call-rretry.log' && ! grep -q 'session timer expired' '$WORK/call-rretry.log'"
     check "refresh 491: BYE still ended the call" "grep -q 'BYE' '$slog'"
+}
+
+# Glare that does not clear: the far end refuses both the refresh and its
+# retry, so the client reports the collision by name, backs off for a minute
+# instead of hanging up, and ACKs both refusals.
+run_refresh_collision_case() {
+    local cfg="$WORK/dialer-rcoll.toml"
+    local slog="$WORK/server-rcoll.log"
+
+    mkdir -p "$WORK/data-rcoll"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25081
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-rcoll"
+EOF
+
+    # Every refresh is refused, so the retry after the wait is refused too and
+    # the client has to give up on this interval rather than the call.
+    REFRESH_491=99 SESSION_TIMER=4 LOG="$slog" MEDIA_PORT=26081 \
+        python3 tests/fake_sip_tcp.py 25081 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    ( sleep 9; echo status; sleep 1; echo hangup ) | timeout 30 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-rcoll.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== session refresh still colliding after the retry =="
+    check "refresh collision: call exited cleanly" "[ $rc -eq 0 ]"
+    check "refresh collision: both attempts were refused" \
+        "[ \$(grep -c 'answered the caller.s refresh 491' '$slog') -eq 2 ]"
+    check "refresh collision: the client names the second collision" \
+        "grep -q 're-INVITE still colliding after the retry (491 Request Pending)' '$WORK/call-rcoll.log'"
+    check "refresh collision: the client backs off instead of hanging up" \
+        "grep -q 'session refresh failed: CallRejected; retrying in a minute' '$WORK/call-rcoll.log'"
+    check "refresh collision: both refusals were ACKed" \
+        "[ \$(grep -c 'ACK for the refused INVITE' '$slog') -eq 2 ]"
+    check "refresh collision: the call stayed up and unheld" \
+        "grep -q 'state:      active' '$WORK/call-rcoll.log' && ! grep -q 'held:       yes' '$WORK/call-rcoll.log' && ! grep -q 'session timer expired' '$WORK/call-rcoll.log'"
+    check "refresh collision: BYE still ended the call" "grep -q 'BYE' '$slog'"
+}
+
+# A call the far end refuses outright: the refusal is ACKed inside the INVITE
+# transaction (there is no dialog to ACK it in), and nothing rings.
+run_refused_call_case() {
+    local cfg="$WORK/dialer-refused.toml"
+    local slog="$WORK/server-refused.log"
+
+    mkdir -p "$WORK/data-refused"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25082
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-refused"
+EOF
+
+    REJECT_CALL=486 LOG="$slog" MEDIA_PORT=26082 \
+        python3 tests/fake_sip_tcp.py 25082 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    timeout 20 "$BIN" --config "$cfg" call 1002 >"$WORK/call-refused.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== call refused by the far end =="
+    check "refused call: the command failed" "[ $rc -ne 0 ]"
+    check "refused call: the server refused it" "grep -q 'call refused 486 Busy Here' '$slog'"
+    check "refused call: the client names the status" \
+        "grep -q 'call rejected: 486 Busy Here' '$WORK/call-refused.log'"
+    check "refused call: the refusal was ACKed" \
+        "grep -q 'ACK for the refused INVITE (cseq' '$slog'"
+    check "refused call: no dialog was reported" \
+        "! grep -q 'call connected' '$WORK/call-refused.log'"
 }
 
 # The far end cancels our re-INVITE with 487: it is not a glare and cannot be
@@ -538,6 +644,8 @@ EOF
         "grep -q 're-INVITE cancelled by the far end (487 Request Terminated)' '$WORK/call-reject.log'"
     check "487: the re-anchor was reported as failed" \
         "grep -q 'call not re-established after reconnect: CallRejected' '$WORK/call-reject.log'"
+    check "487: the rejection was ACKed" \
+        "grep -q 'ACK for the refused INVITE (cseq' '$slog'"
     check "487: the call stayed up" \
         "grep -q 'call connected' '$WORK/call-reject.log' && ! grep -q 'remote party hung up' '$WORK/call-reject.log'"
     check "487: BYE still ended the call" "grep -q 'BYE' '$slog'"
@@ -607,6 +715,8 @@ run_reinvite_case
 run_glare_case
 run_refresh_glare_case
 run_refresh_retry_case
+run_refresh_collision_case
+run_refused_call_case
 run_reinvite_reject_case
 run_reinvite_timeout_case
 

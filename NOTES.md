@@ -15,7 +15,7 @@ zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
 bash tests/integration_test.sh  # 123 checks, fake UDP SIP server
-bash tests/tcp_test.sh          # 109 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
+bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
@@ -93,6 +93,23 @@ again says the far end never gave way. `reinviteTry()` reports the timeout so
 the caller does not also print the error name, and `toggleHold()` no longer
 adds its own "rejected: CallRejected" line on top.
 
+### A refused INVITE is ACKed
+
+Only a `200` was ever acknowledged. Every other final answer to an INVITE we
+sent - `486 Busy Here`, `487`, `488`, `491`, and the `401`/`407` challenge
+that starts an authenticated call - was left unacknowledged, though RFC 3261
+17.1.1.3 makes that ACK part of the INVITE transaction. Over TCP the far end
+simply gave up; over UDP it retransmitted the refusal until its timer F
+fired, and with it the whole transaction stayed open. `transact()` now sends
+the ACK itself, before it hands the response back, so every caller (initial
+call, re-anchor, hold/resume, session refresh) is covered by one change.
+`ackRefused()` copies the INVITE's header block and rewrites only what differs
+for a non-2xx ACK: the request line becomes `ACK`, the CSeq method becomes
+`ACK`, and the To tag comes from the response. The Via branch and the CSeq
+number stay the INVITE's, which is what makes it the same transaction; a new
+branch (what `buildAck()` does for the 2xx case) would be wrong here. The body
+and its `Content-Type` are dropped and `Content-Length: 0` is sent instead.
+
 ### Checking hold on a real PBX
 
 Everything above is exercised against the fake servers, which answer the way
@@ -126,7 +143,7 @@ things to look at:
 ### Verification (2026-12-07)
 
 - `zig build`, `zig fmt --check src/` clean.
-- `tests/tcp_test.sh`: 109 checks, 0 failed. The fake server sends a
+- `tests/tcp_test.sh`: 124 checks, 0 failed. The fake server sends a
   `sendonly` re-INVITE two seconds into a call, ACKs the 200 and logs it; the
   checks cover the accepted hold, the SDP answer, `held: yes` in `status`, and
   that a later BYE still ends the call normally. Three more send an offer
@@ -156,6 +173,18 @@ things to look at:
   re-INVITE (sendrecv) cseq N`. No `session refresh failed` is logged, the
   re-armed timer sends at least one further refresh, `status` still says
   `state:      active` without the hold, nothing expires, and BYE ends it.
+  Refusals are checked for their ACK too (2026-12-08): the fake server now
+  records the CSeq it refused and logs `ACK for the refused INVITE (cseq N)`
+  when an ACK with that number arrives, and the cases assert it for the `487`,
+  both glare `491`s and the refused session refresh. Seven more make the glare
+  permanent (`REFRESH_491=99`): the refresh and its retry are both refused, the
+  client says `re-INVITE still colliding after the retry`, backs off with
+  `session refresh failed: CallRejected; retrying in a minute` instead of
+  hanging up, ACKs both refusals, and the call is still active and unheld when
+  BYE ends it. Five more (`REJECT_CALL=486`) refuse the call outright: the
+  command exits non-zero, prints `call rejected: 486 Busy Here` and `call
+  rejected by the far end`, the refusal is ACKed with the INVITE's own CSeq,
+  and no dialog is ever reported.
 - `tests/integration_test.sh`: 123 checks, 0 failed (17 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
@@ -205,6 +234,13 @@ things to look at:
   109/109. The change is in `tests/fake_sip_tcp.py` and `tests/tcp_test.sh`
   only, so the UDP integration, panel, stress and unit suites were not
   re-run; the binary was rebuilt (`zig build`) before the run.
+- After the non-2xx ACK landed in `transact()`, the whole suite was run
+  against a rebuilt binary: `zig fmt --check src/` clean, `zig test
+  src/main.zig -lc` 139/139, integration 123/123, TCP 124/124, panel 73/73,
+  stress 3/3 (180 calls, 0 aborted). The ACK fix is exercised through the
+  fake servers rather than only by reading the code: the refused-call case
+  shows the ACK going out with the INVITE's CSeq, and the `487`/`491` cases
+  show it after a refusal inside a dialog.
 - `tests/gui_smoke.sh` was run again on 2026-12-08 while cutting the tag -
   11 passed, 0 failed, no skips - so the panel was driven, not just compiled.
 
@@ -229,20 +265,16 @@ things to look at:
 
 ### Known gaps
 
-- A non-2xx final response to our own INVITE is never ACKed. Both ACK call
-  sites (`src/endpoint.zig:1959` for the call, `:2400` for a re-INVITE) are on
-  the 2xx path, and `transact()` (`:2952`) hands the response back without one,
-  though RFC 3261 17.1.1.3 has the client transaction ACK a `491`/`487`/`488`.
-  Over TCP nothing notices; over UDP the far end retransmits that response
-  until 64*T1 and the dialer ignores it, and no test can see it because neither
-  fake server retransmits a final response.
-- `re-INVITE still colliding after the retry` (`src/endpoint.zig:2394`) has no
-  check: it needs a far end that refuses two refreshes in a row. The new
-  `REFRESH_491=<n>` counter already allows `REFRESH_491=2`, but no case uses it.
+- The retransmission the ACK prevents is still not tested: neither fake server
+  retransmits a final response, so the suites show the ACK arriving, not a
+  far end that stops resending once it does.
 - `tests/fake_sip_server.py` (UDP) has no knob for a refused in-dialog
-  re-INVITE, so every refusal and glare path is only exercised over TCP; the
+  re-INVITE or a refused call, so those paths are exercised only over TCP; the
   client code is transport-agnostic, so the TCP cases cover the branches but
   not the UDP transport.
+- The fake TCP server answers the caller's `491` with no ACK of its own when
+  the *client* refuses the server's overlapping offer: it never ACKs its own
+  refused in-dialog INVITE, which no check looks at.
 
 ## Previous increment: local transcription, no API key needed (complete)
 

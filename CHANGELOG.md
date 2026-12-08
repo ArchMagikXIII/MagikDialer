@@ -6,8 +6,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Nothing user-visible has changed since `0.2.0`: the entries below are test and
-verification work, so the next release is a patch (`0.2.1`) whenever it is cut.
+One signalling fix is in here, so the next release is the patch `0.2.1`; the
+rest of the entries are test and verification work.
 
 ### Added
 
@@ -33,6 +33,23 @@ verification work, so the next release is a patch (`0.2.1`) whenever it is cut.
   (`REFRESH_491=1`), and the suite checks the client names the glare, retries
   with a fresh CSeq after its wait, re-arms the timer from the `200`, and
   keeps the call up and unheld with no expiry.
+- Refusals are covered end to end over TCP: the fake server now records the
+  CSeq it refused and logs the ACK that answers it, so the suite checks the
+  ACK for a refused call (`REJECT_CALL=486`), a `487`, and both `491`s of a
+  refresh. Glare that never clears (`REFRESH_491=99`) is covered too: the
+  retry is refused as well, and the client reports the second collision and
+  backs off for a minute instead of hanging up.
+
+### Fixed
+
+- An INVITE refused with a non-2xx final response is now ACKed inside its own
+  transaction, the way RFC 3261 17.1.1.3 requires: a busy (`486`), cancelled
+  (`487`), refused (`488`) or colliding (`491`) answer, and the `401`/`407`
+  challenge that starts an authenticated call. The ACK reuses the INVITE's
+  Via branch and CSeq, as the transaction requires, and takes only the To tag
+  from the response. Without it a UDP far end kept retransmitting the refusal
+  until its timer F fired, and a call that was turned down never finished its
+  transaction.
 
 ## [0.2.0] - 2026-12-08
 

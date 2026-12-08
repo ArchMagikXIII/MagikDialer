@@ -2968,6 +2968,10 @@ pub const Endpoint = struct {
                     resp.deinit();
                     continue;
                 }
+                // RFC 3261 17.1.1.3: a non-2xx final response to an INVITE
+                // ends the transaction only once it has been ACKed, so the
+                // ACK is sent here rather than by each caller.
+                if (method == .invite and resp.status >= 300) self.ackRefused(raw, &resp);
                 return resp;
             }
             if (self.stream == null and util.monoMs() >= resend_at and attempts < 6) {
@@ -2977,6 +2981,39 @@ pub const Endpoint = struct {
             }
         }
         return error.Timeout;
+    }
+
+    /// ACK a refused INVITE. Unlike the ACK after a 2xx, this one belongs to
+    /// the INVITE transaction: it reuses the INVITE's Via branch and CSeq
+    /// number, and takes only the To tag from the response (RFC 3261
+    /// 17.1.1.3). A far end that does not get it retransmits the refusal
+    /// until its timer F fires.
+    fn ackRefused(self: *Endpoint, invite_raw: []const u8, resp: *const sip.Message) void {
+        var invite = sip.parse(self.allocator, invite_raw) catch return;
+        defer invite.deinit();
+        if (!invite.is_request) return;
+
+        var b = sip.Builder.init(self.allocator);
+        defer b.deinit();
+        b.startRequest(.ack, invite.uri) catch return;
+        for (invite.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "To")) {
+                b.header("To", resp.get("to") orelse h.value) catch return;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "CSeq")) {
+                const cs = invite.getCSeq() orelse return;
+                b.headerFmt("CSeq", "{d} ACK", .{cs.number}) catch return;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "Content-Type") or
+                std.ascii.eqlIgnoreCase(h.name, "Content-Length"))
+            {
+                continue;
+            } else {
+                b.header(h.name, h.value) catch return;
+            }
+        }
+        b.header("Content-Length", "0") catch return;
+        const ack = b.finish() catch return;
+        defer self.allocator.free(ack);
+        self.sendRaw(ack) catch {};
     }
 
     fn waitResponse(self: *Endpoint, method: sip.Method, cseq: u32, timeout_ms: u64) ?sip.Message {
