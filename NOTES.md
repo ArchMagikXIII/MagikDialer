@@ -264,6 +264,19 @@ things to look at:
 
 ### The release
 
+- `v0.2.1` is tagged on `fdc6717`; the release workflow (`48114064741`) is
+  green and the release carries the same four tarballs and `SHA256SUMS` as
+  `0.2.0`. CI on that commit (run `48114060017`) is green too.
+- Both Linux tarballs were downloaded and `sha256sum -c SHA256SUMS` passes;
+  the extracted `x86_64` binary reports `voipdialer 0.2.1`.
+- `packaging/PKGBUILD` is at `pkgver=0.2.1` with the published sums, and
+  `.SRCINFO` was regenerated from it with `makepkg --printsrcinfo`.
+  `makepkg -f` built `voipdialer-bin 0.2.1-1` from the release tarball, so the
+  sums match.
+- The `v0.2.1` release body is still the workflow's generated compare link.
+  Pasting the notes from `release-notes-0.2.0.md` needs an authenticated call
+  and this environment has neither `gh` nor a token, so that one edit is left
+  for the maintainer.
 - `v0.2.0` is tagged on `79dfdae`; the release workflow (`48007508198`) is
   green and the release carries the four tarballs and `SHA256SUMS`.
 - CI on that commit is green too (run `48007505036`, number 34: format, both
