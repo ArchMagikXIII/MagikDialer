@@ -287,7 +287,8 @@ the detected audio devices), `settings_applied` with the new account/domain
 after a save, the `contacts`/`threads`/`thread`/`history` snapshots (a thread
 row is counted and labelled by the newest message holding the query words; a
 call carries its `id`, its `talk` line - or `null` before it has a transcript -
-and its summary), the `transcript` reply the Calls tab gets for one of those ids
+its `turns` count (`null` without one) and its summary), the `transcript` reply
+the Calls tab gets for one of those ids
 (`text` is the stored transcript, or `null` when the call has none), the
 `probe` reply from the Setup tab's mic test (`ok`, `silent`, `none` or
 `failed`, and the message the tab shows), one `sms` acknowledgement per queued
@@ -612,10 +613,10 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 133 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
-bash tests/integration_test.sh # 100 end-to-end checks against a fake UDP SIP server
+zig build test                 # 137 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+bash tests/integration_test.sh # 106 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 72 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/panel_test.sh       # 73 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows

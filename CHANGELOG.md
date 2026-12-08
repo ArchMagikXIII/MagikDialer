@@ -64,6 +64,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   time in the call record, and `turns: N` under a labelled one: the number of
   turns the transcript was cut into, which is the number of transcriber runs
   it cost (one per utterance with `ai.split_turns`, one per side without it).
+  The `history` snapshot carries the same count as `turns` (`null` when the
+  call has no transcript), so a panel can show it without reading the text.
   `voipdialer summarize` logs the same count after transcribing.
 - The GUI call list (`gui/shell.qml` and `gui/panel.html`) shows that talk
   time under each call that has a transcript, from the same `talk` field the

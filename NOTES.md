@@ -13,11 +13,11 @@ Last updated: 2026-12-07.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 133 tests passed"
-bash tests/integration_test.sh  # 100 checks, fake UDP SIP server
+zig test src/main.zig -lc       # same tests, prints "All 137 tests passed"
+bash tests/integration_test.sh  # 106 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
-bash tests/panel_test.sh        # 72 checks, the browser panel's HTTP API
+bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
@@ -2346,7 +2346,8 @@ Verified working end to end against fake servers:
   dialer restart.
 
 - SIP over UDP, TCP and TLS (RFC 3261 framing, self-signed certs with
-  `tls_verify = false`), automatic reconnect + re-register over TCP/TLS.
+  `tls_verify = false`), automatic reconnect + re-register over TCP/TLS,
+  session timers (RFC 4028) and PRACK (RFC 3262).
 - Digest auth (MD5, `qop=auth`), OPTIONS, REGISTER, INVITE/ACK/BYE, CANCEL →
   487, duplicate INVITEs, inbound calls, RFC 4733 DTMF, MESSAGE both ways.
 - PCMU, PCMA, G.722, Opus (PT 111, 16 kHz); 20 ms packetisation, jitter
@@ -2356,29 +2357,40 @@ Verified working end to end against fake servers:
   directions.
 - H.264 video via ffmpeg/ffplay (experimental, single NAL + FU-A).
 - Contacts (JSON/HTML/CSV, chunked HTTPS responses), local call/message
-  history in JSON-lines, AI transcription + summary via an
-  OpenAI-compatible API.
+  history in JSON-lines with a search over calls and messages, AI
+  transcription (an OpenAI-compatible endpoint or a local
+  `ai.transcribe_cmd`) and summaries via the chat API.
 
-Known limitations (kept in sync with README):
+Known limitations (kept in sync with README's "Limitations" list):
 
-- One signalling connection, one call; no hold, transfer, conferencing, or
-  re-INVITE media change (re-INVITE gets `488 Not Acceptable`).
+- One signalling connection and at most two calls: an active one and one on
+  hold behind it (call waiting). A third caller gets `486`, and there is no
+  conferencing. Hold/resume, blind transfer and the session-timer refresh are
+  sent as our own re-INVITE/REFER; a re-INVITE *from* the far end still gets
+  `488 Not Acceptable`, so remote hold is not supported, and a transfer's
+  progress is not followed (`Refer-Sub: false`).
 - The GUI covers dialling, contacts (with sync), message threads (with AI
-  summaries), hold, recording, call history and a Setup tab that edits the
-  config and applies it without restarting the dialer.
-- A re-INVITE *from* the far end is still answered `488`, so remote hold and
-  session timers do not work.
-- No DNS SRV/NAPTR.
-- A TCP/TLS reconnect does not preserve an active call (dialog and media end).
+  summaries), hold, recording, call history with search, and a Setup tab that
+  edits the config and applies it without restarting the dialer.
+- No DNS SRV/NAPTR (A/AAAA only).
+- A TCP/TLS reconnect restores signalling and re-registers but does not
+  preserve an active call (its dialog and media end).
 - RTCP is audio-only SR/RR (loss, jitter and RTT in `s`), carried as
   SRTCP on an encrypted call: no AVPF feedback, and nothing for video.
 - No ICE/STUN/TURN; SRTP is SDES-only (no DTLS-SRTP, re-keying); video is
   never encrypted.
 - Opus is mono; G.722 uses the 8 kHz interworking mode.
-- No local speech-to-text.
-- Windows: the console binary cross-compiles and uses WASAPI for audio, but it
-  has never run on real Windows, always uses the default audio devices, and
-  the Quickshell panel is Linux-only.
+- Video is H.264 only and experimental; received video needs `ffplay`.
+- Summaries still need an external chat API; only transcription can be local.
+  Speaker labels come from the two recording channels, not the model
+  (`ai.split_turns` cuts the recording into turns at one run each).
+- Windows: the console binary cross-compiles and has a WASAPI audio backend
+  plus the `%APPDATA%` config fallback, but none of it has run on real
+  Windows; it always uses the default audio devices, and the GUI there is the
+  browser panel rather than a native window.
+- The browser panel is guarded by a per-launch token in its printed URL, not
+  by a login: anyone who reads that URL can drive the dialer until the
+  process exits.
 
 ## Environment notes (this machine)
 

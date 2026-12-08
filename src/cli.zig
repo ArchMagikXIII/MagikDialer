@@ -2786,6 +2786,14 @@ fn ipcHistory(store: *Store, out: anytype, limit: usize, query: []const []const 
         } else {
             try out.writeAll("null");
         }
+        // How many turns that transcript was cut into, counted back out of it
+        // as `calls` prints them; null when the call kept no transcript.
+        try out.writeAll(",\"turns\":");
+        if (ai.transcriptTurns(rec.transcript)) |turns| {
+            try out.print("{d}", .{turns});
+        } else {
+            try out.writeAll("null");
+        }
         // The line that matched, so a filtered row can say why it is there.
         try out.writeAll(",\"match\":");
         if (callMatchLine(rec, query)) |line| {
@@ -3120,6 +3128,10 @@ test "ipc conversation and history lines are valid json" {
             try std.testing.expectEqual(@as(i64, 61), items[0].object.get("duration").?.integer);
             try std.testing.expectEqualStrings("Me 4s, Peer 2s", items[0].object.get("talk").?.string);
             try std.testing.expect(items[1].object.get("talk").? == .null);
+            // The stored transcript holds two turns, and a row without one
+            // says null rather than zero.
+            try std.testing.expectEqual(@as(i64, 2), items[0].object.get("turns").?.integer);
+            try std.testing.expect(items[1].object.get("turns").? == .null);
             // No query, no excerpt to explain.
             try std.testing.expect(items[0].object.get("match").? == .null);
             try std.testing.expect(items[1].object.get("match").? == .null);
