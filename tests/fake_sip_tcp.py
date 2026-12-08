@@ -42,6 +42,9 @@ SESSION_TIMER = os.environ.get("SESSION_TIMER")
 # Withhold the caller's first re-INVITE and cross it with our own offer, then
 # answer it once ours has been refused: the caller's refresh is in flight.
 REFRESH_GLARE = os.environ.get("REFRESH_GLARE") == "1"
+# Refuse the caller's session refresh this many times with 491, as a far end
+# whose own offer is in flight does; the client has to wait and try again.
+REFRESH_491 = int(os.environ.get("REFRESH_491", "0"))
 # Answer the caller's in-dialog re-INVITE with this status (0 = accept it).
 REJECT_REINVITE = int(os.environ.get("REJECT_REINVITE", "0"))
 # Swallow the caller's in-dialog re-INVITE without answering it at all, so the
@@ -515,7 +518,14 @@ def handle(msg, send, state):
                 log(f"caller's re-INVITE answered {REJECT_REINVITE}")
                 return
             direction = caller_direction(msg)
-            log(f"caller's re-INVITE ({direction})")
+            cseq_header = header(msg, "CSeq") or ""
+            cseq_num = cseq_header.split()[0] if cseq_header else "?"
+            log(f"caller's re-INVITE ({direction}) cseq {cseq_num}")
+            if REFRESH_491 > state.get("refresh_491s", 0):
+                state["refresh_491s"] = state.get("refresh_491s", 0) + 1
+                send(response(msg, 491, "Request Pending"))
+                log(f"answered the caller's refresh 491 (cseq {cseq_num})")
+                return
             if REFRESH_GLARE and not state.get("refresh_glared"):
                 # Hold the caller's offer unanswered and cross it with our own:
                 # the caller has a session refresh in flight, so its answer to
@@ -536,7 +546,7 @@ def handle(msg, send, state):
             if port:
                 MEDIA.target = (ip, port)
             send(response(msg, 200, "OK", body=answer_sdp(), extra=session_timer_extra()))
-            log("re-INVITE accepted")
+            log(f"re-INVITE accepted (cseq {cseq_num})")
             return
         SRTP_LOCAL_INLINE = None
         if SRTP:

@@ -28,6 +28,11 @@ verification work, so the next release is a patch (`0.2.1`) whenever it is cut.
   `sendonly` offer, so the caller has to refuse that offer `491` and say its
   own is pending, then accept the far end's retry once the refresh completes.
   The timer keeps refreshing the now-held call over the same connection.
+- A session refresh the far end refuses with `491` is covered over TCP: the
+  fake server answers the first `sendrecv` refresh with `491`
+  (`REFRESH_491=1`), and the suite checks the client names the glare, retries
+  with a fresh CSeq after its wait, re-arms the timer from the `200`, and
+  keeps the call up and unheld with no expiry.
 
 ## [0.2.0] - 2026-12-08
 

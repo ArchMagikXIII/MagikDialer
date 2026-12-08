@@ -430,6 +430,68 @@ EOF
     check "refresh glare: BYE still ended the call" "grep -q 'BYE' '$slog'"
 }
 
+# The far end answers the caller's session refresh with 491, as it would if it
+# had its own offer in flight: the client has to back out, wait the random
+# 2.1-4 s, retry with a fresh CSeq, and re-arm the timer from the answer.
+run_refresh_retry_case() {
+    local cfg="$WORK/dialer-rretry.toml"
+    local slog="$WORK/server-rretry.log"
+
+    mkdir -p "$WORK/data-rretry"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25080
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-rretry"
+EOF
+
+    # A 4 s timer refreshes at 2 s; the server refuses that refresh once and
+    # accepts the retry, which re-arms the timer for another refresh 2 s later.
+    REFRESH_491=1 SESSION_TIMER=4 LOG="$slog" MEDIA_PORT=26080 \
+        python3 tests/fake_sip_tcp.py 25080 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    ( sleep 11; echo status; sleep 1; echo hangup ) | timeout 30 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-rretry.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    local refused retried
+    refused=$(grep -o 'answered the caller.s refresh 491 (cseq [0-9]*' "$slog" | head -1 | grep -o '[0-9]*$')
+    retried=$(grep -o 're-INVITE accepted (cseq [0-9]*' "$slog" | head -1 | grep -o '[0-9]*$')
+
+    echo "== session refresh refused 491 =="
+    check "refresh 491: call exited cleanly" "[ $rc -eq 0 ]"
+    check "refresh 491: the server refused the caller's refresh" \
+        "grep -q 'answered the caller.s refresh 491' '$slog'"
+    check "refresh 491: the client says it will retry after a wait" \
+        "grep -q 're-INVITE glare: retrying in' '$WORK/call-rretry.log'"
+    check "refresh 491: the retry was accepted" "grep -q 're-INVITE accepted' '$slog'"
+    check "refresh 491: the retry carried a fresh CSeq" \
+        "[ -n '$refused' ] && [ -n '$retried' ] && [ '$retried' -gt '$refused' ]"
+    check "refresh 491: the refresh did not fail" \
+        "! grep -q 'session refresh failed' '$WORK/call-rretry.log'"
+    check "refresh 491: the timer kept refreshing after the retry" \
+        "[ \$(grep -c 'caller.s re-INVITE (sendrecv' '$slog') -ge 3 ]"
+    check "refresh 491: the call stayed up and unheld" \
+        "grep -q 'state:      active' '$WORK/call-rretry.log' && ! grep -q 'held:       yes' '$WORK/call-rretry.log' && ! grep -q 'session timer expired' '$WORK/call-rretry.log'"
+    check "refresh 491: BYE still ended the call" "grep -q 'BYE' '$slog'"
+}
+
 # The far end cancels our re-INVITE with 487: it is not a glare and cannot be
 # retried, so the client says so by name and leaves the call up.
 run_reinvite_reject_case() {
@@ -544,6 +606,7 @@ run_reconnect_call_case
 run_reinvite_case
 run_glare_case
 run_refresh_glare_case
+run_refresh_retry_case
 run_reinvite_reject_case
 run_reinvite_timeout_case
 

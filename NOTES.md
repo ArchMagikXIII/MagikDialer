@@ -15,7 +15,7 @@ zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
 bash tests/integration_test.sh  # 123 checks, fake UDP SIP server
-bash tests/tcp_test.sh          # 100 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
+bash tests/tcp_test.sh          # 109 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
@@ -126,7 +126,7 @@ things to look at:
 ### Verification (2026-12-07)
 
 - `zig build`, `zig fmt --check src/` clean.
-- `tests/tcp_test.sh`: 100 checks, 0 failed. The fake server sends a
+- `tests/tcp_test.sh`: 109 checks, 0 failed. The fake server sends a
   `sendonly` re-INVITE two seconds into a call, ACKs the 200 and logs it; the
   checks cover the accepted hold, the SDP answer, `held: yes` in `status`, and
   that a later BYE still ends the call normally. Three more send an offer
@@ -149,6 +149,13 @@ things to look at:
   caller accepts. `status` says `held:       yes`, the timer keeps refreshing
   the now-held call over the same connection (`caller's re-INVITE
   (sendonly)`), nothing times out, and BYE still ends the call.
+  Nine more (2026-12-08) refuse the caller's `sendrecv` session refresh once
+  with `491` (`REFRESH_491=1`), the far end's own offer being in flight: the
+  client logs `re-INVITE glare: retrying in`, waits the random 2.1-4 s, and
+  retries with a higher CSeq, which the server accepts and logs as `caller's
+  re-INVITE (sendrecv) cseq N`. No `session refresh failed` is logged, the
+  re-armed timer sends at least one further refresh, `status` still says
+  `state:      active` without the hold, nothing expires, and BYE ends it.
 - `tests/integration_test.sh`: 123 checks, 0 failed (17 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
@@ -194,6 +201,10 @@ things to look at:
 - The whole suite was re-run on 2026-12-08 after the hold-audio and timer
   cases: `zig test src/main.zig -lc` 139/139, integration 123/123, TCP 100/100,
   panel 73/73, stress 3/3 (180 calls, 0 aborted).
+- The TCP suite was re-run again the same day after the refresh-`491` case:
+  109/109. The change is in `tests/fake_sip_tcp.py` and `tests/tcp_test.sh`
+  only, so the UDP integration, panel, stress and unit suites were not
+  re-run; the binary was rebuilt (`zig build`) before the run.
 - `tests/gui_smoke.sh` was run again on 2026-12-08 while cutting the tag -
   11 passed, 0 failed, no skips - so the panel was driven, not just compiled.
 
@@ -215,6 +226,23 @@ things to look at:
 - The `doctor` version assertion in `tests/integration_test.sh` names `0.2.0`
   now: `zig fmt --check` clean, `zig test src/main.zig -lc` 139/139 and
   `tests/integration_test.sh` 109/109 after the bump.
+
+### Known gaps
+
+- A non-2xx final response to our own INVITE is never ACKed. Both ACK call
+  sites (`src/endpoint.zig:1959` for the call, `:2400` for a re-INVITE) are on
+  the 2xx path, and `transact()` (`:2952`) hands the response back without one,
+  though RFC 3261 17.1.1.3 has the client transaction ACK a `491`/`487`/`488`.
+  Over TCP nothing notices; over UDP the far end retransmits that response
+  until 64*T1 and the dialer ignores it, and no test can see it because neither
+  fake server retransmits a final response.
+- `re-INVITE still colliding after the retry` (`src/endpoint.zig:2394`) has no
+  check: it needs a far end that refuses two refreshes in a row. The new
+  `REFRESH_491=<n>` counter already allows `REFRESH_491=2`, but no case uses it.
+- `tests/fake_sip_server.py` (UDP) has no knob for a refused in-dialog
+  re-INVITE, so every refusal and glare path is only exercised over TCP; the
+  client code is transport-agnostic, so the TCP cases cover the branches but
+  not the UDP transport.
 
 ## Previous increment: local transcription, no API key needed (complete)
 
