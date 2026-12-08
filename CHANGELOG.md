@@ -6,6 +6,17 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A large PBX phone book now syncs and loads in linear time. `contacts sync`
+  refused any response over 4 MiB and the directory this was tried against is
+  41010 entries, 5.3 MB of JSON, so the sync failed outright; the contacts
+  fetch now allows 32 MiB. The cache also kept itself free of duplicate
+  numbers by scanning every entry already read, which made loading quadratic:
+  listing that directory took 12 s in a `ReleaseSafe` build and takes 0.26 s
+  now, and its import went from 34 s to 2 s. The first line for a number still
+  wins, and the kept entries are unchanged.
+
 ## [0.2.1] - 2026-12-08
 
 A patch with one signalling fix and the test coverage that came with it.

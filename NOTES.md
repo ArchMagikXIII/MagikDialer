@@ -13,7 +13,7 @@ Last updated: 2026-12-08.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
+zig test src/main.zig -lc       # same tests, prints "All 140 tests passed"
 bash tests/integration_test.sh  # 135 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
@@ -261,6 +261,37 @@ things to look at:
   script only.
 - `tests/gui_smoke.sh` was run again on 2026-12-08 while cutting the tag -
   11 passed, 0 failed, no skips - so the panel was driven, not just compiled.
+
+### A real phone book, not a test fixture
+
+- The first real PBX the dialer was pointed at (`10.0.0.145`, UDP, one
+  extension) registers and calls, and its phone book is a single JSON document
+  of 41010 entries, 5.3 MB, served over plain HTTP on the LAN. Three things
+  only showed up against data that size:
+  - `contacts sync` refused it: `http.GetOptions.max_bytes` defaults to 4 MiB,
+    which is below that directory. The contacts fetch now asks for 32 MiB
+    (`contacts_response_max` in `src/cli.zig`), in both the command and the
+    panel job.
+  - Listing the cached book took 12 s in a `ReleaseSafe` build (50 s in a
+    Debug one). `appendEntry()` dropped duplicate numbers by scanning every
+    entry already collected, so 41010 entries meant 840M case-insensitive
+    comparisons. The scan is now a `std.HashMap` keyed on the number with a
+    case-insensitive context (`dedupeByNumber`), run once per parse and once
+    per cache load; listing is 0.26 s and the import went from 34 s to 2 s,
+    with byte-identical output before and after (`cmp` on two listings).
+  - The phone-book URL in the config had `https`, but the PBX serves it over
+    `http`: `https` to `10.0.0.150:8089` fails to connect and `http` answers
+    200. The comment about a self-signed certificate was wrong for this box.
+- A six-second call to voicemail (`*97`) connected and recorded: the peer's
+  audio is on the recording's right channel (rms 2998, peak 27004 over 5.7 s),
+  so signalling and the inbound media path work through this network. The left
+  channel is silent because this box has no capture source, so the outbound
+  half of the media path is still unproven on a real PBX.
+- Nothing about the account is in the repository: `dialer.toml` is ignored,
+  and only the file on this machine carries the password.
+- Suites after the contacts change: `zig fmt --check src/` clean, unit 140/140
+  (one new test: a number listed twice is kept once and the first line wins),
+  integration 135/135, panel 73/73.
 
 ### The release
 

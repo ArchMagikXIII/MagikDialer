@@ -24,6 +24,11 @@ const Config = config.Config;
 
 const version = "0.2.1";
 
+/// A PBX phone book is one JSON document holding every shared entry. The
+/// directory this was tried against is 5.3 MB, which the general 4 MiB
+/// response cap refuses, so the contacts fetch gets room for a large one.
+const contacts_response_max: usize = 32 << 20;
+
 pub fn run(allocator: std.mem.Allocator) !u8 {
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
@@ -1833,7 +1838,10 @@ fn cmdContacts(allocator: std.mem.Allocator, cfg: *Config, args: []const []const
             return 2;
         }
         util.info("fetching {s}...", .{cfg.contacts.url});
-        var response = http.get(allocator, cfg.contacts.url, .{ .verify_tls = cfg.contacts.tls_verify }) catch return 1;
+        var response = http.get(allocator, cfg.contacts.url, .{
+            .verify_tls = cfg.contacts.tls_verify,
+            .max_bytes = contacts_response_max,
+        }) catch return 1;
         defer response.deinit(allocator);
         if (!response.ok()) {
             util.err("server returned HTTP {d}", .{response.status});
@@ -2960,7 +2968,10 @@ fn syncContactsJob(cfg: *const Config, alloc: std.mem.Allocator, job: *Job) void
         return;
     }
 
-    var response = http.get(alloc, cfg.contacts.url, .{ .verify_tls = cfg.contacts.tls_verify }) catch |e| {
+    var response = http.get(alloc, cfg.contacts.url, .{
+        .verify_tls = cfg.contacts.tls_verify,
+        .max_bytes = contacts_response_max,
+    }) catch |e| {
         setJobText(job, @errorName(e));
         return;
     };
