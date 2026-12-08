@@ -15,7 +15,7 @@ zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
 bash tests/integration_test.sh  # 123 checks, fake UDP SIP server
-bash tests/tcp_test.sh          # 90 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
+bash tests/tcp_test.sh          # 100 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
@@ -126,7 +126,7 @@ things to look at:
 ### Verification (2026-12-07)
 
 - `zig build`, `zig fmt --check src/` clean.
-- `tests/tcp_test.sh`: 90 checks, 0 failed. The fake server sends a
+- `tests/tcp_test.sh`: 100 checks, 0 failed. The fake server sends a
   `sendonly` re-INVITE two seconds into a call, ACKs the 200 and logs it; the
   checks cover the accepted hold, the SDP answer, `held: yes` in `status`, and
   that a later BYE still ends the call normally. Three more send an offer
@@ -140,6 +140,15 @@ things to look at:
   transaction has to run into its 8 s timeout, print `re-INVITE timed out: no
   answer`, report the re-anchor failed with the error name and not claim the
   call was re-established, with the call still active, unheld and BYE-able.
+  Ten more (2026-12-08) answer a 4 s `SESSION_TIMER`, so the caller's refresh
+  fires two seconds into the call, and `REFRESH_GLARE=1` makes the server
+  withhold that refresh and cross it with a `sendonly` offer of its own. The
+  caller signs its own offer as pending (`re-INVITE refused as glare (ours is
+  pending)`), so the far end's offer is refused `491`; the server then answers
+  the withheld refresh, ACKs it, and retries its hold 1.5 s later, which the
+  caller accepts. `status` says `held:       yes`, the timer keeps refreshing
+  the now-held call over the same connection (`caller's re-INVITE
+  (sendonly)`), nothing times out, and BYE still ends the call.
 - `tests/integration_test.sh`: 123 checks, 0 failed (17 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
@@ -183,7 +192,7 @@ things to look at:
   the placeholder text, then Escape still collapses the row.
 - `tests/panel_test.sh` 73/73 and `tests/stress_test.sh` 3/3 unchanged.
 - The whole suite was re-run on 2026-12-08 after the hold-audio and timer
-  cases: `zig test src/main.zig -lc` 139/139, integration 123/123, TCP 90/90,
+  cases: `zig test src/main.zig -lc` 139/139, integration 123/123, TCP 100/100,
   panel 73/73, stress 3/3 (180 calls, 0 aborted).
 - `tests/gui_smoke.sh` was run again on 2026-12-08 while cutting the tag -
   11 passed, 0 failed, no skips - so the panel was driven, not just compiled.

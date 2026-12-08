@@ -368,6 +368,68 @@ EOF
         "grep -q 'call connected' '$WORK/call-glare.log' && ! grep -q 'remote party hung up' '$WORK/call-glare.log'"
 }
 
+# The far end re-INVITEs while the caller's session refresh is still unanswered:
+# the caller has an offer in flight, so it answers 491, finishes the refresh,
+# and then accepts the far end's retry, which holds the call.
+run_refresh_glare_case() {
+    local cfg="$WORK/dialer-rglare.toml"
+    local slog="$WORK/server-rglare.log"
+
+    mkdir -p "$WORK/data-rglare"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25079
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-rglare"
+EOF
+
+    # A 4 s session timer refreshes at 2 s; the server withholds that refresh
+    # and crosses it, then retries its own offer 1.5 s later, while the timer
+    # keeps its 2 s beat going over the same connection.
+    SESSION_TIMER=4 REFRESH_GLARE=1 LOG="$slog" MEDIA_PORT=26065 \
+        python3 tests/fake_sip_tcp.py 25079 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    ( sleep 6; echo status; sleep 1; echo hangup ) | timeout 30 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-rglare.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== session refresh crossing a far-end re-INVITE =="
+    check "refresh glare: call exited cleanly" "[ $rc -eq 0 ]"
+    check "refresh glare: the server crossed the caller's refresh" \
+        "grep -q 'refresh glare: crossing it with our own offer' '$slog'"
+    check "refresh glare: the caller refused our offer with 491" \
+        "grep -q 'our glare re-INVITE answered 491' '$slog'"
+    check "refresh glare: the caller says its own offer was pending" \
+        "grep -q 're-INVITE refused as glare (ours is pending)' '$WORK/call-rglare.log'"
+    check "refresh glare: the withheld refresh was answered after ours backed out" \
+        "grep -q \"caller's refresh answered after our offer backed out\" '$slog'"
+    check "refresh glare: the far end's retry was accepted" \
+        "grep -q 'hold retry answered 200' '$slog' && grep -q 're-INVITE accepted: call on hold' '$WORK/call-rglare.log'"
+    check "refresh glare: the timer kept refreshing the now-held call" \
+        "[ \$(grep -c \"caller's re-INVITE (sendonly)\" '$slog') -ge 1 ]"
+    check "refresh glare: status says the call is held" \
+        "grep -q 'held:       yes' '$WORK/call-rglare.log'"
+    check "refresh glare: the call stayed up" \
+        "grep -q 'call connected' '$WORK/call-rglare.log' && ! grep -q 'remote party hung up' '$WORK/call-rglare.log'"
+    check "refresh glare: BYE still ended the call" "grep -q 'BYE' '$slog'"
+}
+
 # The far end cancels our re-INVITE with 487: it is not a glare and cannot be
 # retried, so the client says so by name and leaves the call up.
 run_reinvite_reject_case() {
@@ -481,6 +543,7 @@ run_reconnect_case
 run_reconnect_call_case
 run_reinvite_case
 run_glare_case
+run_refresh_glare_case
 run_reinvite_reject_case
 run_reinvite_timeout_case
 

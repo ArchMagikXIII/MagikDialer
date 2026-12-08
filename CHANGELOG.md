@@ -6,6 +6,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Nothing user-visible has changed since `0.2.0`: the entries below are test and
+verification work, so the next release is a patch (`0.2.1`) whenever it is cut.
+
 ### Added
 
 - Hold now has audio coverage, not just signalling: the integration suite holds
@@ -20,6 +23,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the suite checks that the refresh runs before the hold, repeats
   `sendonly` while held instead of resuming the audio, and never lets the
   timer expire the call.
+- A session refresh that crosses a far-end re-INVITE is covered over TCP: the
+  fake server withholds the refresh (`REFRESH_GLARE=1`) and sends its own
+  `sendonly` offer, so the caller has to refuse that offer `491` and say its
+  own is pending, then accept the far end's retry once the refresh completes.
+  The timer keeps refreshing the now-held call over the same connection.
 
 ## [0.2.0] - 2026-12-08
 
