@@ -94,7 +94,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Session-Expires` re-arms the timer, and the Contact header becomes the
   dialog's new target. Either the active call or the one parked behind it can
   be addressed; only a re-offer that drops the codec the call settled on is
-  still refused. The fake servers hold the caller mid-call, and the transport
+  still refused. If both sides re-INVITE at once, the far end's offer is
+  answered `491 Request Pending` and ours is retried after a random 2-4 s
+  wait with a new CSeq, as RFC 3261 asks. The fake servers hold the caller mid-call, and the transport
   and integration suites check the 200, the ACK, the parked call and that the
   call stays up.
 - Both GUI call lists show `N turns` under the talk line, from the `history`

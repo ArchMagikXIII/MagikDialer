@@ -31,6 +31,11 @@ DROP_ONCE = os.environ.get("DROP_ONCE") == "1"
 # Seconds after the call connects before the server sends an in-dialog
 # re-INVITE that puts the caller on hold.
 REINVITE_AFTER = float(os.environ.get("REINVITE_AFTER", "0"))
+# Seconds after that re-INVITE is answered before the server offers a codec
+# the call never settled on; the client has to refuse it with 488.
+REINVITE_BAD_CODEC_AFTER = float(os.environ.get("REINVITE_BAD_CODEC_AFTER", "0"))
+# Cross the caller's first re-INVITE with one of our own (glare).
+GLARE = os.environ.get("GLARE", "0") == "1"
 SRTP_LOCAL_INLINE = None
 
 _log = open(LOG_PATH, "w", buffering=1)
@@ -314,12 +319,66 @@ def send_reinvite(send, dialog):
     send(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
 
 
+def send_bad_codec_reinvite(send, state, dialog):
+    """A re-INVITE that drops the call's codec: it has to be refused."""
+    time.sleep(REINVITE_BAD_CODEC_AFTER)
+    body = (
+        "v=0\r\n"
+        "o=- 5 5 IN IP4 127.0.0.1\r\n"
+        "s=fake\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        f"m=audio {MEDIA_PORT} RTP/AVP 111\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n"
+        "a=sendrecv\r\n"
+    ).encode()
+    lines = [
+        f"INVITE {dialog['contact']} SIP/2.0",
+        f"Via: SIP/2.0/TCP 127.0.0.1:{PORT};branch=z9hG4bK-reinv2",
+        f"From: {dialog['to']};tag=srv1",
+        f"To: {dialog['from']}",
+        f"Call-ID: {dialog['call_id']}",
+        "CSeq: 3 INVITE",
+        f"Contact: <sip:1002@127.0.0.1:{PORT}>",
+        "Content-Type: application/sdp",
+        f"Content-Length: {len(body)}",
+    ]
+    state["badcodec"] = True
+    log("sending re-INVITE (bad codec)")
+    send(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+
+
+def glare_invite(dialog):
+    """Our own re-INVITE, sent while the caller's is still unanswered."""
+    body = answer_sdp()
+    lines = [
+        f"INVITE {dialog['contact']} SIP/2.0",
+        f"Via: SIP/2.0/TCP 127.0.0.1:{PORT};branch=z9hG4bK-glare",
+        f"From: {dialog['to']};tag=srv1",
+        f"To: {dialog['from']}",
+        f"Call-ID: {dialog['call_id']}",
+        "CSeq: 2 INVITE",
+        f"Contact: <sip:1002@127.0.0.1:{PORT}>",
+        "Content-Type: application/sdp",
+        f"Content-Length: {len(body)}",
+    ]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
 def handle(msg, send, state):
     first = msg.split(b"\r\n")[0].decode(errors="replace")
     log("<-", first)
 
     if first.startswith("SIP/2.0"):
         cseq = header(msg, "CSeq") or ""
+        if state.get("badcodec") and cseq.endswith("INVITE"):
+            log(f"codec re-INVITE answered {first.split()[1]}")
+            state.pop("badcodec")
+            return
+        if state.get("glare_invite") and cseq.endswith("INVITE"):
+            log(f"our glare re-INVITE answered {first.split()[1]}")
+            state.pop("glare_invite")
+            return
         if state.get("reinvite") and cseq.endswith("INVITE"):
             code = first.split()[1]
             log(f"re-INVITE answered {code}")
@@ -336,6 +395,10 @@ def handle(msg, send, state):
                 ]
                 send(("\r\n".join(ack) + "\r\n\r\n").encode())
                 log("ACK sent for re-INVITE")
+                if REINVITE_BAD_CODEC_AFTER > 0:
+                    threading.Thread(
+                        target=send_bad_codec_reinvite, args=(send, state, dialog), daemon=True
+                    ).start()
         return
 
     method = first.split()[0]
@@ -360,6 +423,20 @@ def handle(msg, send, state):
         if ";tag=" in (header(msg, "To") or ""):
             # In-dialog: the caller re-anchoring or holding. Take the new
             # media address and answer in place.
+            if GLARE and not state.get("glared"):
+                state["glared"] = True
+                state["glare_invite"] = True
+                dialog = {
+                    "contact": header(msg, "Contact") or "sip:1001@127.0.0.1",
+                    "from": header(msg, "From") or "",
+                    "to": (header(msg, "To") or "").split(";tag=")[0],
+                    "call_id": header(msg, "Call-ID") or "",
+                }
+                log("glare: crossing the caller's re-INVITE with our own")
+                send(glare_invite(dialog))
+                send(response(msg, 491, "Request Pending"))
+                log("answered the caller's re-INVITE 491")
+                return
             ip, port = client_media(msg)
             if port:
                 MEDIA.target = (ip, port)

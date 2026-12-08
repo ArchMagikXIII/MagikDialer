@@ -279,7 +279,7 @@ enabled = false
 dir = "$WORK/data-reinvite"
 EOF
 
-    REINVITE_AFTER=2 LOG="$slog" MEDIA_PORT=26050 \
+    REINVITE_AFTER=2 REINVITE_BAD_CODEC_AFTER=3 LOG="$slog" MEDIA_PORT=26050 \
         python3 tests/fake_sip_tcp.py 25076 >/dev/null 2>&1 &
     local srv=$!
     sleep 0.7
@@ -300,10 +300,72 @@ EOF
     check "re-INVITE: status says the call is held" \
         "grep -q 'held:       yes' '$WORK/call-reinvite.log'"
     check "re-INVITE: ACK sent for the answer" "grep -q 'ACK sent for re-INVITE' '$slog'"
+    check "re-INVITE: a codec-dropping offer was sent" \
+        "grep -q 'sending re-INVITE (bad codec)' '$slog'"
+    check "re-INVITE: codec-dropping offer answered 488" \
+        "grep -q 'codec re-INVITE answered 488' '$slog'"
+    check "re-INVITE: client says why it refused" \
+        "grep -q \"re-INVITE refused: offer drops the call's codec\" '$WORK/call-reinvite.log'"
     check "re-INVITE: call stayed up" \
         "grep -q 'call connected' '$WORK/call-reinvite.log' && ! grep -q 'remote party hung up' '$WORK/call-reinvite.log'"
     check "re-INVITE: BYE still ended the call" \
         "grep -q 'BYE' '$slog' && [ $rc -eq 0 ]"
+}
+
+# Both sides send a re-INVITE at once: ours gets 491 and is retried after a
+# random wait, and the far end's overlapping offer is answered 491.
+run_glare_case() {
+    local cfg="$WORK/dialer-glare.toml"
+    local slog="$WORK/server-glare.log"
+
+    mkdir -p "$WORK/data-glare"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25077
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-glare"
+EOF
+
+    # The drop makes the caller re-anchor with a re-INVITE; the server crosses
+    # that one, which is a glare the caller has to back out of.
+    GLARE=1 DROP_AFTER=2 DROP_ONCE=1 LOG="$slog" MEDIA_PORT=26055 \
+        python3 tests/fake_sip_tcp.py 25077 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    ( sleep 10; echo status; sleep 1; echo hangup ) | timeout 30 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-glare.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== re-INVITE glare =="
+    check "glare: call exited cleanly" "[ $rc -eq 0 ]"
+    check "glare: the server crossed the caller's re-INVITE" \
+        "grep -q \"glare: crossing the caller's re-INVITE\" '$slog'"
+    check "glare: the caller's offer was answered 491" \
+        "grep -q \"answered the caller's re-INVITE 491\" '$slog'"
+    check "glare: the caller refused our overlapping offer with 491" \
+        "grep -q 'our glare re-INVITE answered 491' '$slog'"
+    check "glare: the caller retried after a random wait" \
+        "grep -q 're-INVITE glare: retrying in' '$WORK/call-glare.log'"
+    check "glare: the retry was accepted" "grep -q 're-INVITE accepted' '$slog'"
+    check "glare: the call was re-anchored after the retry" \
+        "grep -q 'call re-established on the new signalling connection' '$WORK/call-glare.log'"
+    check "glare: the call stayed up" \
+        "grep -q 'call connected' '$WORK/call-glare.log' && ! grep -q 'remote party hung up' '$WORK/call-glare.log'"
 }
 
 run_case tcp tcp 25070 0 26000
@@ -313,6 +375,7 @@ run_case srtp tcp 25073 0 26030 pcmu true 1
 run_reconnect_case
 run_reconnect_call_case
 run_reinvite_case
+run_glare_case
 
 echo
 echo "final: passed: $pass   failed: $fail   skipped: $skips"

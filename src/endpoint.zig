@@ -1252,6 +1252,10 @@ pub const Endpoint = struct {
     /// Set by the RX thread when a TCP/TLS connection is replaced with a call
     /// still up; pump() then re-anchors the dialog on the new connection.
     reanchor: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// An in-dialog INVITE of ours is waiting for its final response. A
+    /// re-INVITE that arrives meanwhile is glare (RFC 3261 14.1) and is
+    /// answered 491 instead of crossing the two offers.
+    reinvite_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     next_keepalive_at: u64 = 0,
 
     state: State = .idle,
@@ -2369,6 +2373,34 @@ pub const Endpoint = struct {
     /// re-INVITE carries the RFC 4028 session timer when one is running, so
     /// the 200 OK re-arms it.
     fn reinvite(self: *Endpoint, dlg: *Dialog, session: *Session, held: bool) !void {
+        var resp = try self.reinviteOnce(dlg, session, held);
+        if (resp.status == 491) {
+            // Glare: the far end had its own re-INVITE in flight. RFC 3261
+            // 14.1 says to wait a random 2.1-4 s and try again with a fresh
+            // CSeq. Runs on the caller's thread, never on the RX thread.
+            resp.deinit();
+            const wait_ms = 2100 + util.randomU32() % 1900;
+            util.info("re-INVITE glare: retrying in {d} ms", .{wait_ms});
+            std.Thread.sleep(@as(u64, wait_ms) * std.time.ns_per_ms);
+            resp = try self.reinviteOnce(dlg, session, held);
+        }
+        defer resp.deinit();
+        if (resp.status != 200) {
+            util.err("re-INVITE rejected: {d} {s}", .{ resp.status, resp.reason });
+            return error.CallRejected;
+        }
+        const contact = sip.Message.addressUri(&resp, "contact") orelse dlg.target_uri;
+        const ack = try self.buildAck(dlg.call_id, dlg.local_tag, dlg.remote_tag, dlg.remote_uri, contact, dlg.local_cseq);
+        defer self.allocator.free(ack);
+        self.sendRaw(ack) catch {};
+
+        session.setHeld(held);
+        if (sessionTimerInfo(&resp)) |timer| self.armSessionTimer(timer.secs, timer.we_refresh);
+    }
+
+    /// One in-dialog re-INVITE transaction. The pending flag makes an
+    /// overlapping inbound re-INVITE answer 491 rather than collide with it.
+    fn reinviteOnce(self: *Endpoint, dlg: *Dialog, session: *Session, held: bool) !sip.Message {
         const offer_sdp = try session.sdpOfferDirection(self.allocator, if (held) .sendonly else .sendrecv);
         defer self.allocator.free(offer_sdp);
 
@@ -2376,19 +2408,9 @@ pub const Endpoint = struct {
         const cseq = dlg.local_cseq;
         const raw = try self.buildReinvite(dlg, cseq, offer_sdp);
 
-        var resp = try self.transact(raw, .invite, cseq, 8000);
-        defer resp.deinit();
-        if (resp.status != 200) {
-            util.err("re-INVITE rejected: {d} {s}", .{ resp.status, resp.reason });
-            return error.CallRejected;
-        }
-        const contact = sip.Message.addressUri(&resp, "contact") orelse dlg.target_uri;
-        const ack = try self.buildAck(dlg.call_id, dlg.local_tag, dlg.remote_tag, dlg.remote_uri, contact, cseq);
-        defer self.allocator.free(ack);
-        self.sendRaw(ack) catch {};
-
-        session.setHeld(held);
-        if (sessionTimerInfo(&resp)) |timer| self.armSessionTimer(timer.secs, timer.we_refresh);
+        self.reinvite_pending.store(true, .release);
+        defer self.reinvite_pending.store(false, .release);
+        return self.transact(raw, .invite, cseq, 8000);
     }
 
     /// Refresh the session (RFC 4028): the same re-INVITE, sent exactly when
@@ -3179,6 +3201,14 @@ pub const Endpoint = struct {
         const dlg = target.dialog;
         const session = target.session;
 
+        // Our own re-INVITE is still in flight: the two offers would cross, so
+        // hold the peer off with 491 and let it retry (RFC 3261 14.1).
+        if (self.reinvite_pending.load(.acquire)) {
+            self.respondSimple(msg, 491, "Request Pending");
+            util.info("re-INVITE refused as glare (ours is pending)", .{});
+            return;
+        }
+
         var offer = sdp.parse(self.allocator, msg.body) catch {
             self.respondSimple(msg, 488, "Not Acceptable Here");
             return;
@@ -3187,6 +3217,7 @@ pub const Endpoint = struct {
 
         if (!offerKeepsCodec(offer, session.kind)) {
             self.respondSimple(msg, 488, "Not Acceptable Here");
+            util.info("re-INVITE refused: offer drops the call's codec", .{});
             return;
         }
         const theirs = offer.audio.?;

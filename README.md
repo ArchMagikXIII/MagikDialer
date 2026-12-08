@@ -31,6 +31,8 @@ $ voipdialer calls
   when both lines are taken, and 487 handling for cancelled invitations. An
   in-dialog re-INVITE from the far end (hold, resume, a new media address) is
   applied to the call it addresses, active or parked, and answered with SDP.
+  When both sides re-INVITE at once, the far end's offer is answered
+  `491 Request Pending` and ours is retried after a random wait.
 - **Session timers (RFC 4028)** — every INVITE offers `Session-Expires` with
   `refresher=uac` and honours the server's interval (raising ours after a
   `422`); the refresh is an in-dialog re-INVITE at half the interval, and a

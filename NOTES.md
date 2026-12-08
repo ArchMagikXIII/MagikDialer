@@ -15,11 +15,11 @@ zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
 bash tests/integration_test.sh  # 109 checks, fake UDP SIP server
-bash tests/tcp_test.sh          # 66 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE
+bash tests/tcp_test.sh          # 77 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
-bash tests/gui_smoke.sh         # 8 checks, real clicks/keys into the panel
+bash tests/gui_smoke.sh         # 10 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
 packaging/make-dist.sh          # release tarballs for four targets + SHA256SUMS
@@ -70,13 +70,29 @@ and `inactive` mark the call held, `sendrecv` resumes it, an echoed
 header replaces `dlg.target_uri` (RFC 3261 12.2.1.2). The 200 goes out through
 the same `buildResponse` as an answered call, so it carries Contact/Allow.
 
+### Glare: two re-INVITEs at once
+
+`reinviteOnce()` wraps our own re-INVITE transaction in the
+`reinvite_pending` atomic. An in-dialog INVITE that arrives while it is set
+cannot be applied without crossing offers, so `handleReinvite()` answers
+`491 Request Pending` (RFC 3261 14.1). On the other side, a `491` returned to
+our re-INVITE is not a failure: `reinvite()` waits a random 2.1-4 s and sends
+a fresh transaction with the next CSeq. The wait runs on the thread that
+asked for the re-INVITE (the command thread, or the pump for re-anchoring and
+session refresh), never on the RX thread, so incoming signalling is still
+read while it waits.
+
 ### Verification (2026-12-07)
 
 - `zig build`, `zig fmt --check src/` clean.
-- `tests/tcp_test.sh`: 66 checks, 0 failed (8 new). The fake server sends a
+- `tests/tcp_test.sh`: 77 checks, 0 failed. The fake server sends a
   `sendonly` re-INVITE two seconds into a call, ACKs the 200 and logs it; the
   checks cover the accepted hold, the SDP answer, `held: yes` in `status`, and
-  that a later BYE still ends the call normally.
+  that a later BYE still ends the call normally. Three more send an offer
+  with only Opus on a PCMU call: it must come back `488`, be logged, and leave
+  the call up. Eight drive glare: the server drops the connection, then crosses
+  the re-anchor re-INVITE with one of its own. The caller answers that `491`,
+  waits, retries with a new CSeq, and the retry re-anchors the call.
 - `tests/integration_test.sh`: 109 checks, 0 failed (3 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
@@ -85,9 +101,15 @@ the same `buildResponse` as an answered call, so it carries Contact/Allow.
 - `zig test src/main.zig -lc`: 139 tests (2 new: `dialogClaimed` accepts only
   the matching Call-ID and our To tag, and `offerKeepsCodec` rejects an offer
   without the settled codec or without audio).
-- `tests/gui_smoke.sh`: 8 passed, 0 failed, after its fixed offsets were
-  moved to the current layout (the tab row at y=60, the compose row at
-  y=141; the old y=95 pointed at the search field).
+- `tests/gui_smoke.sh`: 10 passed, 0 failed. It no longer carries a copy of
+  the layout: with `VOIPDIALER_PANEL_LAYOUT=1` the shell prints
+  `voipdialer-panel-layout` (card, tab row, compose row, probe) through
+  `printLayout()` and again on every tab change, and the test reads those
+  coordinates. Two new checks cover that report. The probe slice was also
+  narrowed to 60 px: at 110 px it caught the button label, which sits a
+  subpixel differently after the compose row collapses, so a correct Escape
+  still looked like a failure. The pointer is parked off the panel before
+  every capture, since hovering the button tints it.
 - `tests/panel_test.sh` 73/73 and `tests/stress_test.sh` 3/3 unchanged.
 
 ## Previous increment: local transcription, no API key needed (complete)
