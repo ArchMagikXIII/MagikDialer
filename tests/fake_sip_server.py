@@ -445,6 +445,44 @@ def place_waiting_call():
     log("sent second INVITE (call waiting)")
 
 
+def place_parked_reinvite():
+    """A re-INVITE inside the call that call waiting just put on hold."""
+    time.sleep(0.6)
+    dialog = call_state.get("dialog")
+    if not dialog:
+        log("cannot place the parked re-INVITE: no dialog")
+        return
+    parsed = parse_contact_uri(dialog["contact"])
+    if not parsed:
+        log("cannot place the parked re-INVITE: no client contact")
+        return
+
+    sdp = (
+        "v=0\r\n"
+        "o=- 4 4 IN IP4 127.0.0.1\r\n"
+        "s=fake\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "t=0 0\r\n"
+        "m=audio 24140 RTP/AVP 0\r\n"
+        "a=rtpmap:0 PCMU/8000\r\n"
+        "a=sendonly\r\n"
+    )
+    invite = (
+        f"INVITE sip:1001@127.0.0.1:{parsed[1]} SIP/2.0\r\n"
+        f"Via: SIP/2.0/UDP 127.0.0.1:{LISTEN[1]};branch=z9hG4bKsrv-parked;rport\r\n"
+        "From: <sip:1002@127.0.0.1>;tag=srvcalls\r\n"
+        f"To: {dialog['from']}\r\n"
+        f"Call-ID: {dialog['call_id']}\r\n"
+        "CSeq: 2 INVITE\r\n"
+        f"Contact: <sip:1002@127.0.0.1:{LISTEN[1]}>\r\n"
+        "Content-Type: application/sdp\r\n"
+        f"Content-Length: {len(sdp)}\r\n\r\n{sdp}"
+    )
+    call_state["parked_reinvite"] = True
+    send(SOCK, invite.encode(), parsed)
+    log("sent parked re-INVITE (hold)")
+
+
 def handle_invite(req, addr):
     if "tag=" in req.header("to"):
         # In-dialog re-INVITE: hold, resume or a session refresh. The client
@@ -514,6 +552,11 @@ def handle_invite(req, addr):
         log("session timer:", expires)
     send(SOCK, build_response(req, 200, "OK", extra=extras, body=sdp, content_type="application/sdp"), addr)
     call_state["media_port"] = media_port
+    call_state["dialog"] = {
+        "call_id": req.header("call-id"),
+        "from": req.header("from"),
+        "contact": req.header("contact"),
+    }
     log("INVITE answered (200 OK with SDP)")
 
     if SECOND_INCOMING and not waiting_started["value"]:
@@ -593,6 +636,12 @@ def main():
         if data.startswith(b"SIP/2.0"):
             status = data.split(b" ")[1].decode()
             log("<- response", status)
+            if status == "200" and call_state.get("parked_reinvite") and b"m=audio" in data:
+                call_state["parked_reinvite"] = False
+                log("parked re-INVITE answered 200")
+                continue
+            if status == "200" and b"Call-ID: srv-waiting-1" in data:
+                threading.Thread(target=place_parked_reinvite, daemon=True).start()
             if status == "200" and b"m=audio" in data:
                 target = client_sdp_target(data)
                 if target:

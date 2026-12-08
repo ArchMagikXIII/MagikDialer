@@ -3152,26 +3152,32 @@ pub const Endpoint = struct {
         }
     }
 
-    /// A re-INVITE that belongs to the dialog we already have: same Call-ID
-    /// and a To tag equal to ours. Anything else is a new call.
-    fn reinviteDialog(self: *Endpoint, msg: *sip.Message) ?*Dialog {
+    /// The live dialog an in-dialog INVITE belongs to: same Call-ID and a To
+    /// tag equal to ours. Either the active call or the one parked behind it
+    /// can be addressed; anything else is a new call.
+    const ReinviteTarget = struct { dialog: *Dialog, session: *Session };
+
+    fn reinviteTarget(self: *Endpoint, msg: *sip.Message) ?ReinviteTarget {
         const call_id = msg.get("call-id") orelse return null;
         const to_tag = sip.headerParam(msg.get("to") orelse "", "tag") orelse return null;
-        const dlg = if (self.dialog) |*d| d else return null;
-        if (!std.mem.eql(u8, dlg.call_id, call_id)) return null;
-        if (!std.mem.eql(u8, dlg.local_tag, to_tag)) return null;
-        return dlg;
+        if (self.dialog) |*d| {
+            if (self.session) |s| {
+                if (dialogClaimed(d, call_id, to_tag)) return .{ .dialog = d, .session = s };
+            }
+        }
+        if (self.parked) |*p| {
+            if (dialogClaimed(&p.dialog, call_id, to_tag)) return .{ .dialog = &p.dialog, .session = p.session };
+        }
+        return null;
     }
 
-    /// Answer a re-INVITE inside the call that is already up. The far end may
+    /// Answer a re-INVITE inside a call that is already up. The far end may
     /// hold or resume us, or move its media address; the call's codec is
     /// settled, so an offer that drops it is refused rather than tearing the
     /// media threads down and rebuilding them mid-call.
-    fn handleReinvite(self: *Endpoint, raw: []const u8, msg: *sip.Message, dlg: *Dialog) void {
-        const session = self.session orelse {
-            self.respondSimple(msg, 481, "Call/Transaction Does Not Exist");
-            return;
-        };
+    fn handleReinvite(self: *Endpoint, raw: []const u8, msg: *sip.Message, target: ReinviteTarget) void {
+        const dlg = target.dialog;
+        const session = target.session;
 
         var offer = sdp.parse(self.allocator, msg.body) catch {
             self.respondSimple(msg, 488, "Not Acceptable Here");
@@ -3179,14 +3185,11 @@ pub const Endpoint = struct {
         };
         defer sdp.deinitSession(self.allocator, &offer);
 
-        const theirs = offer.audio orelse {
-            self.respondSimple(msg, 488, "Not Acceptable Here");
-            return;
-        };
-        if (!theirs.hasKind(session.kind)) {
+        if (!offerKeepsCodec(offer, session.kind)) {
             self.respondSimple(msg, 488, "Not Acceptable Here");
             return;
         }
+        const theirs = offer.audio.?;
 
         const negotiated = (session.sdpAnswer(self.allocator, offer) catch null) orelse {
             self.respondSimple(msg, 488, "Not Acceptable Here");
@@ -3223,8 +3226,8 @@ pub const Endpoint = struct {
     }
 
     fn handleInvite(self: *Endpoint, raw: []const u8, src: net.Address, msg: *sip.Message) void {
-        if (self.reinviteDialog(msg)) |dlg| {
-            self.handleReinvite(raw, msg, dlg);
+        if (self.reinviteTarget(msg)) |target| {
+            self.handleReinvite(raw, msg, target);
             return;
         }
         const call_id = msg.get("call-id") orelse "";
@@ -3359,6 +3362,20 @@ pub const Endpoint = struct {
 
 // --- helpers ----------------------------------------------------------------
 
+/// Whether an in-dialog request addresses DLG: the Call-ID matches and its To
+/// tag is the one we put on the dialog.
+fn dialogClaimed(dlg: *const Dialog, call_id: []const u8, to_tag: []const u8) bool {
+    return std.mem.eql(u8, dlg.call_id, call_id) and std.mem.eql(u8, dlg.local_tag, to_tag);
+}
+
+/// A re-offer can move the media address or change direction, but the call's
+/// codec is already built into its media threads: an offer without it is
+/// refused instead of being renegotiated mid-call.
+fn offerKeepsCodec(offer: sdp.Session, kind: codec.Kind) bool {
+    const stream = offer.audio orelse return false;
+    return stream.hasKind(kind);
+}
+
 /// RFC 4028 `Session-Expires` (the compact form is `x`) on a request or
 /// response. `we_refresh` reads the `refresher` parameter as seen from the
 /// original INVITE: `uac` means the caller, which is us after `placeCall`.
@@ -3486,6 +3503,42 @@ test "session timer headers" {
     defer msg3.deinit();
     try std.testing.expect(sessionTimerInfo(&msg3) == null);
     try std.testing.expect(sessionMinSe(&msg3) == null);
+}
+
+test "an in-dialog INVITE is claimed by call-id and our To tag" {
+    var dlg: Dialog = undefined;
+    dlg.call_id = @constCast("abc123");
+    dlg.local_tag = @constCast("ourtag");
+
+    try std.testing.expect(dialogClaimed(&dlg, "abc123", "ourtag"));
+    // A new INVITE (no To tag, different Call-ID) is not this dialog.
+    try std.testing.expect(!dialogClaimed(&dlg, "other", "ourtag"));
+    try std.testing.expect(!dialogClaimed(&dlg, "abc123", "theirtag"));
+}
+
+test "a re-offer must keep the call's codec" {
+    const allocator = std.testing.allocator;
+    const sdp_text =
+        "v=0\r\n" ++
+        "o=- 1 1 IN IP4 127.0.0.1\r\n" ++
+        "s=test\r\n" ++
+        "c=IN IP4 127.0.0.1\r\n" ++
+        "t=0 0\r\n" ++
+        "m=audio 4000 RTP/AVP 0\r\n" ++
+        "a=rtpmap:0 PCMU/8000\r\n" ++
+        "a=sendonly\r\n";
+    var offer = try sdp.parse(allocator, sdp_text);
+    defer sdp.deinitSession(allocator, &offer);
+
+    try std.testing.expect(offerKeepsCodec(offer, .pcmu));
+    try std.testing.expect(!offerKeepsCodec(offer, .opus));
+
+    var no_audio = try sdp.parse(allocator, "v=0\r\n" ++
+        "o=- 1 1 IN IP4 127.0.0.1\r\n" ++
+        "s=test\r\n" ++
+        "t=0 0\r\n");
+    defer sdp.deinitSession(allocator, &no_audio);
+    try std.testing.expect(!offerKeepsCodec(no_audio, .pcmu));
 }
 
 test "address helpers" {

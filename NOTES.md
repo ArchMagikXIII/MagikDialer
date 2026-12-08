@@ -13,8 +13,8 @@ Last updated: 2026-12-07.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 137 tests passed"
-bash tests/integration_test.sh  # 106 checks, fake UDP SIP server
+zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
+bash tests/integration_test.sh  # 109 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 66 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
@@ -51,17 +51,18 @@ mid-call all looked like a failed call to the other side.
 
 ### Only the dialog we own
 
-`reinviteDialog()` claims an INVITE when its Call-ID and To tag equal the
-active dialog's, before the busy check, so a re-offer does not race the
-call-waiting slots. An INVITE for the parked call still falls through to
-`488`: its session drives the parked audio and swapping to re-point it is a
-separate change.
+`reinviteTarget()` claims an INVITE when its Call-ID and To tag equal a live
+dialog's, before the busy check, so a re-offer does not race the call-waiting
+slots. Both the active call and the one parked behind it are live, so either
+can be addressed; `dialogClaimed()` is the whole rule (Call-ID plus our To
+tag) and has a unit test of its own.
 
 ### What is taken from the offer
 
 The call's codec is settled (the codec object and the media threads are
-built around it), so an offer that no longer contains it is refused instead
-of being rebuilt mid-call. Otherwise `Session.sdpAnswer` produces the answer
+built around it), so an offer that no longer contains it is refused by
+`offerKeepsCodec()` instead of being rebuilt mid-call. Otherwise
+`Session.sdpAnswer` produces the answer
 we send, `Session.retarget()` moves `remote_audio`/`remote_video` to the
 offer's address and port without touching the sockets or threads, `sendonly`
 and `inactive` mark the call held, `sendrecv` resumes it, an echoed
@@ -76,11 +77,18 @@ the same `buildResponse` as an answered call, so it carries Contact/Allow.
   `sendonly` re-INVITE two seconds into a call, ACKs the 200 and logs it; the
   checks cover the accepted hold, the SDP answer, `held: yes` in `status`, and
   that a later BYE still ends the call normally.
+- `tests/integration_test.sh`: 109 checks, 0 failed (3 new). Once the waiting
+  call is answered and the first one is parked, the fake PBX sends a
+  `sendonly` re-INVITE inside that parked dialog; the checks are that it was
+  sent, answered `200` rather than `488`, and applied (`re-INVITE accepted:
+  call on hold`), with the existing resume check still passing.
+- `zig test src/main.zig -lc`: 139 tests (2 new: `dialogClaimed` accepts only
+  the matching Call-ID and our To tag, and `offerKeepsCodec` rejects an offer
+  without the settled codec or without audio).
 - `tests/gui_smoke.sh`: 8 passed, 0 failed, after its fixed offsets were
   moved to the current layout (the tab row at y=60, the compose row at
   y=141; the old y=95 pointed at the search field).
-- `tests/integration_test.sh` 106/106, `tests/panel_test.sh` 73/73, unit
-  tests 137/137: unchanged by this work.
+- `tests/panel_test.sh` 73/73 and `tests/stress_test.sh` 3/3 unchanged.
 
 ## Previous increment: local transcription, no API key needed (complete)
 
@@ -1358,9 +1366,8 @@ an answered call held with `a=sendonly`.
 
 - Two calls at most; no conferencing and no attended transfer (hold one
   call, dial a second, complete); the transfer is blind only.
-- A far-end re-INVITE is applied to the active call, but one aimed at the
-  parked (waiting) call is still answered 488, so remote hold there is not
-  supported.
+- A far-end re-INVITE is applied to the call it addresses, active or parked;
+  only a re-offer that drops the call's settled codec is still answered 488.
 - No REFER progress reports (we ask for none), so a transfer the PBX
   accepts and then fails cannot be reported.
 - Session timers are always ours; the "the far end refreshes" branch is
@@ -2409,8 +2416,8 @@ Known limitations (kept in sync with README's "Limitations" list):
   hold behind it (call waiting). A third caller gets `486`, and there is no
   conferencing. Hold/resume, blind transfer and the session-timer refresh are
   sent as our own re-INVITE/REFER; a re-INVITE *from* the far end is applied
-  to the active call (a re-offer that drops its codec, or one for the parked
-  call, gets `488 Not Acceptable`), and a transfer's progress is not followed
+  to the call it addresses, active or parked (a re-offer that drops its codec
+  gets `488 Not Acceptable`), and a transfer's progress is not followed
   (`Refer-Sub: false`).
 - The GUI covers dialling, contacts (with sync), message threads (with AI
   summaries), hold, recording, call history with search, and a Setup tab that

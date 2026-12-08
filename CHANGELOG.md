@@ -87,15 +87,16 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keeps arriving and that the BYE travels on the new connection. A server that
   ended the dialog at its side rejects the re-INVITE, which is logged without
   ending the call.
-- An in-dialog re-INVITE from the far end is now applied to the call that is
-  up instead of being refused with `488 Not Acceptable`: the offer's media
-  address is taken, `sendonly`/`inactive` marks the call held (and shows as
-  `held: yes` in `status`), `sendrecv` resumes it, an echoed `Session-Expires`
-  re-arms the timer, and the Contact header becomes the dialog's new target.
-  A re-offer that drops the codec the call settled on, or one aimed at the
-  parked call, is still refused. The fake server holds the caller mid-call in
-  `tests/tcp_test.sh` and the suite checks the 200, the ACK and that the call
-  stays up.
+- An in-dialog re-INVITE from the far end is now applied to the call it
+  addresses instead of being refused with `488 Not Acceptable`: the offer's
+  media address is taken, `sendonly`/`inactive` marks the call held (and shows
+  as `held: yes` in `status`), `sendrecv` resumes it, an echoed
+  `Session-Expires` re-arms the timer, and the Contact header becomes the
+  dialog's new target. Either the active call or the one parked behind it can
+  be addressed; only a re-offer that drops the codec the call settled on is
+  still refused. The fake servers hold the caller mid-call, and the transport
+  and integration suites check the 200, the ACK, the parked call and that the
+  call stays up.
 - Both GUI call lists show `N turns` under the talk line, from the `history`
   snapshot's `turns` field.
 - `packaging/.SRCINFO`, generated from `packaging/PKGBUILD` with
