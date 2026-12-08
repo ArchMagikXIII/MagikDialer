@@ -293,8 +293,46 @@ things to look at:
   (one new test: a number listed twice is kept once and the first line wins),
   integration 135/135, panel 73/73.
 
+### Hold and DTMF on that PBX
+
+- A call to voicemail (`*97`) was held and resumed through the `ipc` channel,
+  and the PBX accepted both re-INVITEs: the log reads `call on hold` and then
+  `call resumed`, with `held` going true and back to false in the state
+  events, and no error or warning in the session. So hold works against this
+  box, not just against the fake server.
+- DTMF is the one thing the dialer sends that leaves no trace: nothing is
+  logged, and there is no `tcpdump` here (and not root), so the send was
+  checked with `strace -f -e trace=sendto -xx` on the dialer's own process.
+  Four digits went out as twelve RFC 2833 packets - three per digit, lasting
+  160, 320 and 480 ms - payload type 101, in a contiguous sequence, addressed
+  to `10.0.0.145:12750`, the media port from the PBX's SDP answer. What that
+  proves is the client's side: the events are built and sent where the PBX
+  asked for them. That the PBX then acted on them is still unproven, because
+  DTMF has no response in RTP and this box has no way to hear the far end.
+- The asterisk echo test (`*43`) was tried first as a way to hear the tones
+  come back, and it connects, but its recording carries no DTMF: Asterisk's
+  `Echo()` returns audio, not `telephone-event` frames. A Goertzel scan of the
+  recording's right channel found no tone at all, and the same scan reads a
+  synthetic DTMF tone correctly, so the absence is real rather than a broken
+  detector. Don't use `*43` to check DTMF.
+
 ### The release
 
+- `v0.2.2` is tagged on `f90ff15` (the pin commit is `1d58356`); the release
+  workflow (`48127957187`) is green and carries the same four tarballs and
+  `SHA256SUMS` as `0.2.1`, and CI on that commit (`48127952725`) is green too.
+- Both Linux tarballs were downloaded and `sha256sum -c SHA256SUMS` passes;
+  the extracted `x86_64` binary reports `voipdialer 0.2.2`.
+- `packaging/PKGBUILD` is at `pkgver=0.2.2` with the published sums, and
+  `.SRCINFO` was regenerated from it with `makepkg --printsrcinfo`.
+  `makepkg -f` built `voipdialer-bin 0.2.2-1` from the release tarball, so the
+  sums match.
+- The copy on this machine was still `0.1.0` (from 2026-12-05, before the
+  audio and panel work), so it was replaced from the released tarball:
+  `~/.local/bin/voipdialer` now reports `0.2.2`, and the matching `gui/`
+  `shell.qml` and `panel.html` went into `~/.local/share/voipdialer/gui/`.
+  The `0.2.1` release body is still the workflow's generated compare link for
+  the same reason as below - no `gh` and no token here.
 - `v0.2.1` is tagged on `fdc6717`; the release workflow (`48114064741`) is
   green and the release carries the same four tarballs and `SHA256SUMS` as
   `0.2.0`. CI on that commit (run `48114060017`) is green too.
