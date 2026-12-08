@@ -6,6 +6,16 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Hold now has audio coverage, not just signalling: the integration suite holds
+  a call against the fake server with a real outgoing stream, and checks both
+  that no RTP leaves while held (a few frames in flight at most, and the
+  stream returns on resume) and that the peer's incoming tone is written to
+  the recording as silence for the length of the hold. The fake server only
+  counts the client's RTP when `COUNT_CLIENT_RTP=1` is set, so the other cases
+  are unchanged.
+
 ## [0.2.0] - 2026-12-08
 
 Everything below landed since `0.1.1`: local transcription with no API key,

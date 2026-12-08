@@ -35,6 +35,11 @@ INVITE_AFTER_REGISTER = os.environ.get("INVITE_AFTER_REGISTER") == "1"
 SECOND_INCOMING = os.environ.get("SECOND_INCOMING") == "1"
 VIDEO = os.environ.get("VIDEO") == "1"
 RETRANSMIT = os.environ.get("RETRANSMIT") == "1"
+# Count the RTP the client sends, so a hold can be shown to stop it. Only the
+# case that asks for it pays for the extra reader on the media socket.
+COUNT_CLIENT_RTP = os.environ.get("COUNT_CLIENT_RTP") == "1"
+client_rtp = {"count": 0}
+client_rtp_lock = threading.Lock()
 incoming_started = {"value": False}
 waiting_started = {"value": False}
 video_count = {"packets": 0}
@@ -230,6 +235,30 @@ def open_media():
             rtcp.close()
         rtcp = None
     return sock, port, rtcp
+
+
+def count_client_rtp(sock, stop):
+    """Drain the client's RTP off the media socket and count it.
+
+    The media socket is otherwise only written to, so these packets used to sit
+    unread in the kernel buffer. A timeout keeps the loop pollable when the
+    client has stopped sending (as it should while held).
+    """
+    sock.settimeout(0.05)
+    while not stop.is_set():
+        try:
+            sock.recvfrom(2048)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        with client_rtp_lock:
+            client_rtp["count"] += 1
+
+
+def client_rtp_count():
+    with client_rtp_lock:
+        return client_rtp["count"]
 
 
 def stream_rtp(target, stop, media=None):
@@ -490,6 +519,14 @@ def handle_invite(req, addr):
         body = req.body.decode("utf-8", "replace")
         direction = re.search(r"a=(sendonly|sendrecv|recvonly|inactive)", body)
         log("re-INVITE in dialog, direction", direction.group(1) if direction else "?")
+        if COUNT_CLIENT_RTP and direction:
+            # The client stops sending only after its hold succeeds, so "before
+            # hold" is counted when the offer arrives and "during hold" when
+            # the resume does.
+            if direction.group(1) == "sendonly":
+                log(f"client RTP before hold: {client_rtp_count()}")
+            elif direction.group(1) == "sendrecv":
+                log(f"client RTP during hold: {client_rtp_count()}")
         port = call_state.get("media_port") or 24000
         sdp = (
             "v=0\r\n"
@@ -570,6 +607,10 @@ def handle_invite(req, addr):
             args=((ip.group(1), int(port.group(1))), call_state["stop"], (media_sock, media_rtcp)),
             daemon=True,
         ).start()
+        if COUNT_CLIENT_RTP:
+            threading.Thread(
+                target=count_client_rtp, args=(media_sock, call_state["stop"]), daemon=True
+            ).start()
         if VIDEO:
             threading.Thread(
                 target=video_receiver, args=(call_state["stop"],), daemon=True
@@ -605,6 +646,8 @@ def handle_invite(req, addr):
 
 def handle_bye(req, addr):
     send(SOCK, build_response(req, 200, "OK"), addr)
+    if COUNT_CLIENT_RTP:
+        log(f"client RTP total: {client_rtp_count()}")
     call_state["stop"].set()
     log("BYE")
     if VIDEO:

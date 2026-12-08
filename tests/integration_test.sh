@@ -748,6 +748,100 @@ check "and turns that timing into a per-call estimate" "$?"
 grep -q "transcriber probe" "$tmp12/doctor_plain.log"
 [ "$?" -eq 1 ]; check "the transcriber probe runs only when asked" "$?"
 
+# Hold has two audio halves that only the real media path can show: the peer's
+# RTP keeps arriving (and is counted) but has to be written as silence, and the
+# microphone keeps capture running but nothing may go out to the peer. Both
+# stand-ins are already here: the fake server streams its tone, and `parec`
+# keeps a real outgoing stream going.
+echo "== hold silences the peer and stops sending audio =="
+tmp13="/tmp/voipdialer-e2e-hold"
+rm -rf "$tmp13" && mkdir -p "$tmp13/bin"
+cp "$tmp12/bin/parec" "$tmp13/bin/parec"
+
+sed -e 's/local_port = 25070/local_port = 25890/' \
+    -e 's/port = 25060/port = 25880/' \
+    -e 's/^capture = false/capture = true/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-hold/data#' \
+    "$tmp/dialer.toml" > "$tmp13/dialer.toml"
+
+COUNT_CLIENT_RTP=1 python3 "$here/tests/fake_sip_server.py" 25880 > "$tmp13/server.log" 2>&1 &
+server13_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid $server5_pid $server6_pid $server7_pid $server8_pid $server9_pid $server10_pid $server11_pid $server12_pid $server13_pid 2>/dev/null' EXIT
+sleep 0.6
+
+# Hold for two seconds, long enough for a 1 s silent stretch to be unambiguous
+# in the recording. `ipc` carries `hold` (a toggle), which the call loop does
+# not, and its state line is the panel's own `held` field.
+( sleep 1; echo "call 1002"; sleep 3; echo "hold"; sleep 0.5; echo "status"; sleep 1.5; echo "hold"; sleep 0.5; echo "hangup"; sleep 1; echo "quit" ) \
+    | PATH="$tmp13/bin:$PATH" "$bin" --config "$tmp13/dialer.toml" ipc > "$tmp13/ipc.log" 2>&1
+check "the hold call exits cleanly" "$?"
+grep -q "call on hold" "$tmp13/ipc.log"; check "the dialer reports the hold" "$?"
+grep -q "call resumed" "$tmp13/ipc.log"; check "the dialer reports the resume" "$?"
+grep -q '"state":"active".*"held":true' "$tmp13/ipc.log"; check "the state line the panel reads carries held" "$?"
+awk '/"held":true/{seen=1} seen && /"state":"active".*"held":false/{found=1} END{exit !found}' "$tmp13/ipc.log"
+check "the state line drops held again on resume" "$?"
+grep -q "re-INVITE in dialog, direction sendonly" "$tmp13/server.log"; check "hold is a sendonly re-INVITE" "$?"
+grep -q "re-INVITE in dialog, direction sendrecv" "$tmp13/server.log"; check "resume is a sendrecv re-INVITE" "$?"
+
+# What the client sent: the hold has to cut the outgoing stream, and the resume
+# has to bring it back. The stand-in microphone runs unpaced, so the counts are
+# rates rather than seconds: a handful of frames can be in flight when the
+# offer arrives, but two seconds of a running stream could only be a large
+# fraction of what the same stream sent before the hold.
+rtp=$(python3 - "$tmp13/server.log" <<'PY'
+import re, sys
+
+text = open(sys.argv[1]).read()
+bounds = {name: int(n) for name, n in re.findall(r"client RTP (before hold|during hold|total): (\d+)", text)}
+if len(bounds) != 3:
+    print("missing counts", bounds)
+    sys.exit(1)
+bounds["held"] = bounds["during hold"] - bounds["before hold"]
+bounds["resumed"] = bounds["total"] - bounds["during hold"]
+print("  ".join(f"{k}={v}" for k, v in bounds.items()))
+sys.exit(
+    0
+    if bounds["before hold"] >= 1000
+    and bounds["held"] <= bounds["before hold"] // 100
+    and bounds["resumed"] >= 1000
+    else 1
+)
+PY
+)
+[ "$?" -eq 0 ]; check "no RTP goes out while held, and it comes back on resume ($rtp)" "$?"
+
+wav13=$(ls "$tmp13"/data/recordings/*.wav 2>/dev/null | head -1)
+if [ -n "${wav13:-}" ]; then
+    python3 - "$wav13" <<'PY'
+import struct, sys, wave
+
+w = wave.open(sys.argv[1])
+if w.getnchannels() != 2:
+    print("  not stereo")
+    sys.exit(1)
+rate = w.getframerate()
+frames = w.readframes(w.getnframes())
+samples = struct.unpack("<%dh" % (len(frames) // 2), frames)
+peer = samples[1::2]  # the right channel carries what the far end sent
+block = max(rate // 10, 1)  # 100 ms
+peaks = [max(abs(s) for s in peer[i:i + block]) for i in range(0, len(peer) - block + 1, block)]
+
+best_start, best_len, run = 0, 0, 0
+for i, p in enumerate(peaks):
+    run = run + 1 if p < 100 else 0
+    if run > best_len:
+        best_start, best_len = i - run + 1, run
+before = any(p > 1000 for p in peaks[:best_start])
+after = any(p > 1000 for p in peaks[best_start + best_len:])
+print("  peer blocks=%d longest silence=%.1fs at %.1fs tone before=%s after=%s"
+      % (len(peaks), best_len / 10, best_start / 10, before, after))
+sys.exit(0 if best_len >= 10 and before and after else 1)
+PY
+    check "the peer's audio is recorded as silence while held, and comes back" "$?"
+else
+    check "the peer's audio is recorded as silence while held, and comes back" "1"
+fi
+
 echo
 echo "total passed: $pass   failed: $fail"
 [ "$fail" -eq 0 ]

@@ -14,7 +14,7 @@ Last updated: 2026-12-08.
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
-bash tests/integration_test.sh  # 109 checks, fake UDP SIP server
+bash tests/integration_test.sh  # 118 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 90 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
@@ -113,7 +113,9 @@ things to look at:
   heard and the MOH does not land in the recording. Conversely, the peer we
   put on hold hears silence from us, not MOH: the music has to come from the
   PBX, which only happens when the PBX, not this dialer, is doing the
-  holding.
+  holding. Both halves are covered automatically now (see the integration
+  case below): the fake server counts the client's RTP across a hold, and the
+  recorded right channel has to go silent and then come back.
 - A `491` to `hold` retries after 2.1-4 s with a new CSeq; if it keeps
   coming back, the far end never released its own re-INVITE and the call is
   left as it was.
@@ -138,11 +140,25 @@ things to look at:
   transaction has to run into its 8 s timeout, print `re-INVITE timed out: no
   answer`, report the re-anchor failed with the error name and not claim the
   call was re-established, with the call still active, unheld and BYE-able.
-- `tests/integration_test.sh`: 109 checks, 0 failed (3 new). Once the waiting
+- `tests/integration_test.sh`: 118 checks, 0 failed (12 new). Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
   sent, answered `200` rather than `488`, and applied (`re-INVITE accepted:
   call on hold`), with the existing resume check still passing.
+- `tests/integration_test.sh`, hold audio (9 of those checks): a call is held
+  for two seconds through `ipc` (which has `hold`, the call loop does not)
+  while the fake server streams its tone and a stand-in `parec` keeps a real
+  outgoing stream going. `COUNT_CLIENT_RTP=1` makes the server drain its
+  media socket once per packet and log the count at the `sendonly` offer, the
+  `sendrecv` resume and the BYE: 273342 frames before the hold, 54 in the two
+  seconds of it (the stand-in microphone runs unpaced, so those are only the
+  frames in flight when the offer arrived), 49868 after the resume. The
+  recorded right channel has a 2.0 s stretch under the silence floor between
+  two stretches of tone, which is the hold. The case also checks the
+  `sendonly`/`sendrecv` re-INVITEs, `call on hold`/`call resumed`, and that
+  the state line the panel reads carries `"held":true` and then
+  `"held":false` - the text `status` output is checked in the TCP suite
+  instead, because `ipc status` only forces a state snapshot.
 - `zig test src/main.zig -lc`: 139 tests (2 new: `dialogClaimed` accepts only
   the matching Call-ID and our To tag, and `offerKeepsCodec` rejects an offer
   without the settled codec or without audio).
