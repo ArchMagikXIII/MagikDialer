@@ -887,6 +887,61 @@ grep -q "session timer expired" "$tmp14/ipc.log"
 [ "$?" -eq 1 ]; check "the timer never expires the held call" "$?"
 grep -q "BYE" "$tmp14/server.log"; check "the held call still ends with a BYE" "$?"
 
+# RFC 3261 17.1.1.3: a refused INVITE ends its transaction only once it is
+# ACKed, so a UDP far end that does not get the ACK keeps retransmitting the
+# refusal. The server here resends it every 500 ms until the ACK arrives.
+echo "== a refused call is ACKed, so the refusal stops being retransmitted =="
+tmp15="/tmp/voipdialer-e2e-refused"
+rm -rf "$tmp15" && mkdir -p "$tmp15"
+sed -e 's/local_port = 25070/local_port = 25930/' \
+    -e 's/port = 25060/port = 25920/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-refused/data#' \
+    "$tmp/dialer.toml" > "$tmp15/dialer.toml"
+
+REJECT_CALL=486 python3 "$here/tests/fake_sip_server.py" 25920 > "$tmp15/server.log" 2>&1 &
+server15_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid $server5_pid $server6_pid $server7_pid $server8_pid $server9_pid $server10_pid $server11_pid $server12_pid $server13_pid $server14_pid $server15_pid 2>/dev/null' EXIT
+sleep 0.6
+
+timeout 20 "$bin" --config "$tmp15/dialer.toml" call 1002 </dev/null > "$tmp15/call.log" 2>&1
+rc=$?
+[ "$rc" -eq 1 ]; check "the refused call exits 1" "$?"
+grep -q "call rejected: 486 Busy Here" "$tmp15/call.log"; check "the client names the refusal" "$?"
+grep -q "call refused 486 Busy Here" "$tmp15/server.log"; check "the server refused it" "$?"
+grep -q "ACK for the refused INVITE (cseq" "$tmp15/server.log"; check "the refusal was ACKed" "$?"
+grep -q "retransmissions: 0" "$tmp15/server.log"
+[ "$?" -eq 0 ] && ! grep -q "retransmitted the refusal" "$tmp15/server.log"
+check "the ACK arrived before any retransmission" "$?"
+
+# The same ACK inside a dialog: a refresh the far end refuses with 491 is a
+# glare, so the client waits 2.1-4 s and retries with a fresh CSeq.
+echo "== a session refresh refused 491 is retried, not lost =="
+tmp16="/tmp/voipdialer-e2e-rretry"
+rm -rf "$tmp16" && mkdir -p "$tmp16"
+sed -e 's/local_port = 25070/local_port = 25950/' \
+    -e 's/port = 25060/port = 25940/' \
+    -e 's#/tmp/voipdialer-e2e/data#/tmp/voipdialer-e2e-rretry/data#' \
+    "$tmp/dialer.toml" > "$tmp16/dialer.toml"
+
+REFRESH_491=1 SESSION_TIMER=4 python3 "$here/tests/fake_sip_server.py" 25940 > "$tmp16/server.log" 2>&1 &
+server16_pid=$!
+trap 'kill $server_pid $server2_pid $server3_pid $server4_pid $server5_pid $server6_pid $server7_pid $server8_pid $server9_pid $server10_pid $server11_pid $server12_pid $server13_pid $server14_pid $server15_pid $server16_pid 2>/dev/null' EXIT
+sleep 0.6
+
+( sleep 1; echo "call 1002"; sleep 8; echo "status"; sleep 1; echo "hangup"; sleep 1; echo "quit" ) \
+    | "$bin" --config "$tmp16/dialer.toml" ipc > "$tmp16/ipc.log" 2>&1
+check "the retried call exits cleanly" "$?"
+grep -q "refresh answered 491" "$tmp16/server.log"; check "the server refused the refresh" "$?"
+grep -q "re-INVITE glare: retrying in" "$tmp16/ipc.log"; check "the client waits and retries" "$?"
+grep -q "ACK for the refused INVITE (cseq" "$tmp16/server.log"; check "the refused refresh was ACKed" "$?"
+refused=$(sed -n 's/.*refresh answered 491 (cseq \([0-9]*\)).*/\1/p' "$tmp16/server.log" | head -1)
+retried=$(sed -n 's/.*re-INVITE accepted (cseq \([0-9]*\)).*/\1/p' "$tmp16/server.log" | head -1)
+[ -n "$refused" ] && [ -n "$retried" ] && [ "$retried" -gt "$refused" ]
+check "the retry used a fresh CSeq ($refused -> $retried)" "$?"
+grep -q "session timer expired" "$tmp16/ipc.log"
+[ "$?" -eq 1 ]; check "the timer never expired the call" "$?"
+grep -q "BYE" "$tmp16/server.log"; check "BYE still ended the call" "$?"
+
 echo
 echo "total passed: $pass   failed: $fail"
 [ "$fail" -eq 0 ]

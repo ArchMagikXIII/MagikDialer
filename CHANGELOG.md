@@ -39,6 +39,12 @@ rest of the entries are test and verification work.
   refresh. Glare that never clears (`REFRESH_491=99`) is covered too: the
   retry is refused as well, and the client reports the second collision and
   backs off for a minute instead of hanging up.
+- The ACK is covered over UDP too, where it matters most: the fake UDP server
+  can refuse a call (`REJECT_CALL=486`) and retransmits that refusal every
+  500 ms until the ACK ends the transaction, so the suite checks that the ACK
+  arrives before the first retransmission. A refused refresh (`REFRESH_491=1`)
+  is checked the same way, and its retry with a fresh CSeq shows the glare
+  path over UDP.
 
 ### Fixed
 

@@ -14,7 +14,7 @@ Last updated: 2026-12-08.
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 139 tests passed"
-bash tests/integration_test.sh  # 123 checks, fake UDP SIP server
+bash tests/integration_test.sh  # 135 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
@@ -135,7 +135,11 @@ things to look at:
   recorded right channel has to go silent and then come back.
 - A `491` to `hold` retries after 2.1-4 s with a new CSeq; if it keeps
   coming back, the far end never released its own re-INVITE and the call is
-  left as it was.
+  left as it was. A `491` to a session refresh does the same, so a refresh can
+  lose the glare race without losing the call.
+- A refused call (`486 Busy Here`, say) is ACKed by the INVITE transaction
+  itself, not by the ACK that follows a `200`, so the PBX stops retransmitting
+  the refusal.
 - With a session timer running, the refresh is an in-dialog re-INVITE that
   repeats the current direction (`sendonly` while held), so a long hold is
   not dropped by a timer in either direction.
@@ -185,7 +189,7 @@ things to look at:
   command exits non-zero, prints `call rejected: 486 Busy Here` and `call
   rejected by the far end`, the refusal is ACKed with the INVITE's own CSeq,
   and no dialog is ever reported.
-- `tests/integration_test.sh`: 123 checks, 0 failed (17 new). Once the waiting
+- `tests/integration_test.sh`: 135 checks, 0 failed. Once the waiting
   call is answered and the first one is parked, the fake PBX sends a
   `sendonly` re-INVITE inside that parked dialog; the checks are that it was
   sent, answered `200` rather than `488`, and applied (`re-INVITE accepted:
@@ -212,6 +216,16 @@ things to look at:
   hold) and another `sendonly` (the refresh while held, which repeats the
   direction instead of resuming the audio), with no `session timer expired`
   and a normal BYE at the end.
+- `tests/integration_test.sh`, the non-2xx ACK (12 new checks, 2026-12-08):
+  the fake UDP server can turn a call down (`REJECT_CALL=486`) and now
+  retransmits a non-2xx final response every 500 ms until the ACK arrives, the
+  way RFC 3261 17.1.2.2 has a UAS do. The refused call exits 1, prints `call
+  rejected: 486 Busy Here`, and the server logs `ACK for the refused INVITE
+  (cseq N); retransmissions: 0` with no retransmission at all. The same ACK
+  inside a dialog is covered by `REFRESH_491=1` with `SESSION_TIMER=4`: the
+  refresh is refused `491`, ACKed, retried with a higher CSeq (`72359 ->
+  72360` in the run below), never expires and still ends with a BYE - so the
+  retry path and the ACK are both exercised over UDP, not only over TCP.
 - `zig test src/main.zig -lc`: 139 tests (2 new: `dialogClaimed` accepts only
   the matching Call-ID and our To tag, and `offerKeepsCodec` rejects an offer
   without the settled codec or without audio).
@@ -241,6 +255,10 @@ things to look at:
   fake servers rather than only by reading the code: the refused-call case
   shows the ACK going out with the INVITE's CSeq, and the `487`/`491` cases
   show it after a refusal inside a dialog.
+- Both suites were run again after the UDP knobs landed: integration 135/135
+  (12 new) and TCP 124/124. The unit, panel and stress suites were not
+  re-run for that change; it touches the two fake servers and the integration
+  script only.
 - `tests/gui_smoke.sh` was run again on 2026-12-08 while cutting the tag -
   11 passed, 0 failed, no skips - so the panel was driven, not just compiled.
 

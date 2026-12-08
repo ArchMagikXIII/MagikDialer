@@ -42,8 +42,18 @@ COUNT_CLIENT_RTP = os.environ.get("COUNT_CLIENT_RTP") == "1"
 # session refresh happens inside a test call. The value is echoed on every
 # in-dialog re-INVITE too, which is what re-arms the timer.
 SESSION_TIMER = os.environ.get("SESSION_TIMER")
+# Refuse the call with this status, the way a busy PBX does (0 = answer). The
+# refusal is retransmitted like a UDP transaction does until its ACK arrives.
+REJECT_CALL = int(os.environ.get("REJECT_CALL", "0"))
+# Refuse the caller's in-dialog re-INVITE this many times with 491 (glare).
+REFRESH_491 = int(os.environ.get("REFRESH_491", "0"))
 client_rtp = {"count": 0}
 client_rtp_lock = threading.Lock()
+# The non-2xx we last sent to an INVITE, and what happened after it: RFC 3261
+# 17.1.2.2 has the server retransmit that response until the ACK terminates
+# the transaction.
+refusal = {"cseq": None, "acked": threading.Event(), "retransmits": 0}
+refresh_491s = {"n": 0}
 incoming_started = {"value": False}
 waiting_started = {"value": False}
 video_count = {"packets": 0}
@@ -516,13 +526,43 @@ def place_parked_reinvite():
     log("sent parked re-INVITE (hold)")
 
 
+def retransmit_refusal(data, addr, t1=0.5, tries=4):
+    """Resend a non-2xx final response until its ACK arrives."""
+    for attempt in range(1, tries + 1):
+        if refusal["acked"].wait(t1):
+            log(f"stopped retransmitting: ACKed before attempt {attempt}")
+            return
+        send(SOCK, data, addr)
+        refusal["retransmits"] += 1
+        log(f"retransmitted the refusal (attempt {attempt})")
+    log("gave up retransmitting the refusal")
+
+
+def refuse(req, addr, code, reason):
+    """Send a refusal and retransmit it until ACKed, like a UDP UAS does."""
+    resp = build_response(req, code, reason)
+    cseq = req.header("cseq").split(" ")[0] if req.header("cseq") else "?"
+    refusal["cseq"] = cseq
+    refusal["acked"].clear()
+    refusal["retransmits"] = 0
+    send(SOCK, resp, addr)
+    threading.Thread(target=retransmit_refusal, args=(resp, addr), daemon=True).start()
+    return cseq
+
+
 def handle_invite(req, addr):
     if "tag=" in req.header("to"):
         # In-dialog re-INVITE: hold, resume or a session refresh. The client
         # only reads the status and Contact, so a 200 with media is enough.
         body = req.body.decode("utf-8", "replace")
         direction = re.search(r"a=(sendonly|sendrecv|recvonly|inactive)", body)
-        log("re-INVITE in dialog, direction", direction.group(1) if direction else "?")
+        cseq = req.header("cseq").split(" ")[0] if req.header("cseq") else "?"
+        log("re-INVITE in dialog, direction", direction.group(1) if direction else "?", "cseq", cseq)
+        if REFRESH_491 > refresh_491s["n"]:
+            refresh_491s["n"] += 1
+            refused_cseq = refuse(req, addr, 491, "Request Pending")
+            log(f"refresh answered 491 (cseq {refused_cseq})")
+            return
         if COUNT_CLIENT_RTP and direction:
             # The client stops sending only after its hold succeeds, so "before
             # hold" is counted when the offer arrives and "during hold" when
@@ -551,6 +591,7 @@ def handle_invite(req, addr):
             build_response(req, 200, "OK", extra=extras, body=sdp.encode(), content_type="application/sdp"),
             addr,
         )
+        log(f"re-INVITE accepted (cseq {cseq})")
         return
 
     body = req.body.decode("utf-8", "replace")
@@ -558,6 +599,11 @@ def handle_invite(req, addr):
     ip = re.search(r"c=IN IP4 ([\d.]+)", body)
     log("INVITE", req.header("to"), "client media", ip.group(1) if ip else "?",
         port.group(1) if port else "?")
+    if REJECT_CALL:
+        reason = "Busy Here" if REJECT_CALL == 486 else "Rejected"
+        refused_cseq = refuse(req, addr, REJECT_CALL, reason)
+        log(f"call refused {REJECT_CALL} {reason} (cseq {refused_cseq})")
+        return
 
     send(SOCK, build_response(req, 100, "Trying"), addr)
     send(SOCK, build_response(req, 180, "Ringing"), addr)
@@ -718,7 +764,13 @@ def main():
         elif req.method == "INVITE":
             handle_invite(req, addr)
         elif req.method == "ACK":
-            log("ACK")
+            cseq = req.header("cseq").split(" ")[0] if req.header("cseq") else ""
+            if refusal["cseq"] and cseq == refusal["cseq"]:
+                refusal["acked"].set()
+                log(f"ACK for the refused INVITE (cseq {cseq}); retransmissions: {refusal['retransmits']}")
+                refusal["cseq"] = None
+            else:
+                log("ACK")
         elif req.method == "BYE":
             handle_bye(req, addr)
         elif req.method == "REFER":
