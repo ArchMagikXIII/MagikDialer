@@ -273,6 +273,10 @@ things to look at:
   `.SRCINFO` was regenerated from it with `makepkg --printsrcinfo`.
   `makepkg -f` built `voipdialer-bin 0.2.1-1` from the release tarball, so the
   sums match.
+- `tests/gui_smoke.sh` was run against the `0.2.1` build after the tag: 11
+  passed, 0 failed, 0 skipped, so the panel was driven with real pointer and
+  keyboard events, not just compiled (the suite rebuilds from the checkout, so
+  this is the same binary the tag carries).
 - The `v0.2.1` release body is still the workflow's generated compare link.
   Pasting the notes from `release-notes-0.2.0.md` needs an authenticated call
   and this environment has neither `gh` nor a token, so that one edit is left
