@@ -201,6 +201,10 @@ await '"registered":true'; check "the state stream reports the registration" "$?
 
 echo "== call, mute, hangup =="
 post "call 1002" | grep -q '"ok":true'; check "call is accepted" "$?"
+# The dialer blocks in the INVITE transaction, so it has to publish this itself
+# before it waits: without it the panel shows nothing until the call is up.
+await '"state":"dialing","registered":true,"peer":"1002"'
+check "the panel is told the call is going out" "$?"
 await '"state":"active"'; check "the state stream shows the call connected" "$?"
 grep -q "INVITE answered" "$tmp/server.log"; check "the PBX answered the invite" "$?"
 

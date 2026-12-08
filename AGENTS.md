@@ -87,7 +87,7 @@ need only `zig fmt --check` plus the suite that asserts what you touched
 - **Version 0.2.2**, released 2026-12-08 (tag `v0.2.2` on `f90ff15`; checksum
   pin `1d58356`). The release carries four tarballs (x86_64/aarch64 Linux,
   x86_64 Windows, aarch64 macOS) plus `SHA256SUMS`.
-- Test counts on this tree: unit 140, integration 135, TCP 124, panel 73,
+- Test counts on this tree: unit 140, integration 135, TCP 124, panel 74,
   stress 3, `gui_smoke` 11 checks.
 - `packaging/PKGBUILD` is at `pkgver=0.2.2` with the published sums, and
   `.SRCINFO` is generated from it with `makepkg --printsrcinfo`. `makepkg -f`

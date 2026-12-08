@@ -335,6 +335,34 @@ things to look at:
   level is worth lowering further (or the client's own capture gain checked)
   before relying on a call sounding clean at the far end.
 
+### A call the panel can see
+
+- Pressing Call in a panel did nothing visible until the call connected. The
+  frontends were not at fault: both already draw `calling <peer>`, and the
+  Quickshell button already turns into `end call`, when they receive a
+  `dialing` state. None ever arrived. `placeCall()` sets `state = .dialing` and
+  then waits for the final response inside the `ipc` loop's own thread, and the
+  state line is written at the top of that loop, so the line was not produced
+  until the call was up or had failed. On this PBX that wait is 15 s for a
+  mobile, and it can be the full `dial.ring_timeout_secs` (45 s) for a number
+  nobody answers.
+- The fix is in the `call`/`dial` command of the `ipc` loop: a full state
+  snapshot with `state` set to `dialing` and the resolved number as `peer` is
+  written before `placeCall()` is entered, and `force_state` makes the loop
+  emit the real state afterwards, so a failed call clears the line instead of
+  leaving the panel on `calling ...` forever. `ipcState()` grew an optional
+  override for this (`ipcStateLine()`); the snapshot carries every other field
+  so the frontends never blank one.
+- Verified rather than assumed: `tests/panel_test.sh` gained a check that the
+  dialing line arrives with `"registered":true,"peer":"1002"` before the
+  active one (74/74), `tests/gui_smoke.sh` still passes 11/11 against the new
+  build, and a live call to `*97` on this PBX now logs
+  `"state":"dialing",...,"peer":"*97"` and then `"state":"active"`.
+- `~/.local/bin/voipdialer` is the released 0.2.2 and does **not** have this
+  yet: it is a post-0.2.2 fix sitting in `[Unreleased]`, so a panel started from
+  the installed binary still shows the old behaviour until the next release or
+  a reinstall from `zig-out/`.
+
 ### The release
 
 - `v0.2.2` is tagged on `f90ff15` (the pin commit is `1d58356`); the release

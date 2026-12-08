@@ -6,6 +6,19 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The panel shows a call while it is being placed. `placeCall()` waits for the
+  final response in the dialer's own thread, and the state it sets there was
+  only written once the call was up or dead, so for the whole ring - 45 s on a
+  dial that is not answered quickly - pressing Call looked like nothing had
+  happened. The dialer now publishes a `dialing` state carrying the number
+  before that wait starts, and forces the real state out afterwards so a call
+  that fails clears the line again. Both panels already drew that state as
+  `calling <number>` and the Quickshell button already turned into `end call`,
+  so no frontend changed; the panel suite now checks the line arrives, with
+  the peer, before the call connects.
+
 ## [0.2.2] - 2026-12-08
 
 A patch so a real PBX phone book loads instead of failing outright.

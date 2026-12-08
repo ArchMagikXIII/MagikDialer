@@ -2409,6 +2409,16 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
             };
             const number = try resolveTarget(allocator, cfg, target);
             defer allocator.free(number);
+            // `placeCall()` waits for the final response inside this thread, so
+            // the state it sets is only written once the call is up or dead:
+            // the panel got nothing at all for the whole ring, which made the
+            // Call button look like it had done nothing. Say a call is going
+            // out before that wait starts, then force the real state out
+            // afterwards so a failed attempt clears it again.
+            const dialing = try ipcStateLine(allocator, ep, store, "dialing", number);
+            defer allocator.free(dialing);
+            try out.print("{s}\n", .{dialing});
+            force_state = true;
             ep.placeCall(number, false) catch |e| {
                 try ipcEventField(out, "error", "message", errorText(e));
                 continue;
@@ -2630,15 +2640,28 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
 
 /// One state line: written only when the rendering differs from the last one.
 fn ipcState(allocator: std.mem.Allocator, ep: *Endpoint, store: *Store) ![]u8 {
+    return ipcStateLine(allocator, ep, store, null, null);
+}
+
+/// The `state` line with `state` and `peer` replaceable. Everything else comes
+/// from the live endpoint, so the overridden line is a full snapshot the
+/// frontends can apply without blanking the other fields.
+fn ipcStateLine(
+    allocator: std.mem.Allocator,
+    ep: *Endpoint,
+    store: *Store,
+    state: ?[]const u8,
+    peer: ?[]const u8,
+) ![]u8 {
     const info = ep.info();
     var buf = std.ArrayList(u8).init(allocator);
     errdefer buf.deinit();
     const w = buf.writer();
     try w.print("{{\"type\":\"state\",\"state\":\"{s}\",\"registered\":{s},\"peer\":", .{
-        @tagName(info.state),
+        state orelse @tagName(info.state),
         if (info.registered) "true" else "false",
     });
-    try writeJsonString(w, info.peer);
+    try writeJsonString(w, peer orelse info.peer);
     try w.print(",\"duration\":{d},\"muted\":{s},\"held\":{s},\"recording\":{s},\"unread\":{d},\"waiting\":{s},\"parked\":", .{
         info.duration_s,
         if (info.muted) "true" else "false",
