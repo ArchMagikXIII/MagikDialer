@@ -1237,6 +1237,9 @@ pub const Endpoint = struct {
     reg_tag: []u8,
     registered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     next_register_at: u64 = 0,
+    /// Set by the RX thread when a TCP/TLS connection is replaced with a call
+    /// still up; pump() then re-anchors the dialog on the new connection.
+    reanchor: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     next_keepalive_at: u64 = 0,
 
     state: State = .idle,
@@ -1525,6 +1528,21 @@ pub const Endpoint = struct {
             self.next_keepalive_at = now + @as(u64, self.cfg.server.keepalive_secs) * 1000;
             self.sendKeepalive();
         }
+        // After the re-registration above, tell the far end where the call is
+        // reachable now. Best effort: a server that ended the dialog at its
+        // side rejects this, and the call is left for the user to hang up.
+        if (self.reanchor.swap(false, .acq_rel)) self.reanchorCall();
+    }
+
+    fn reanchorCall(self: *Endpoint) void {
+        if (self.state != .active) return;
+        const session = self.session orelse return;
+        const dlg = if (self.dialog) |*d| d else return;
+        self.reinvite(dlg, session, session.isHeld()) catch |e| {
+            util.warn("call not re-established after reconnect: {s}", .{@errorName(e)});
+            return;
+        };
+        util.info("call re-established on the new signalling connection", .{});
     }
 
     fn sendKeepalive(self: *Endpoint) void {
@@ -3035,6 +3053,9 @@ pub const Endpoint = struct {
 
             self.last_rx_ms = util.monoMs();
             self.registered.store(false, .release);
+            // The call, if any, kept its RTP socket and session through the
+            // drop; pump() re-registers and then re-anchors the dialog.
+            self.reanchor.store(true, .release);
             self.next_register_at = if (self.cfg.server.register) util.monoMs() else 0;
             self.next_keepalive_at = util.monoMs() + @as(u64, self.cfg.server.keepalive_secs) * 1000;
             util.info("signalling reconnected ({s} {s}:{d})", .{ self.transport_kind.name(), self.local_ip, self.sip_port });

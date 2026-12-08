@@ -80,6 +80,15 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   channel answers `{type, id, peer, text}` for the GUI (`text` is null when the
   call has none). Each `history` item now carries the call's `id`, which the
   Calls tab of both GUIs sends back to fold the stored text out under the row.
+- A call that is up now survives a dropped TCP/TLS signalling connection:
+  the RTP socket and session are untouched, re-registration runs on the new
+  connection, and the dialog is re-anchored there with an in-dialog re-INVITE.
+  The transport suite drops a call's connection mid-call and checks that media
+  keeps arriving and that the BYE travels on the new connection. A server that
+  ended the dialog at its side rejects the re-INVITE, which is logged without
+  ending the call.
+- Both GUI call lists show `N turns` under the talk line, from the `history`
+  snapshot's `turns` field.
 - `packaging/.SRCINFO`, generated from `packaging/PKGBUILD` with
   `makepkg --printsrcinfo`, so publishing `voipdialer-bin` to the AUR is a copy
   of two files.
@@ -95,6 +104,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The interactive shell and `ipc` printed `socket_error` after freeing it, so
+  a dropped signalling connection showed mojibake instead of the reason; the
+  message is now printed before its event is destroyed. The shell's incoming-SMS
+  line had the same ordering bug.
 - `voipdialer ipc` threw away queued commands when its stdin closed. Its
   reader thread drains the pipe at once, so a piped script is already at EOF
   by the time the first command runs, and the loop stopped at the first check

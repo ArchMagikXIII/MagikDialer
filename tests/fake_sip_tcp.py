@@ -27,6 +27,7 @@ LOG_PATH = os.environ.get("LOG", "/tmp/fake_sip_tcp.log")
 CODEC = os.environ.get("CODEC", "pcmu").lower()  # pcmu | opus
 SRTP = os.environ.get("SRTP", "0") == "1"
 DROP_AFTER = float(os.environ.get("DROP_AFTER", "0"))
+DROP_ONCE = os.environ.get("DROP_ONCE") == "1"
 SRTP_LOCAL_INLINE = None
 
 _log = open(LOG_PATH, "w", buffering=1)
@@ -410,13 +411,16 @@ def main():
         srv = ctx.wrap_socket(srv, server_side=True)
 
     log(f"listening on {PORT} tls={TLS}")
+    dropped = False
     while True:
         try:
             conn, _ = srv.accept()
         except OSError:
             break
-        log("TLS handshake ok" if TLS else "TCP connected")
-        if DROP_AFTER > 0:
+        log("TLS handshake ok" if TLS else "TCP connected", "rtp so far:", MEDIA.recv_count)
+        if DROP_AFTER > 0 and not (DROP_ONCE and dropped):
+            dropped = True
+
             def dropper(c=conn, delay=DROP_AFTER):
                 time.sleep(delay)
                 log(f"dropping connection after {delay}s")

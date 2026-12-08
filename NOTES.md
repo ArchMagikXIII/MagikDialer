@@ -15,7 +15,7 @@ zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 137 tests passed"
 bash tests/integration_test.sh  # 106 checks, fake UDP SIP server
-bash tests/tcp_test.sh          # 49 checks, TCP/TLS/Opus/SRTP/reconnect
+bash tests/tcp_test.sh          # 58 checks, TCP/TLS/Opus/SRTP/reconnect
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
@@ -2346,8 +2346,9 @@ Verified working end to end against fake servers:
   dialer restart.
 
 - SIP over UDP, TCP and TLS (RFC 3261 framing, self-signed certs with
-  `tls_verify = false`), automatic reconnect + re-register over TCP/TLS,
-  session timers (RFC 4028) and PRACK (RFC 3262).
+  `tls_verify = false`), automatic reconnect + re-register over TCP/TLS with
+  an active call re-anchored on the new connection, session timers (RFC 4028)
+  and PRACK (RFC 3262).
 - Digest auth (MD5, `qop=auth`), OPTIONS, REGISTER, INVITE/ACK/BYE, CANCEL →
   487, duplicate INVITEs, inbound calls, RFC 4733 DTMF, MESSAGE both ways.
 - PCMU, PCMA, G.722, Opus (PT 111, 16 kHz); 20 ms packetisation, jitter
@@ -2373,8 +2374,10 @@ Known limitations (kept in sync with README's "Limitations" list):
   summaries), hold, recording, call history with search, and a Setup tab that
   edits the config and applies it without restarting the dialer.
 - No DNS SRV/NAPTR (A/AAAA only).
-- A TCP/TLS reconnect restores signalling and re-registers but does not
-  preserve an active call (its dialog and media end).
+- A TCP/TLS reconnect re-registers and re-anchors an active call with a
+  re-INVITE; RTP keeps flowing on its separate socket. A server that ended the
+  dialog at its side rejects that re-INVITE, which is logged and leaves the
+  call up for the user to hang up.
 - RTCP is audio-only SR/RR (loss, jitter and RTT in `s`), carried as
   SRTCP on an encrypted call: no AVPF feedback, and nothing for video.
 - No ICE/STUN/TURN; SRTP is SDES-only (no DTLS-SRTP, re-keying); video is
@@ -2451,26 +2454,25 @@ happens, `upower -d`, `journalctl -b -1 | tail` and
 
 ## Possible next steps
 
-1. Survive a TCP/TLS reconnect mid-call (rebuild the dialog, keep RTP alive).
-2. Inbound re-INVITE handling (session timers, remote hold) instead of `488`.
-3. DNS SRV/NAPTR lookup for `server.host`.
-4. Proxy authentication (407 from the proxy, separate credentials) and
+1. Inbound re-INVITE handling (session timers, remote hold) instead of `488`.
+2. DNS SRV/NAPTR lookup for `server.host`.
+3. Proxy authentication (407 from the proxy, separate credentials) and
    `Route` header support for strict-routing SBCs.
-5. RTCP for the video stream, and AVPF feedback (NACK/PLI/REMB) so a lost
+4. RTCP for the video stream, and AVPF feedback (NACK/PLI/REMB) so a lost
    frame can be asked for again.
-6. A native panel window (Win32, or Qt Quick as a cross-platform toolkit)
+5. A native panel window (Win32, or Qt Quick as a cross-platform toolkit)
    instead of the browser page, if a real window turns out to matter more than
    "works everywhere with nothing installed".
-7. A quit control on the panel (a button that stops the dialer, not only the
+6. A quit control on the panel (a button that stops the dialer, not only the
    process), and a way for a closed tab to stop it. The per-session token on
    the loopback port is done (the latest increment).
-8. A `.deb`, and signatures for the release tarballs (the checksums are
+7. A `.deb`, and signatures for the release tarballs (the checksums are
    published, nothing is signed).
-9. Publishing the AUR package: `packaging/PKGBUILD` and its `.SRCINFO` are in
+8. Publishing the AUR package: `packaging/PKGBUILD` and its `.SRCINFO` are in
    the tree, the AUR repository is not created.
-10. A daemon answer policy per caller (one global `dial.auto_answer` today),
+9. A daemon answer policy per caller (one global `dial.auto_answer` today),
    and a control channel for a headless call (DTMF, transfer, hang up).
-11. Running the aarch64 Linux, Windows and macOS binaries somewhere real;
+10. Running the aarch64 Linux, Windows and macOS binaries somewhere real;
     both the cross-build and the `-bin` package are otherwise unproven.
 
 ## Small pre-existing oddities noticed, deliberately untouched

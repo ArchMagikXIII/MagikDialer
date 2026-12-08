@@ -46,8 +46,10 @@ $ voipdialer calls
 - **Signalling transports** — SIP over UDP, TCP or TLS, chosen with
   `server.transport`. TCP/TLS use RFC 3261 framing over one persistent
   connection, which is re-established automatically (with a fresh REGISTER)
-  after a drop or a run of missed keepalives. An optional
-  `server.outbound_proxy` sends all signalling through a proxy or SBC.
+  after a drop or a run of missed keepalives; a call that is already up keeps
+  its RTP socket and is re-anchored on the new connection with a re-INVITE.
+  An optional `server.outbound_proxy` sends all signalling through a proxy or
+  SBC.
 - **Encrypted audio (SRTP)** — opt-in `audio.srtp` uses SDES keys in SDP
   (`a=crypto`, AES_CM_128_HMAC_SHA1_80) with replay protection, in both
   directions, for outbound and inbound calls.
@@ -218,8 +220,8 @@ wherever you like on the screen; the position is remembered for next time
   accepts them, and the composer stays usable while that is in flight.
   Opening a thread marks only that conversation read.
 - **Calls** — recent calls with direction, duration, status, the AI summary
-  when one exists and, under it, `talk Me 12s, Peer 9s` from the stored
-  transcript, refreshed when a call ends. A filtered row also shows
+  when one exists and, under it, `talk Me 12s, Peer 9s` and `N turns` from the
+  stored transcript, refreshed when a call ends. A filtered row also shows
   `match: …`, the line the words were found on.
 - **Setup** — the whole working configuration: SIP server, account, audio
   (codec, devices, recording, SRTP), video, AI summaries, dialling rules,
@@ -615,7 +617,7 @@ confirm the signalling and RTP path.
 ```bash
 zig build test                 # 137 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 106 end-to-end checks against a fake UDP SIP server
-bash tests/tcp_test.sh         # 49 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect (4 report SKIP without a capture source)
+bash tests/tcp_test.sh         # 58 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect, including a mid-call drop (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 73 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 8 checks that click and type into the panel
@@ -778,8 +780,10 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   is not followed: `Refer-Sub: false` means the final response to the `REFER`
   is the whole verdict, with no `NOTIFY` sipfrag reports.
 - No DNS SRV/NAPTR (A/AAAA only).
-- An active call is not survived by a TCP/TLS reconnect: signalling is
-  restored and the registration refreshed, but the call's dialog and media end.
+- A TCP/TLS reconnect re-registers and re-anchors an active call with a
+  re-INVITE, and RTP keeps flowing because the media socket is separate. If
+  the server ended the dialog when the connection dropped, its rejection of
+  that re-INVITE is logged and the call is left up for the user to hang up.
 - RTCP is audio-only and limited to SR/RR: `s` in a call shows loss, jitter
   and round trip time, wrapped in SRTCP when the call is encrypted, but there
   is no AVPF feedback (NACK/PLI/REMB) and the video stream has none.

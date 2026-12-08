@@ -1977,8 +1977,10 @@ fn cmdShell(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
                 .incoming_message => |msg| {
                     const ev = event;
                     saveMessage(store, "in", msg.from_user, msg.body, false);
-                    ep.destroyEvent(ev);
+                    // Print while the event still owns the message fields;
+                    // destroyEvent frees them.
                     std.debug.print("\nSMS from {s}: {s}\n", .{ msg.from_user, msg.body });
+                    ep.destroyEvent(ev);
                     prompted = false;
                 },
                 .remote_bye, .remote_cancel => {
@@ -1994,8 +1996,8 @@ fn cmdShell(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
                     prompted = false;
                 },
                 .socket_error => |e| {
-                    ep.destroyEvent(event);
                     util.err("socket: {s}", .{e});
+                    ep.destroyEvent(event);
                 },
             }
         }
@@ -2357,7 +2359,7 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
                     try ipcEventField(out, "dtmf", "digit", &buf);
                 },
                 .socket_error => |message| {
-                    ep.destroyEvent(event);
+                    defer ep.destroyEvent(event);
                     try ipcEventField(out, "error", "message", message);
                 },
             }
@@ -3370,8 +3372,8 @@ fn handleCallEvent(ep: *Endpoint, store: *Store, event: endpoint.Event, active: 
             return true;
         },
         .socket_error => |e| {
-            ep.destroyEvent(event);
             util.err("socket: {s}", .{e});
+            ep.destroyEvent(event);
             return true;
         },
     }

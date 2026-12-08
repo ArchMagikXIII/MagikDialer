@@ -1855,6 +1855,7 @@ ShellRoot {
                   // however tall the wrapped text is.
                   height: 46 + (modelData.summary.length > 0 ? 16 : 0)
                     + ((modelData.talk || "").length > 0 ? 14 : 0)
+                    + (modelData.turns !== null && modelData.turns !== undefined ? 14 : 0)
                     + (String(modelData.match || "").length > 0 ? 14 : 0)
                     + (callTranscript.visible ? callTranscript.implicitHeight + 6 : 0)
                   radius: 10
@@ -1918,6 +1919,18 @@ ShellRoot {
                       Layout.fillWidth: true
                       visible: (modelData.talk || "").length > 0
                       text: "talk " + (modelData.talk || "")
+                      color: root.subtext
+                      font.pixelSize: 10
+                      font.family: "monospace"
+                      elide: Text.ElideRight
+                    }
+
+                    // How many turns the transcript was cut into: the number
+                    // of transcriber runs it cost.
+                    Text {
+                      Layout.fillWidth: true
+                      visible: modelData.turns !== null && modelData.turns !== undefined
+                      text: modelData.turns + " turns"
                       color: root.subtext
                       font.pixelSize: 10
                       font.family: "monospace"

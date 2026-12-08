@@ -190,11 +190,76 @@ EOF
     check "reconnect: re-registered automatically" "[ \$(grep -c 'digest accepted' '$slog') -ge 2 ]"
 }
 
+# A call that is already up must outlive a dropped TCP connection: the RTP
+# socket is separate, and once re-registered the dialer re-anchors the dialog
+# with an in-dialog re-INVITE on the new connection.
+run_reconnect_call_case() {
+    local cfg="$WORK/dialer-reconnect-call.toml"
+    local slog="$WORK/server-reconnect-call.log"
+    local capture=false
+    [ "$capture_ok" = "1" ] && capture=true
+
+    mkdir -p "$WORK/data-reconnect-call"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25075
+domain = "127.0.0.1"
+transport = "tcp"
+keepalive_secs = 5
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+capture = $capture
+playback = false
+record = true
+
+[storage]
+dir = "$WORK/data-reconnect-call"
+EOF
+
+    DROP_AFTER=2 DROP_ONCE=1 LOG="$slog" MEDIA_PORT=26040 \
+        python3 tests/fake_sip_tcp.py 25075 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    ( sleep 9; echo hangup ) | timeout 25 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-reconnect-call.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== reconnect during a call =="
+    check "mid-call reconnect exited cleanly" "[ $rc -eq 0 ]"
+    check "mid-call: drop detected" "grep -q 'signalling connection lost' '$WORK/call-reconnect-call.log'"
+    check "mid-call: connection re-established" "grep -q 'signalling reconnected' '$WORK/call-reconnect-call.log'"
+    check "mid-call: call stayed up" "grep -q 'call connected' '$WORK/call-reconnect-call.log' && ! grep -q 'remote party hung up' '$WORK/call-reconnect-call.log'"
+    check "mid-call: dialog re-anchored with a re-INVITE" "grep -q 'call re-established' '$WORK/call-reconnect-call.log'"
+    check "mid-call: server saw the re-INVITE" "[ \$(grep -c 'INVITE sip' '$slog') -ge 2 ]"
+    check "mid-call: server saw the ACK for it" "[ \$(grep -c 'ACK received' '$slog') -ge 2 ]"
+    check "mid-call: BYE arrived on the new connection" \
+        "awk '/TCP connected/{n++} /<- BYE/{bye=n} END{exit !(bye>=2)}' '$slog'"
+    if [ "$capture_ok" = "1" ]; then
+        local first last
+        first=$(grep -o 'rtp received: [0-9]*' "$slog" | head -1 | awk '{print $3}')
+        last=$(grep -o 'rtp received: [0-9]*' "$slog" | tail -1 | awk '{print $3}')
+        check "mid-call: media kept flowing across the drop (${first:-?} -> ${last:-?} packets)" \
+            "[ -n '$first' ] && [ -n '$last' ] && [ '$last' -gt '$first' ]"
+    else
+        skip "mid-call: media kept flowing across the drop: no audio source"
+    fi
+}
+
 run_case tcp tcp 25070 0 26000
 run_case tls tls 25071 1 26010
 run_case opus tcp 25072 0 26020 opus true
 run_case srtp tcp 25073 0 26030 pcmu true 1
 run_reconnect_case
+run_reconnect_call_case
 
 echo
 echo "final: passed: $pass   failed: $fail   skipped: $skips"
