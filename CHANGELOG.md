@@ -6,8 +6,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-One signalling fix is in here, so the next release is the patch `0.2.1`; the
-rest of the entries are test and verification work.
+## [0.2.1] - 2026-12-08
+
+A patch with one signalling fix and the test coverage that came with it.
 
 ### Added
 
