@@ -87,6 +87,15 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keeps arriving and that the BYE travels on the new connection. A server that
   ended the dialog at its side rejects the re-INVITE, which is logged without
   ending the call.
+- An in-dialog re-INVITE from the far end is now applied to the call that is
+  up instead of being refused with `488 Not Acceptable`: the offer's media
+  address is taken, `sendonly`/`inactive` marks the call held (and shows as
+  `held: yes` in `status`), `sendrecv` resumes it, an echoed `Session-Expires`
+  re-arms the timer, and the Contact header becomes the dialog's new target.
+  A re-offer that drops the codec the call settled on, or one aimed at the
+  parked call, is still refused. The fake server holds the caller mid-call in
+  `tests/tcp_test.sh` and the suite checks the 200, the ACK and that the call
+  stays up.
 - Both GUI call lists show `N turns` under the talk line, from the `history`
   snapshot's `turns` field.
 - `packaging/.SRCINFO`, generated from `packaging/PKGBUILD` with
@@ -104,6 +113,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `status` now prints `held: yes` for a call the far end put on hold; the flag
+  was in the status snapshot but the text output only showed the parked call.
 - The interactive shell and `ipc` printed `socket_error` after freeing it, so
   a dropped signalling connection showed mojibake instead of the reason; the
   message is now printed before its event is destroyed. The shell's incoming-SMS

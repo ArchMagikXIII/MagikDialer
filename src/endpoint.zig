@@ -414,6 +414,18 @@ pub const Session = struct {
         util.info("SRTP enabled (AES_CM_128_HMAC_SHA1_80)", .{});
     }
 
+    /// Move the media target without restarting the call: a re-INVITE can
+    /// change the peer's address or port, but the sockets, codec and threads
+    /// stay as they are.
+    pub fn retarget(self: *Session, remote_ip: []const u8, remote_audio_port: u16, remote_video_port: ?u16) void {
+        self.remote_audio = resolveAddress(self.allocator, remote_ip, remote_audio_port) catch self.remote_audio;
+        if (self.video_sock != null) {
+            if (remote_video_port) |vp| {
+                self.remote_video = resolveAddress(self.allocator, remote_ip, vp) catch self.remote_video;
+            }
+        }
+    }
+
     /// Begin streaming. `remote_ip` is the peer's media address from SDP.
     pub fn start(self: *Session, remote_ip: []const u8, remote_audio_port: u16, remote_video_port: ?u16) !void {
         self.remote_audio = resolveAddress(self.allocator, remote_ip, remote_audio_port) catch {
@@ -3140,7 +3152,81 @@ pub const Endpoint = struct {
         }
     }
 
+    /// A re-INVITE that belongs to the dialog we already have: same Call-ID
+    /// and a To tag equal to ours. Anything else is a new call.
+    fn reinviteDialog(self: *Endpoint, msg: *sip.Message) ?*Dialog {
+        const call_id = msg.get("call-id") orelse return null;
+        const to_tag = sip.headerParam(msg.get("to") orelse "", "tag") orelse return null;
+        const dlg = if (self.dialog) |*d| d else return null;
+        if (!std.mem.eql(u8, dlg.call_id, call_id)) return null;
+        if (!std.mem.eql(u8, dlg.local_tag, to_tag)) return null;
+        return dlg;
+    }
+
+    /// Answer a re-INVITE inside the call that is already up. The far end may
+    /// hold or resume us, or move its media address; the call's codec is
+    /// settled, so an offer that drops it is refused rather than tearing the
+    /// media threads down and rebuilding them mid-call.
+    fn handleReinvite(self: *Endpoint, raw: []const u8, msg: *sip.Message, dlg: *Dialog) void {
+        const session = self.session orelse {
+            self.respondSimple(msg, 481, "Call/Transaction Does Not Exist");
+            return;
+        };
+
+        var offer = sdp.parse(self.allocator, msg.body) catch {
+            self.respondSimple(msg, 488, "Not Acceptable Here");
+            return;
+        };
+        defer sdp.deinitSession(self.allocator, &offer);
+
+        const theirs = offer.audio orelse {
+            self.respondSimple(msg, 488, "Not Acceptable Here");
+            return;
+        };
+        if (!theirs.hasKind(session.kind)) {
+            self.respondSimple(msg, 488, "Not Acceptable Here");
+            return;
+        }
+
+        const negotiated = (session.sdpAnswer(self.allocator, offer) catch null) orelse {
+            self.respondSimple(msg, 488, "Not Acceptable Here");
+            return;
+        };
+        defer self.allocator.free(negotiated.sdp);
+
+        // Echo a running session timer and take over refreshing, the same way
+        // answering a call does.
+        const timer: ?u32 = if (sessionTimerInfo(msg)) |t| t.secs else null;
+        const resp = self.buildResponse(raw, 200, "OK", "application/sdp", negotiated.sdp, null, timer) catch return;
+        defer self.allocator.free(resp);
+        self.sendRaw(resp) catch {};
+        if (timer) |secs| self.armSessionTimer(secs, true);
+
+        if (offer.connection_ip) |ip|
+            session.retarget(ip, theirs.port, if (offer.video) |v| v.port else null);
+
+        // A peer that offers sendonly/inactive has stopped hearing us; a
+        // sendrecv offer resumes the call.
+        const held = theirs.direction != .sendrecv;
+        session.setHeld(held);
+
+        // RFC 3261 12.2.1.2: the Contact header is the new remote target.
+        if (sip.Message.addressUri(msg, "contact")) |contact| {
+            if (!std.mem.eql(u8, contact, dlg.target_uri)) {
+                const copy = self.allocator.dupe(u8, contact) catch return;
+                self.allocator.free(dlg.target_uri);
+                dlg.target_uri = copy;
+            }
+        }
+
+        util.info("re-INVITE accepted: {s}", .{if (held) "call on hold" else "call resumed"});
+    }
+
     fn handleInvite(self: *Endpoint, raw: []const u8, src: net.Address, msg: *sip.Message) void {
+        if (self.reinviteDialog(msg)) |dlg| {
+            self.handleReinvite(raw, msg, dlg);
+            return;
+        }
         const call_id = msg.get("call-id") orelse "";
 
         self.mutex.lock();

@@ -254,12 +254,65 @@ EOF
     fi
 }
 
+# An in-dialog re-INVITE from the far end (hold) must be answered with SDP
+# rather than refused with 488, and must not end the call.
+run_reinvite_case() {
+    local cfg="$WORK/dialer-reinvite.toml"
+    local slog="$WORK/server-reinvite.log"
+
+    mkdir -p "$WORK/data-reinvite"
+    cat >"$cfg" <<EOF
+[server]
+host = "127.0.0.1"
+port = 25076
+domain = "127.0.0.1"
+transport = "tcp"
+
+[account]
+username = "1001"
+password = "secret"
+
+[audio]
+enabled = false
+
+[storage]
+dir = "$WORK/data-reinvite"
+EOF
+
+    REINVITE_AFTER=2 LOG="$slog" MEDIA_PORT=26050 \
+        python3 tests/fake_sip_tcp.py 25076 >/dev/null 2>&1 &
+    local srv=$!
+    sleep 0.7
+
+    ( sleep 6; echo status; sleep 1; echo hangup ) | timeout 25 "$BIN" --config "$cfg" call 1002 \
+        >"$WORK/call-reinvite.log" 2>&1
+    local rc=$?
+
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null
+
+    echo "== inbound re-INVITE =="
+    check "re-INVITE call exited cleanly" "[ $rc -eq 0 ]"
+    check "re-INVITE: server sent one" "grep -q 'sending re-INVITE' '$slog'"
+    check "re-INVITE: answered 200 with SDP" "grep -q 're-INVITE answered 200' '$slog'"
+    check "re-INVITE: client accepted and applied the hold" \
+        "grep -q 're-INVITE accepted: call on hold' '$WORK/call-reinvite.log'"
+    check "re-INVITE: status says the call is held" \
+        "grep -q 'held:       yes' '$WORK/call-reinvite.log'"
+    check "re-INVITE: ACK sent for the answer" "grep -q 'ACK sent for re-INVITE' '$slog'"
+    check "re-INVITE: call stayed up" \
+        "grep -q 'call connected' '$WORK/call-reinvite.log' && ! grep -q 'remote party hung up' '$WORK/call-reinvite.log'"
+    check "re-INVITE: BYE still ended the call" \
+        "grep -q 'BYE' '$slog' && [ $rc -eq 0 ]"
+}
+
 run_case tcp tcp 25070 0 26000
 run_case tls tls 25071 1 26010
 run_case opus tcp 25072 0 26020 opus true
 run_case srtp tcp 25073 0 26030 pcmu true 1
 run_reconnect_case
 run_reconnect_call_case
+run_reinvite_case
 
 echo
 echo "final: passed: $pass   failed: $fail   skipped: $skips"

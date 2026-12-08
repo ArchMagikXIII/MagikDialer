@@ -28,6 +28,9 @@ CODEC = os.environ.get("CODEC", "pcmu").lower()  # pcmu | opus
 SRTP = os.environ.get("SRTP", "0") == "1"
 DROP_AFTER = float(os.environ.get("DROP_AFTER", "0"))
 DROP_ONCE = os.environ.get("DROP_ONCE") == "1"
+# Seconds after the call connects before the server sends an in-dialog
+# re-INVITE that puts the caller on hold.
+REINVITE_AFTER = float(os.environ.get("REINVITE_AFTER", "0"))
 SRTP_LOCAL_INLINE = None
 
 _log = open(LOG_PATH, "w", buffering=1)
@@ -292,11 +295,47 @@ class Media:
 MEDIA = None
 
 
+def send_reinvite(send, dialog):
+    """An in-dialog re-INVITE that holds the caller, after a delay."""
+    time.sleep(REINVITE_AFTER)
+    body = answer_sdp().replace(b"a=sendrecv", b"a=sendonly")
+    lines = [
+        f"INVITE {dialog['contact']} SIP/2.0",
+        f"Via: SIP/2.0/TCP 127.0.0.1:{PORT};branch=z9hG4bK-reinv1",
+        f"From: {dialog['to']};tag=srv1",
+        f"To: {dialog['from']}",
+        f"Call-ID: {dialog['call_id']}",
+        "CSeq: 2 INVITE",
+        f"Contact: <sip:1002@127.0.0.1:{PORT}>",
+        "Content-Type: application/sdp",
+        f"Content-Length: {len(body)}",
+    ]
+    log("sending re-INVITE (hold)")
+    send(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+
+
 def handle(msg, send, state):
     first = msg.split(b"\r\n")[0].decode(errors="replace")
     log("<-", first)
 
     if first.startswith("SIP/2.0"):
+        cseq = header(msg, "CSeq") or ""
+        if state.get("reinvite") and cseq.endswith("INVITE"):
+            code = first.split()[1]
+            log(f"re-INVITE answered {code}")
+            if code == "200":
+                dialog = state.pop("reinvite")
+                ack = [
+                    f"ACK {dialog['contact']} SIP/2.0",
+                    f"Via: SIP/2.0/TCP 127.0.0.1:{PORT};branch=z9hG4bK-reinv1ack",
+                    f"From: {header(msg, 'From')}",
+                    f"To: {header(msg, 'To')}",
+                    f"Call-ID: {header(msg, 'Call-ID')}",
+                    "CSeq: 2 ACK",
+                    "Content-Length: 0",
+                ]
+                send(("\r\n".join(ack) + "\r\n\r\n").encode())
+                log("ACK sent for re-INVITE")
         return
 
     method = first.split()[0]
@@ -318,6 +357,15 @@ def handle(msg, send, state):
         send(response(msg, 200, "OK"))
     elif method == "INVITE":
         global SRTP_LOCAL_INLINE
+        if ";tag=" in (header(msg, "To") or ""):
+            # In-dialog: the caller re-anchoring or holding. Take the new
+            # media address and answer in place.
+            ip, port = client_media(msg)
+            if port:
+                MEDIA.target = (ip, port)
+            send(response(msg, 200, "OK", body=answer_sdp()))
+            log("re-INVITE accepted")
+            return
         SRTP_LOCAL_INLINE = None
         if SRTP:
             suite, remote_key = parse_crypto(msg)
@@ -341,6 +389,15 @@ def handle(msg, send, state):
         log(f"media target {ip}:{port}")
         send(response(msg, 200, "OK", body=answer_sdp()))
         state["in_call"] = True
+        if REINVITE_AFTER > 0 and "reinvite" not in state:
+            dialog = {
+                "contact": header(msg, "Contact") or "sip:1001@127.0.0.1",
+                "from": header(msg, "From") or "",
+                "to": header(msg, "To") or "",
+                "call_id": header(msg, "Call-ID") or "",
+            }
+            state["reinvite"] = dialog
+            threading.Thread(target=send_reinvite, args=(send, dialog), daemon=True).start()
     elif method == "ACK":
         log("ACK received")
     elif method == "BYE":

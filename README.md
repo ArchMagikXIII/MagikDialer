@@ -28,7 +28,9 @@ $ voipdialer calls
 - **Calls in both directions** — answer/decline prompts, call waiting (a
   second caller rings while a call is up: answering puts the first call on
   hold behind it and `swap` or hanging up brings it back), `486 Busy Here`
-  when both lines are taken, and 487 handling for cancelled invitations.
+  when both lines are taken, and 487 handling for cancelled invitations. An
+  in-dialog re-INVITE from the far end (hold, resume, a new media address) is
+  applied to the call that is up and answered with SDP.
 - **Session timers (RFC 4028)** — every INVITE offers `Session-Expires` with
   `refresher=uac` and honours the server's interval (raising ours after a
   `422`); the refresh is an in-dialog re-INVITE at half the interval, and a
@@ -774,11 +776,13 @@ RTP sockets and threads for capture, playback, recording, and optional video.
 - One signalling connection and at most two calls: an active one and one on
   hold behind it (call waiting). A third caller gets `486`, and there is no
   conferencing. Hold/resume and the session-timer refresh are sent as our own
-  re-INVITE; a re-INVITE *from the far end* still gets `488 Not Acceptable`,
-  so remote hold is not supported. Session timers are always driven from our
-  side (we claim the refresher in both directions), and a transfer's progress
-  is not followed: `Refer-Sub: false` means the final response to the `REFER`
-  is the whole verdict, with no `NOTIFY` sipfrag reports.
+  re-INVITE, and a re-INVITE *from the far end* is applied to the active
+  call; one aimed at the parked call still gets `488 Not Acceptable`, as does
+  an offer that drops the codec the call settled on. Session timers are always
+  driven from our side (we claim the refresher in both directions), and a
+  transfer's progress is not followed: `Refer-Sub: false` means the final
+  response to the `REFER` is the whole verdict, with no `NOTIFY` sipfrag
+  reports.
 - No DNS SRV/NAPTR (A/AAAA only).
 - A TCP/TLS reconnect re-registers and re-anchors an active call with a
   re-INVITE, and RTP keeps flowing because the media socket is separate. If

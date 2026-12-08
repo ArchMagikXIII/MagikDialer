@@ -3235,6 +3235,7 @@ fn printStatus(ep: *Endpoint, store: *Store) void {
             info.recording,
         });
         if (info.waiting) std.debug.print("waiting:    yes\n", .{});
+        if (info.held) std.debug.print("held:       yes\n", .{});
         if (info.parked.len > 0) std.debug.print("on hold:    {s}\n", .{info.parked});
 
         var rtt_buf: [24]u8 = undefined;
