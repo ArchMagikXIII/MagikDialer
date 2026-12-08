@@ -5,7 +5,7 @@ changed most recently, how it was verified, and what is known to be missing.
 User-facing documentation lives in `README.md`; this file is the record of
 decisions and state.
 
-Last updated: 2026-12-07.
+Last updated: 2026-12-08.
 
 ## Build and test
 
@@ -158,6 +158,27 @@ things to look at:
   into the open compose field and waits for the probe slice to change from
   the placeholder text, then Escape still collapses the row.
 - `tests/panel_test.sh` 73/73 and `tests/stress_test.sh` 3/3 unchanged.
+- `tests/gui_smoke.sh` was run again on 2026-12-08 while cutting the tag -
+  11 passed, 0 failed, no skips - so the panel was driven, not just compiled.
+
+### The release
+
+- `v0.2.0` is tagged on `79dfdae`; the release workflow (`48007508198`) is
+  green and the release carries the four tarballs and `SHA256SUMS`.
+- CI on that commit is green too (run `48007505036`, number 34: format, both
+  builds, the Windows check and the four suites).
+- Both Linux tarballs were downloaded and `sha256sum -c SHA256SUMS` passes.
+  The extracted `x86_64` binary reports `voipdialer 0.2.0`, and its
+  `doctor --json` is `ok: false` only because this box has no SIP server to
+  answer `OPTIONS` or register against, with SRTP, contacts and AI off in the
+  default config; the version and the ten sections are the ones the tag ships.
+- `packaging/PKGBUILD` is at `pkgver=0.2.0` with the published sums, and
+  `.SRCINFO` was regenerated from it with `makepkg --printsrcinfo`.
+  `makepkg -f` built `voipdialer-bin 0.2.0-1` from the release tarball, so the
+  sums match, and the packaged binary reports `0.2.0`.
+- The `doctor` version assertion in `tests/integration_test.sh` names `0.2.0`
+  now: `zig fmt --check` clean, `zig test src/main.zig -lc` 139/139 and
+  `tests/integration_test.sh` 109/109 after the bump.
 
 ## Previous increment: local transcription, no API key needed (complete)
 
