@@ -65,7 +65,7 @@ dir = "/tmp/voipdialer-panel/data"
 EOF
 
 echo "== starting fake SIP server =="
-python3 "$here/tests/fake_sip_server.py" 25090 > "$tmp/server.log" 2>&1 &
+NO_ANSWER_FLAG="$tmp/no-answer" python3 "$here/tests/fake_sip_server.py" 25090 > "$tmp/server.log" 2>&1 &
 server_pid=$!
 panel_pid=""
 trap 'kill $server_pid ${panel_pid:-} 2>/dev/null' EXIT
@@ -214,6 +214,25 @@ await '"muted":true'; check "mute is reflected in the state" "$?"
 post "hangup" > /dev/null
 await '"state":"idle"'; check "hangup returns to idle" "$?"
 grep -q "BYE" "$tmp/server.log"; check "the dialer sent BYE on hangup" "$?"
+
+echo "== cancelling a call that is still ringing =="
+# The dialer is parked inside the INVITE transaction here, so this also covers
+# the hang-up reaching it from the input thread rather than the command loop.
+: > "$tmp/no-answer"
+post "call 1003" > /dev/null
+await '"state":"dialing","registered":true,"peer":"1003"'
+check "a call that is not answered shows as dialing" "$?"
+grep -q "ringing, no answer" "$tmp/server.log"; check "the PBX is ringing and has not answered" "$?"
+post "hangup" > /dev/null
+await '"state":"idle"'; check "a hangup ends the ringing call" "$?"
+grep -q "INVITE answered 487 after CANCEL" "$tmp/server.log"
+check "the INVITE was terminated with 487 after the CANCEL" "$?"
+rm -f "$tmp/no-answer"
+post "call 1002" > /dev/null
+await '"state":"active","registered":true,"peer":"1002"'
+check "the next call still connects after a cancel" "$?"
+post "hangup" > /dev/null
+await '"state":"idle"'; check "and ends cleanly" "$?"
 
 echo "== blind transfer from the panel =="
 post "call 1002" > /dev/null

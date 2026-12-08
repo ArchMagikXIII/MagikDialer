@@ -18,6 +18,15 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `calling <number>` and the Quickshell button already turned into `end call`,
   so no frontend changed; the panel suite now checks the line arrives, with
   the peer, before the call connects.
+- A call that is still ringing can now be called off. While the INVITE is out
+  the dialer is parked in its transaction, so the hang-up sat in the command
+  queue until the call resolved: on a number nobody answers that is 45 s, and
+  the only way out was to wait. The input thread now raises a flag the INVITE
+  transaction polls, which sends `CANCEL` and leaves the call, so `end call`
+  in either panel cancels at once. A re-INVITE is never cancelled this way,
+  because those are sent while the call is up. The panel suite rings a call
+  the fake PBX deliberately leaves unanswered, cancels it, and checks the
+  `487` that ends the transaction.
 
 ## [0.2.2] - 2026-12-08
 

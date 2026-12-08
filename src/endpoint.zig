@@ -1256,6 +1256,11 @@ pub const Endpoint = struct {
     /// re-INVITE that arrives meanwhile is glare (RFC 3261 14.1) and is
     /// answered 491 instead of crossing the two offers.
     reinvite_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set from the input thread while a call is still being placed. The INVITE
+    /// transaction waits for the far end inside the caller's thread, so a
+    /// hang-up has to reach it through this flag rather than the command loop
+    /// that is blocked behind it.
+    cancel_dialing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     next_keepalive_at: u64 = 0,
 
     state: State = .idle,
@@ -1806,6 +1811,9 @@ pub const Endpoint = struct {
         errdefer self.allocator.free(local_tag);
 
         self.state = .dialing;
+        // A hang-up queued before this call belongs to whatever was happening
+        // then; only one that arrives while this INVITE is out cancels it.
+        self.cancel_dialing.store(false, .release);
         var auth: ?[]u8 = null;
         defer if (auth) |a| self.allocator.free(a);
 
@@ -1822,7 +1830,9 @@ pub const Endpoint = struct {
             self.last_invite_raw = try self.allocator.dupe(u8, raw);
 
             var resp = self.transact(raw, .invite, cseq, @as(u64, self.cfg.dial.ring_timeout_secs) * 1000) catch |e| {
-                if (e == error.Timeout) self.sendCancel();
+                // A timeout and a user's cancel both leave a CANCEL owed; the
+                // transaction sends it for the cancel, but only once.
+                if (e == error.Timeout) self.sendCancel("call cancelled (no answer)");
                 self.state = .idle;
                 return e;
             };
@@ -2554,7 +2564,7 @@ pub const Endpoint = struct {
         resp.deinit();
     }
 
-    fn sendCancel(self: *Endpoint) void {
+    fn sendCancel(self: *Endpoint, reason: []const u8) void {
         const invite_raw = self.last_invite_raw orelse return;
         var req = sip.parse(self.allocator, invite_raw) catch return;
         defer req.deinit();
@@ -2577,7 +2587,13 @@ pub const Endpoint = struct {
         const raw = b.finish() catch return;
         defer self.allocator.free(raw);
         self.sendRaw(raw) catch {};
-        util.info("call cancelled (no answer)", .{});
+        util.info("{s}", .{reason});
+    }
+
+    /// Ask a call that is still being placed to give up. Safe to call from
+    /// another thread: it only raises a flag the INVITE transaction polls.
+    pub fn requestCancel(self: *Endpoint) void {
+        self.cancel_dialing.store(true, .release);
     }
 
     // --- events -------------------------------------------------------------
@@ -2958,6 +2974,14 @@ pub const Endpoint = struct {
         var attempts: u8 = 1;
 
         while (util.monoMs() < deadline) {
+            // Only the INVITE that places a call is cancelable. A re-INVITE is
+            // sent while a call is up, when state is `.active`, so a hang-up
+            // for the call itself cannot reach in and cancel a session
+            // refresh or a hold.
+            if (method == .invite and self.state == .dialing and self.cancel_dialing.swap(false, .acq_rel)) {
+                self.sendCancel("call cancelled");
+                return error.Cancelled;
+            }
             if (self.waitResponse(method, cseq, 200)) |resp_in| {
                 var resp = resp_in;
                 if (resp.status < 200) {

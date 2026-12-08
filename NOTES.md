@@ -358,10 +358,33 @@ things to look at:
   active one (74/74), `tests/gui_smoke.sh` still passes 11/11 against the new
   build, and a live call to `*97` on this PBX now logs
   `"state":"dialing",...,"peer":"*97"` and then `"state":"active"`.
-- `~/.local/bin/voipdialer` is the released 0.2.2 and does **not** have this
-  yet: it is a post-0.2.2 fix sitting in `[Unreleased]`, so a panel started from
-  the installed binary still shows the old behaviour until the next release or
-  a reinstall from `zig-out/`.
+- The panel was then watched for real: a call placed from the Quickshell
+  panel shows `calling <number>...` in the footer and the Call button turns red
+  `end call`, so the feedback is there on screen and not just in the stream.
+- Cancelling grew out of the same finding. The hang-up was queued behind the
+  blocked loop, so pressing `end call` during a ring did nothing until the
+  call resolved - 45 s on a number nobody answers. `LineReader` now has an
+  optional per-line hook that runs on the input thread, and `ipc` points it at
+  `Endpoint.requestCancel()`, which only raises an atomic flag; the INVITE
+  transaction polls it, sends `CANCEL` and returns `error.Cancelled`. The
+  check is gated on `state == .dialing`, because a hold or a session refresh is
+  also an INVITE and must never be cancelled from there, and `placeCall()`
+  clears the flag on entry so an old hang-up cannot kill the next call.
+- The fake UDP server rings without answering while a control file named by
+  `NO_ANSWER_FLAG` exists (a file, not an env var, so one server can be
+  toggled mid-run), keeps the transaction open in its single-threaded loop, and
+  answers `487` to the stored INVITE when the `CANCEL` arrives. The panel
+  suite rings a call, cancels it, checks the state is back to idle and the
+  `487` was sent, then places and ends an ordinary call to prove nothing was
+  left stuck: 80/80.
+- Mistake worth not repeating: a second `qs -p gui/shell.qml` exits when a
+  panel is already running, so clicks and keystrokes aimed at it landed in the
+  user's live panel instead. Close any running panel before driving the GUI by
+  hand, and check with `ps -eo pid,args | grep 'qs -p'` that the one being
+  clicked is the one just started.
+- `~/.local/bin/voipdialer` is the released 0.2.2 with the dialing fix
+  installed from `zig-out/`; the cancel fix needs a rebuild and reinstall
+  before the installed panel has it.
 
 ### The release
 

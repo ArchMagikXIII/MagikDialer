@@ -1341,6 +1341,7 @@ fn cmdRedial(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
 fn errorText(e: anyerror) []const u8 {
     return switch (e) {
         error.Timeout => "no answer",
+        error.Cancelled => "call cancelled",
         error.CallRejected => "call rejected by the far end",
         error.CallFailed => "call failed",
         error.AuthFailed => "authentication failed",
@@ -2266,6 +2267,17 @@ fn forwardToPanel(sig: i32) callconv(.c) void {
 /// Machine-readable control loop for the Quickshell frontend: one JSON object
 /// per line on stdout, one command per line on stdin. Human-readable logging
 /// still goes to stderr through `util`.
+/// Runs on the input thread. The command loop is parked inside `placeCall()`
+/// while an INVITE is out, so this is the only place a hang-up can reach the
+/// endpoint in time to CANCEL a call that is still ringing.
+fn ipcInputHook(ctx: ?*anyopaque, line: []const u8) void {
+    const ep: *Endpoint = @ptrCast(@alignCast(ctx orelse return));
+    var words = std.mem.tokenizeAny(u8, line, " \t");
+    const cmd = words.next() orelse return;
+    if (std.mem.eql(u8, cmd, "hangup") or std.mem.eql(u8, cmd, "cancel") or
+        std.mem.eql(u8, cmd, "end")) ep.requestCancel();
+}
+
 fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
     // Strings applied from the panel's Setup tab live here, so `cfg` never owns
     // memory it would have to free one field at a time.
@@ -2280,6 +2292,10 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
 
     const reader = try LineReader.start(allocator);
     defer reader.stop();
+    // Saving settings rebuilds the endpoint, so this pointer is refreshed at
+    // the top of every pass rather than captured once here.
+    reader.hook = ipcInputHook;
+    reader.hook_ctx = ep;
 
     const out = std.io.getStdOut().writer();
     try ipcEvent2(out, "ready", "account", cfg.localNumber(), "domain", cfg.sipDomain());
@@ -2298,6 +2314,7 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
     var job: ?*Job = null;
 
     while (true) {
+        reader.hook_ctx = ep;
         ep.pump();
 
         // Queued messages finish inside pump(); tell the panel each verdict.
@@ -2420,7 +2437,9 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
             try out.print("{s}\n", .{dialing});
             force_state = true;
             ep.placeCall(number, false) catch |e| {
-                try ipcEventField(out, "error", "message", errorText(e));
+                // A hang-up while the call was still going out is not a
+                // failure to report: the panel asked for it.
+                if (e != error.Cancelled) try ipcEventField(out, "error", "message", errorText(e));
                 continue;
             };
         } else if (std.mem.eql(u8, cmd, "answer")) {
@@ -3424,6 +3443,12 @@ pub const LineReader = struct {
     lines: std.ArrayList([]u8),
     closed: bool = false,
     thread: ?std.Thread = null,
+    /// Called on the reader thread for each line, before it is queued. The
+    /// command loop is parked inside a blocking SIP transaction while a call
+    /// is going out, so a hang-up only reaches the endpoint from here. Must be
+    /// quick and must not block on the reader's own mutex.
+    hook: ?*const fn (ctx: ?*anyopaque, line: []const u8) void = null,
+    hook_ctx: ?*anyopaque = null,
 
     pub fn start(allocator: std.mem.Allocator) !*LineReader {
         const self = try allocator.create(LineReader);
@@ -3440,6 +3465,7 @@ pub const LineReader = struct {
             if (line == null) break;
             const trimmed = std.mem.trim(u8, line.?, " \t\r");
             const copy = self.allocator.dupe(u8, trimmed) catch break;
+            if (self.hook) |hook| hook(self.hook_ctx, copy);
             self.mutex.lock();
             self.lines.append(copy) catch {
                 self.mutex.unlock();
