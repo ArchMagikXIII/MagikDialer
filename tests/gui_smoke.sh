@@ -22,12 +22,17 @@ qml="$here/gui/shell.qml"
 tmp="/tmp/voipdialer-gui-smoke"
 
 # The panel starts at 24,24 (its saved position lives elsewhere, so the test
-# pins the state directory) and is 380x600; the header × and the "+ new
-# message" row are at fixed offsets inside it.
+# pins the state directory) and is 380x600; the header x, the tab row and the
+# "+ new message" row are at fixed offsets inside it: 18 px padding, an 18 px
+# header, then 10 px spacing around the 28 px tabs; the messages pane puts its
+# 34 px search field at the top edge, a 6 px gap, then the 34 px compose row.
 PX=24
 PY=24
 PW=380
 PH=600
+TAB_Y=60      # middle of the tab row
+COMPOSE_Y=141 # middle of the "+ new message" button
+ROW_Y=128     # inside the button, below its rounded top edge
 
 pass=0
 fail=0
@@ -107,7 +112,7 @@ shot() {
 # compose button's opaque fill, left of the centred label that moves by a pixel
 # when the layout flips: blank while collapsed, placeholder text when open.
 row() {
-    grim -g "$((PX + 40)),$((PY + 84)) 110x18" "$1" 2>/dev/null
+    grim -g "$((PX + 40)),$((PY + ROW_Y)) 110x18" "$1" 2>/dev/null
 }
 
 # Run CONDITION every 100 ms until it succeeds, at most TRIES times.
@@ -177,11 +182,11 @@ start_panel() {
 open_compose() {
     local i
     for ((i = 0; i < 4; i++)); do
-        at $((PX + 190)) $((PY + 95))
+        at $((PX + 190)) $((PY + COMPOSE_Y))
         ydotool click 0xC0 >/dev/null 2>&1
         wait_until 20 row_differs "$tmp/row-base.png" && return 0
 
-        at $((PX + 190)) $((PY + 48))
+        at $((PX + 190)) $((PY + TAB_Y))
         ydotool click 0xC0 >/dev/null 2>&1
         sleep 0.3
         row "$tmp/row-base.png"
@@ -243,7 +248,7 @@ log_has 'Configuration Loaded' "$tmp/panel-a.log"
 check "QML config loads" $?
 
 # The panel opens on the Dial tab; the compose row belongs to Msgs.
-at $((PX + 190)) $((PY + 48))
+at $((PX + 190)) $((PY + TAB_Y))
 ydotool click 0xC0 >/dev/null 2>&1
 sleep 0.4
 row "$tmp/row-base.png"
