@@ -6,6 +6,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-08
+
+A patch so a real PBX phone book loads instead of failing outright.
+
 ### Fixed
 
 - A large PBX phone book now syncs and loads in linear time. `contacts sync`
