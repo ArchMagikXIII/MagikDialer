@@ -93,6 +93,34 @@ again says the far end never gave way. `reinviteTry()` reports the timeout so
 the caller does not also print the error name, and `toggleHold()` no longer
 adds its own "rejected: CallRejected" line on top.
 
+### Checking hold on a real PBX
+
+Everything above is exercised against the fake servers, which answer the way
+the RFC says they may. A PBX is worth a pass by hand, and these are the
+things to look at:
+
+- `hold` then `status`: the far end's `200 OK` should carry SDP, and the call
+  shows `held: yes`. A `488` here means the PBX refused the
+  `a=sendonly` offer, which is the PBX's policy, not a parse failure.
+- The far end answers with `a=recvonly` (normal) or `a=inactive` (PBX-side
+  hold): both are accepted. This side stops sending as soon as `hold`
+  succeeds either way; it does not follow the answer's direction.
+- `resume`: the re-offer is `a=sendrecv` and the audio path has to come back
+  on both channels. A PBX that keeps its own hold instead answers `200` with
+  `a=sendonly`, and this build still marks the call resumed.
+- While held, incoming RTP is counted (`media: in ...`) but played and
+  recorded as silence, so a PBX that holds by playing music-on-hold is not
+  heard and the MOH does not land in the recording. Conversely, the peer we
+  put on hold hears silence from us, not MOH: the music has to come from the
+  PBX, which only happens when the PBX, not this dialer, is doing the
+  holding.
+- A `491` to `hold` retries after 2.1-4 s with a new CSeq; if it keeps
+  coming back, the far end never released its own re-INVITE and the call is
+  left as it was.
+- With a session timer running, the refresh is an in-dialog re-INVITE that
+  repeats the current direction (`sendonly` while held), so a long hold is
+  not dropped by a timer in either direction.
+
 ### Verification (2026-12-07)
 
 - `zig build`, `zig fmt --check src/` clean.

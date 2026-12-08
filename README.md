@@ -780,7 +780,10 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   conferencing. Hold/resume and the session-timer refresh are sent as our own
   re-INVITE, and a re-INVITE *from the far end* is applied to whichever call
   it addresses, active or parked; only an offer that drops the codec the call
-  settled on gets `488 Not Acceptable`. Session timers are always driven from
+  settled on gets `488 Not Acceptable`. Hold is expressed only as
+  `a=sendonly`/`a=sendrecv`, so music-on-hold from a PBX is not heard or
+  recorded while the far end holds this side, and the peer we hold hears
+  silence rather than music. Session timers are always driven from
   our side (we claim the refresher in both directions), and a transfer's
   progress is not followed: `Refer-Sub: false` means the final response to
   the `REFER` is the whole verdict, with no `NOTIFY` sipfrag reports.
