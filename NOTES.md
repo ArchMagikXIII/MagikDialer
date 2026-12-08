@@ -285,8 +285,8 @@ things to look at:
 - A six-second call to voicemail (`*97`) connected and recorded: the peer's
   audio is on the recording's right channel (rms 2998, peak 27004 over 5.7 s),
   so signalling and the inbound media path work through this network. The left
-  channel is silent because this box has no capture source, so the outbound
-  half of the media path is still unproven on a real PBX.
+  channel was silent in that run; it turned out the capture source was muted
+  rather than missing, which is corrected below.
 - Nothing about the account is in the repository: `dialer.toml` is ignored,
   and only the file on this machine carries the password.
 - Suites after the contacts change: `zig fmt --check src/` clean, unit 140/140
@@ -315,6 +315,25 @@ things to look at:
   recording's right channel found no tone at all, and the same scan reads a
   synthetic DTMF tone correctly, so the absence is real rather than a broken
   detector. Don't use `*43` to check DTMF.
+
+### Both directions of a real call
+
+- The earlier conclusion "this box has no capture source" was wrong. PipeWire
+  lists `alsa_input.pci-0000_05_00.6.analog-stereo` and it is the default
+  source, but it was muted: `pactl get-source-mute` said `Mute: yes` and
+  `parec` recorded 4 s of pure zeros. Unmuting it and setting the source
+  volume to 40 % gives rms 4197 with no clipped samples; at the full 100 % it
+  clipped (rms 18582, peak 32768).
+- A call to the maintainer's mobile (`352-205-2062`) was placed before and
+  after that change. Before it, the call connected and their audio arrived
+  (right channel rms 1369) while ours was silent. After it, both directions
+  carry audio: left rms 4826, right rms 1533 over 10.7 s of a connected call,
+  and the far end hung up first, which arrived as a `remote_hangup` event and
+  took the state back to `idle`. So outbound media, inbound media and a
+  far-end BYE all work through this PBX, not just through the fake servers.
+- The transmit side still peaks at full scale in that recording, so the source
+  level is worth lowering further (or the client's own capture gain checked)
+  before relying on a call sounding clean at the far end.
 
 ### The release
 

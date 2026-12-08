@@ -110,8 +110,10 @@ need only `zig fmt --check` plus the suite that asserts what you touched
 
 Kept here because they are the difference between "tests pass" and "works":
 
-- Registration, inbound media, hold/resume, recording and voicemail (`*97`)
-  all work. Hold and resume are accepted by the PBX as our own re-INVITEs.
+- Registration, media in both directions, hold/resume, recording, voicemail
+  (`*97`) and a far-end BYE all work. Hold and resume are accepted by the PBX
+  as our own re-INVITEs, and a call answered on a mobile reaches the recording
+  on the right channel with our audio on the left.
 - The phone book is one 5.3 MB JSON document of 41010 entries served over
   plain **HTTP** on port 8089 of a different host; `https` does not connect
   there. `contacts sync` allows 32 MiB responses for exactly this directory.
@@ -119,8 +121,10 @@ Kept here because they are the difference between "tests pass" and "works":
   the PBX's answer, three packets per digit. Nothing logs it and RTP has no
   response, so whether the PBX *acts* on it is unproven. `strace -f -e
   trace=sendto -xx` on the dialer's own process is how it was observed.
-- Outbound (microphone) media is unproven on this box: it has no capture
-  source, so recordings show a silent left channel and a real right channel.
+- This box's microphone was muted, which is why recordings had a silent left
+  channel for a while. The source is `alsa_input.pci-0000_05_00.6.analog-stereo`
+  and needs `pactl set-source-mute … 0`; at 40 % volume it does not clip, at
+  100 % it does. Check that before concluding the client sends no audio.
 - The Asterisk echo test (`*43`) returns audio but not DTMF; do not use it to
   check tones.
 
