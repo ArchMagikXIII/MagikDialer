@@ -1,6 +1,6 @@
 pkgbase = voipdialer-bin
 	pkgdesc = SIP softphone in Zig: calls, texts, recording and AI call summaries
-	pkgver = 0.2.0
+	pkgver = 0.2.1
 	pkgrel = 1
 	url = https://github.com/ArchMagikXIII/MagikDialer
 	arch = x86_64
@@ -12,9 +12,9 @@ pkgbase = voipdialer-bin
 	optdepends = quickshell: the Wayland panel (voipdialer gui)
 	provides = voipdialer
 	conflicts = voipdialer
-	source_x86_64 = voipdialer-0.2.0-x86_64-linux-gnu.tar.gz::https://github.com/ArchMagikXIII/MagikDialer/releases/download/v0.2.0/voipdialer-0.2.0-x86_64-linux-gnu.tar.gz
-	sha256sums_x86_64 = f6da6b8cec3984fdd5da80af0ade0c385bb59b884dac1dde6159551d75ac6926
-	source_aarch64 = voipdialer-0.2.0-aarch64-linux-gnu.tar.gz::https://github.com/ArchMagikXIII/MagikDialer/releases/download/v0.2.0/voipdialer-0.2.0-aarch64-linux-gnu.tar.gz
-	sha256sums_aarch64 = f66dbd1f8a367ba835c94735a87af80540ad034e1fa060cb7c082adeb83c83ab
+	source_x86_64 = voipdialer-0.2.1-x86_64-linux-gnu.tar.gz::https://github.com/ArchMagikXIII/MagikDialer/releases/download/v0.2.1/voipdialer-0.2.1-x86_64-linux-gnu.tar.gz
+	sha256sums_x86_64 = 49ba2bd79421361b7bdaacf412e5e521b0e48f3122bdaca1337bd744864dc5cd
+	source_aarch64 = voipdialer-0.2.1-aarch64-linux-gnu.tar.gz::https://github.com/ArchMagikXIII/MagikDialer/releases/download/v0.2.1/voipdialer-0.2.1-aarch64-linux-gnu.tar.gz
+	sha256sums_aarch64 = aeb6bdec122709090d4d0994e60519dd5456918a17950896912abfd294e90951
 
 pkgname = voipdialer-bin

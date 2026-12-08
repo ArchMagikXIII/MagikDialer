@@ -25,8 +25,8 @@ optdepends=(
 )
 source_x86_64=("voipdialer-$pkgver-x86_64-linux-gnu.tar.gz::$url/releases/download/v$pkgver/voipdialer-$pkgver-x86_64-linux-gnu.tar.gz")
 source_aarch64=("voipdialer-$pkgver-aarch64-linux-gnu.tar.gz::$url/releases/download/v$pkgver/voipdialer-$pkgver-aarch64-linux-gnu.tar.gz")
-sha256sums_x86_64=('f6da6b8cec3984fdd5da80af0ade0c385bb59b884dac1dde6159551d75ac6926')
-sha256sums_aarch64=('f66dbd1f8a367ba835c94735a87af80540ad034e1fa060cb7c082adeb83c83ab')
+sha256sums_x86_64=('49ba2bd79421361b7bdaacf412e5e521b0e48f3122bdaca1337bd744864dc5cd')
+sha256sums_aarch64=('aeb6bdec122709090d4d0994e60519dd5456918a17950896912abfd294e90951')
 
 package() {
     case "$CARCH" in
