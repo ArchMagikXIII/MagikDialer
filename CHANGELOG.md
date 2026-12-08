@@ -6,6 +6,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+Everything below landed since `0.1.1`: local transcription with no API key,
+stereo recordings that say who spoke, searchable messages and call history, a
+redial key, and a call that survives a dropped signalling connection.
+
 ### Added
 
 - `ai.transcribe_cmd` for local, offline transcription: the command is run with
@@ -124,6 +130,17 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transcript, and older mono recordings are still transcribed in one piece.
   The single mono mix is gone, so `audio.record` files played back are the same
   call heard with the two sides on separate channels.
+- The `inbox` conversation list and the panel's `threads` command build their
+  rows in one pass over the message store (and copy one body per thread)
+  instead of rescanning the whole list once per conversation. On a
+  200-conversation, 200-message store `voipdialer inbox` went from about 1.42 s
+  to 0.78 s (Debug build, five runs each); the JSON shape is unchanged.
+- `inbox` rows and the thread header show the cached contact's name next to the
+  number (`Ada Lovelace <1001>`); the lookup compares digits only, so numbers
+  stored as `+1 (555) 010-0199` match `+15550100199`.
+- The shared-allocator fix no longer rests on the stress suite alone: a unit
+  test holds the heap's lock and checks that an allocation from another thread
+  waits for it, which a heap wired to the bare arena fails every time.
 
 ### Fixed
 
@@ -184,20 +201,6 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   another instance already held, so the panel appeared with a dialer that had
   died of `AddressInUse`. It now names the busy port and exits 1 before
   spawning anything, the same way `voipdialer panel` does.
-
-### Changed
-
-- The `inbox` conversation list and the panel's `threads` command build their
-  rows in one pass over the message store (and copy one body per thread)
-  instead of rescanning the whole list once per conversation. On a
-  200-conversation, 200-message store `voipdialer inbox` went from about 1.42 s
-  to 0.78 s (Debug build, five runs each); the JSON shape is unchanged.
-- `inbox` rows and the thread header show the cached contact's name next to the
-  number (`Ada Lovelace <1001>`); the lookup compares digits only, so numbers
-  stored as `+1 (555) 010-0199` match `+15550100199`.
-- The shared-allocator fix no longer rests on the stress suite alone: a unit
-  test holds the heap's lock and checks that an allocation from another thread
-  waits for it, which a heap wired to the bare arena fails every time.
 
 ## [0.1.1] - 2026-12-06
 
