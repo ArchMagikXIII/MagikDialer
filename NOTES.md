@@ -424,6 +424,17 @@ things to look at:
 
 ### The release
 
+- `v0.2.4` is tagged on `428042d` (the pin commit is `0b79ca9`); the release
+  workflow and CI are green, and the published `x86_64` tarball passes
+  `sha256sum -c` and reports `voipdialer 0.2.4`. Both sums are pinned
+  (`d77a5b4a...f013` `x86_64`, `0a7ffc5c...05aa` `aarch64`), `.SRCINFO` was
+  regenerated and `makepkg -f` built `voipdialer-bin 0.2.4-1`.
+- `~/.local/bin/voipdialer` is the released `0.2.4` binary and the matching
+  `gui/shell.qml` and `panel.html` are in `~/.local/share/voipdialer/gui/`, so
+  the 202 wording is live on this machine. Nothing is left on `main` that is
+  not in the tag this time.
+- The `v0.2.4` release body is still the workflow's generated compare link
+  (no `gh`, no token). Paste-ready text is in `release-notes-0.2.4.md`.
 - `v0.2.3` is tagged on `6a69445` (the pin commit is `f0836a8`); the release
   workflow (`48146277709`) and CI on that commit (`48146273083`) are green.
   `SHA256SUMS` was fetched from the release and both sums pinned:
