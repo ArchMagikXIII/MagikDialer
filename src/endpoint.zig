@@ -145,7 +145,13 @@ const OutgoingMessage = struct {
 
 /// How a queued message ended, drained by the control channel.
 pub const OutboxReport = union(enum) {
-    sent: struct { peer: []u8, body: []u8 },
+    sent: struct {
+        peer: []u8,
+        body: []u8,
+        /// False when the server answered `202 Accepted` - it took the text but
+        /// did not say it reached anyone (RFC 3261 21.3).
+        delivered: bool,
+    },
     failed: struct { peer: []u8, body: []u8, message: []u8 },
 
     pub fn deinit(self: *OutboxReport, allocator: std.mem.Allocator) void {
@@ -1670,7 +1676,7 @@ pub const Endpoint = struct {
         return self.outbox_reports.orderedRemove(0);
     }
 
-    fn finishOutbox(self: *Endpoint, failure: ?[]const u8) void {
+    fn finishOutbox(self: *Endpoint, failure: ?[]const u8, delivered: bool) void {
         if (self.outbox.items.len == 0) return;
         var m = self.outbox.orderedRemove(0);
         defer m.deinit(self.allocator);
@@ -1700,7 +1706,7 @@ pub const Endpoint = struct {
             self.allocator.free(peer);
             return;
         };
-        self.outbox_reports.append(.{ .sent = .{ .peer = peer, .body = text } }) catch {
+        self.outbox_reports.append(.{ .sent = .{ .peer = peer, .body = text, .delivered = delivered } }) catch {
             self.allocator.free(peer);
             self.allocator.free(text);
         };
@@ -1717,7 +1723,7 @@ pub const Endpoint = struct {
             m.cseq = if (m.cseq == 0) (util.randomU32() % 100000 + 1) else m.cseq +% 1;
             if (m.challenge) |chal_text| {
                 const chal = sip.parseChallenge(chal_text, m.proxy_challenge) orelse {
-                    self.finishOutbox("incomplete authentication challenge");
+                    self.finishOutbox("incomplete authentication challenge", false);
                     return;
                 };
                 if (m.auth) |a| {
@@ -1732,17 +1738,17 @@ pub const Endpoint = struct {
                     m.target,
                     m.cseq,
                 ) catch {
-                    self.finishOutbox("authentication failed");
+                    self.finishOutbox("authentication failed", false);
                     return;
                 };
             }
             const raw = self.buildMessage(m.target, m.body, m.cseq, m.auth) catch {
-                self.finishOutbox("cannot build the message");
+                self.finishOutbox("cannot build the message", false);
                 return;
             };
             self.sendRaw(raw) catch {
                 self.allocator.free(raw);
-                self.finishOutbox("send failed");
+                self.finishOutbox("send failed", false);
                 return;
             };
             self.allocator.free(m.raw);
@@ -1760,13 +1766,13 @@ pub const Endpoint = struct {
 
             if (resp.status == 200 or resp.status == 202 or resp.status == 204) {
                 logMessageVerdict(resp.status, m.peer);
-                self.finishOutbox(null);
+                self.finishOutbox(null, resp.status != 202);
                 return;
             }
             if ((resp.status == 401 or resp.status == 407) and m.auth_tries < 2) {
                 const proxy = resp.status == 407;
                 const value = resp.get(sip.challengeHeaderName(proxy)) orelse {
-                    self.finishOutbox("authentication failed");
+                    self.finishOutbox("authentication failed", false);
                     return;
                 };
                 if (m.challenge) |old| self.allocator.free(old);
@@ -1781,7 +1787,7 @@ pub const Endpoint = struct {
             var buf: [96]u8 = undefined;
             const reason = std.fmt.bufPrint(&buf, "rejected: {d} {s}", .{ resp.status, resp.reason }) catch "rejected";
             util.err("message rejected: {d} {s}", .{ resp.status, resp.reason });
-            self.finishOutbox(reason);
+            self.finishOutbox(reason, false);
             return;
         }
 
@@ -1791,7 +1797,7 @@ pub const Endpoint = struct {
             m.resend_ms = now + @as(u64, 500) * m.attempts;
             return;
         }
-        if (now - m.started_ms > 8000) self.finishOutbox("no response from the server");
+        if (now - m.started_ms > 8000) self.finishOutbox("no response from the server", false);
     }
 
     // --- calls --------------------------------------------------------------

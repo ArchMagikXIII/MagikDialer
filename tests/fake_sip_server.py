@@ -51,6 +51,10 @@ REFRESH_491 = int(os.environ.get("REFRESH_491", "0"))
 # withdraw. It is a file rather than an env var because the panel suite turns
 # it on and off inside one run of one server.
 NO_ANSWER_FLAG = os.environ.get("NO_ANSWER_FLAG")
+# Take a MESSAGE with 202 and say nothing about delivery while this file
+# exists. A PBX that cannot route a text answers exactly that, so the caller
+# has no way to tell a delivered text from a dropped one.
+ACCEPT_ONLY_FLAG = os.environ.get("ACCEPT_ONLY_FLAG")
 # The INVITE left ringing, waiting for the CANCEL that ends it.
 pending_invite = {"req": None, "addr": None}
 client_rtp = {"count": 0}
@@ -730,6 +734,10 @@ def handle_bye(req, addr):
 
 
 def handle_message(req, addr):
+    if ACCEPT_ONLY_FLAG and os.path.exists(ACCEPT_ONLY_FLAG):
+        send(SOCK, build_response(req, 202, "Accepted"), addr)
+        log("MESSAGE accepted but not delivered:", req.body.decode("utf-8", "replace"))
+        return
     send(SOCK, build_response(req, 200, "OK"), addr)
     log("MESSAGE received:", req.body.decode("utf-8", "replace"))
 

@@ -2324,7 +2324,13 @@ fn cmdIpc(allocator: std.mem.Allocator, cfg: *Config, store: *Store) !u8 {
             switch (report) {
                 .sent => |s| {
                     saveMessage(store, "out", s.peer, s.body, true);
-                    try ipcEvent2(out, "message_sent", "peer", s.peer, "text", s.body);
+                    // A 202 is not a delivery receipt, so the panel is told
+                    // which verdict the server gave instead of assuming one.
+                    try out.writeAll("{\"type\":\"event\",\"event\":\"message_sent\",\"peer\":");
+                    try writeJsonString(out, s.peer);
+                    try out.writeAll(",\"text\":");
+                    try writeJsonString(out, s.body);
+                    try out.writeAll(if (s.delivered) ",\"delivered\":true}\n" else ",\"delivered\":false}\n");
                     try ipcThreads(allocator, store, out, "");
                 },
                 .failed => |f| {

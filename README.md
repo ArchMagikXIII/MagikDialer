@@ -301,6 +301,9 @@ the Calls tab gets for one of those ids
 message,
 `sync`/`summary` progress, and `event` lines for incoming calls, messages,
 delivery (`message_sent`, `message_failed`), registration and errors.
+`message_sent` carries `delivered`, which is `false` when the server only
+answered `202 Accepted`: the text left this dialer, but the server did not say
+it reached anyone.
 
 `ready` is written as soon as the channel opens, ahead of the first
 registration attempt: a server that accepts the connection and never answers
@@ -622,7 +625,7 @@ confirm the signalling and RTP path.
 zig build test                 # 140 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 135 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 124 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect, including a mid-call drop (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 80 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/panel_test.sh       # 83 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows

@@ -14,6 +14,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   logged "message delivered to <peer>" for that, so a sent-but-never-received
   text looked like a success. A `202` now reads "accepted by the server (202,
   not a delivery receipt)" and only `200 OK` still says delivered.
+- The panel says which of the two it got. `message_sent` now carries
+  `delivered`, and both frontends read it: a `200` still shows `sent to
+  <peer>`, while a `202` shows `accepted for <peer> - the server did not
+  confirm delivery`. The panel suite answers a text with `202` from a new fake
+  server flag and checks the difference reaches the page's event stream.
 
 ## [0.2.3] - 2026-12-08
 

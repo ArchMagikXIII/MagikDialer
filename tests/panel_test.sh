@@ -65,7 +65,8 @@ dir = "/tmp/voipdialer-panel/data"
 EOF
 
 echo "== starting fake SIP server =="
-NO_ANSWER_FLAG="$tmp/no-answer" python3 "$here/tests/fake_sip_server.py" 25090 > "$tmp/server.log" 2>&1 &
+NO_ANSWER_FLAG="$tmp/no-answer" ACCEPT_ONLY_FLAG="$tmp/accept-only" \
+    python3 "$here/tests/fake_sip_server.py" 25090 > "$tmp/server.log" 2>&1 &
 server_pid=$!
 panel_pid=""
 trap 'kill $server_pid ${panel_pid:-} 2>/dev/null' EXIT
@@ -246,6 +247,19 @@ echo "== text message =="
 post "sms 1002 hello from the panel" > /dev/null
 await '"event":"message_sent"' 32; check "the queued message is acknowledged" "$?"
 grep -q "MESSAGE received: hello from the panel" "$tmp/server.log"; check "the PBX received the message" "$?"
+poll | grep -q '"event":"message_sent".*"delivered":true'
+check "a 200 is reported as delivered" "$?"
+
+# A PBX answers 202 for a text it takes and cannot route (Asterisk does this
+# with no SMS gateway or message context). The panel must not call that sent
+# and delivered: the whole point is that the two verdicts look different.
+: > "$tmp/accept-only"
+post "sms 1003 text nobody can route" > /dev/null
+await '"event":"message_sent".*"delivered":false' 32
+check "a 202 is reported as accepted, not delivered" "$?"
+grep -q "MESSAGE accepted but not delivered: text nobody can route" "$tmp/server.log"
+check "the PBX took the text without delivering it" "$?"
+rm -f "$tmp/accept-only"
 
 echo "== finding a conversation by what was written =="
 # The inbox filter runs in the dialer for the same reason as the calls one: the
