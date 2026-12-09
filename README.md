@@ -795,7 +795,12 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   took it, and a PBX that cannot route the text - one with no SMS gateway for
   a PSTN number, or no message context for an extension - answers `202` and
   drops it. The dialer says so in its log rather than claiming delivery, but
-  it cannot make a server deliver.
+  it cannot make a server deliver. On FreePBX/Asterisk the extension's
+  **Message Context** (Advanced tab) decides where a text goes, and it falls
+  back to the call context, whose dialplan only handles calls: set it to a
+  context that calls `MessageSend`, or the text is accepted and discarded.
+  Texting a PSTN number needs a provider that carries SIP `MESSAGE`, with the
+  outbound side routed to that trunk.
 - No DNS SRV/NAPTR (A/AAAA only).
 - A TCP/TLS reconnect re-registers and re-anchors an active call with a
   re-INVITE, and RTP keeps flowing because the media socket is separate. If

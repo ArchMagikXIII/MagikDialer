@@ -404,6 +404,18 @@ things to look at:
   for a plain SIP `MESSAGE`. Extension-to-extension texts need a message
   context (Asterisk 20+ `message_context` on the endpoint, or a dialplan route
   that calls `MessageSend`); without one the text is accepted and discarded.
+- What the PBX needs, from Asterisk's own `res/res_pjsip_messaging.c`:
+  `context = S_OR(endpt->message_context, endpt->context)`. With no message
+  context the text is pushed into the endpoint's *call* context, and FreePBX's
+  dialplan handles calls, not messages, so nothing routes it. The fix is the
+  extension's Advanced -> Message Context set to a custom dialplan context
+  that calls `MessageSend(<device>, ${MESSAGE(from)})`; PSTN numbers need a
+  trunk whose provider carries SIP `MESSAGE` (many expose REST APIs instead).
+  Both are server settings, so nothing in this repo can turn them on.
+- The live probe of that was cut short: this machine left the `10.0.0.0/24`
+  network mid-run (`wlan0` now `192.168.1.228`, `ping 10.0.0.145` 100% loss,
+  registration `Timeout`), so the 202 evidence here is from when it was
+  reachable.
 - Fixed on our side: `logMessageVerdict()` distinguishes the two, so a `202`
   reads "accepted by the server (202, not a delivery receipt)" and only a
   `200` says delivered. The panel still reports the text as sent, which is
