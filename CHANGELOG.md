@@ -6,6 +6,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-09
+
+A patch so a text that never arrived stops looking like one that did.
+
 ### Fixed
 
 - A text the server only accepted is no longer reported as delivered. `202
