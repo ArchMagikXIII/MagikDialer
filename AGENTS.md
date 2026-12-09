@@ -87,7 +87,7 @@ need only `zig fmt --check` plus the suite that asserts what you touched
 - **Version 0.2.2**, released 2026-12-08 (tag `v0.2.2` on `f90ff15`; checksum
   pin `1d58356`). The release carries four tarballs (x86_64/aarch64 Linux,
   x86_64 Windows, aarch64 macOS) plus `SHA256SUMS`.
-- Test counts on this tree: unit 140, integration 135, TCP 124, panel 83,
+- Test counts on this tree: unit 140, integration 135, TCP 124, panel 86,
   stress 3, `gui_smoke` 11 checks.
 - `packaging/PKGBUILD` is at `pkgver=0.2.2` with the published sums, and
   `.SRCINFO` is generated from it with `makepkg --printsrcinfo`. `makepkg -f`
@@ -139,7 +139,9 @@ user-facing version and must stay in sync with this.
 
 ## Cutting a release
 
-`release-notes-0.2.2.md` carries the checklist. In short: bump `version` in
+`release-notes/v0.2.4.md` carries the checklist. One file per tag lives in
+`release-notes/` (`v<version>.md`): the body of the file is the paste-ready
+GitHub release text, so write it before tagging. In short: bump `version` in
 `src/cli.zig` and `pkgver` in `packaging/PKGBUILD`; move `[Unreleased]` under a
 dated `CHANGELOG.md` heading; update the tarball names in `README.md` and the
 version assertion in `tests/integration_test.sh`; commit `Release <version>`,

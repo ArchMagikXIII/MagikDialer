@@ -625,7 +625,7 @@ confirm the signalling and RTP path.
 zig build test                 # 140 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 135 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 124 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect, including a mid-call drop (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 83 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/panel_test.sh       # 86 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
@@ -800,7 +800,10 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   back to the call context, whose dialplan only handles calls: set it to a
   context that calls `MessageSend`, or the text is accepted and discarded.
   Texting a PSTN number needs a provider that carries SIP `MESSAGE`, with the
-  outbound side routed to that trunk.
+  outbound side routed to that trunk. The log says which setting to change the
+  first time a run sees a `202`, and `voipdialer sms <your own extension>
+  test` is the quickest way to check a fix: on a server that delivers, that
+  text comes back as an incoming message.
 - No DNS SRV/NAPTR (A/AAAA only).
 - A TCP/TLS reconnect re-registers and re-anchors an active call with a
   re-INVITE, and RTP keeps flowing because the media socket is separate. If

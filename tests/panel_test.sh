@@ -259,6 +259,15 @@ await '"event":"message_sent".*"delivered":false' 32
 check "a 202 is reported as accepted, not delivered" "$?"
 grep -q "MESSAGE accepted but not delivered: text nobody can route" "$tmp/server.log"
 check "the PBX took the text without delivering it" "$?"
+# The cause is the server, so the setting to change is named once per run and
+# not under every send: two 202s must produce one line.
+grep -q "give the endpoint a message context" "$tmp/panel.log"
+check "the log names the setting that would deliver texts" "$?"
+post "sms 1003 another text nobody can route" > /dev/null
+await '"event":"message_sent".*"delivered":false' 32
+check "a second 202 is still reported as accepted" "$?"
+hint_lines=$(grep -c "give the endpoint a message context" "$tmp/panel.log")
+check "and the hint is not repeated for it" "$([ "$hint_lines" = 1 ] && echo 0 || echo 1)"
 rm -f "$tmp/accept-only"
 
 echo "== finding a conversation by what was written =="

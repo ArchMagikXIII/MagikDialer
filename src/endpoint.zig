@@ -1604,10 +1604,18 @@ pub const Endpoint = struct {
     fn logMessageVerdict(status: u16, peer: []const u8) void {
         if (status == 202) {
             util.info("message to {s} accepted by the server (202, not a delivery receipt)", .{peer});
+            if (!told_why_accepted) {
+                told_why_accepted = true;
+                util.info("a 202 means the server will not route this text: give the endpoint a message context (FreePBX: Advanced -> Message Context)", .{});
+            }
         } else {
             util.info("message delivered to {s}", .{peer});
         }
     }
+
+    /// Said once per run: it is about the server, not about this text, so
+    /// repeating it under every send would be noise.
+    var told_why_accepted: bool = false;
 
     pub fn sendMessage(self: *Endpoint, target_input: []const u8, body: []const u8) !void {
         const target = try self.resolveTarget(target_input);

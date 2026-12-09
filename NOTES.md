@@ -421,6 +421,14 @@ things to look at:
   `200` says delivered. The panel still reports the text as sent, which is
   true. Making a server deliver is a PBX configuration question, not a client
   bug, and `README.md`'s limitations now say so.
+- The verdict alone still left the reader to work out the setting, so the
+  first `202` of a run is followed by one line naming it ("give the endpoint a
+  message context"). It is a container-level flag rather than a per-peer one:
+  the cause is the server, and repeating it under every send is noise. The
+  self-check in `README.md` is the experiment above turned into a command -
+  text your own extension and see whether it returns as an incoming message.
+  It cannot tell "no message context" from "routes nowhere", but it does
+  separate a server that delivers from this one.
 
 ### The release
 
@@ -434,7 +442,8 @@ things to look at:
   the 202 wording is live on this machine. Nothing is left on `main` that is
   not in the tag this time.
 - The `v0.2.4` release body is still the workflow's generated compare link
-  (no `gh`, no token). Paste-ready text is in `release-notes-0.2.4.md`.
+  (no `gh`, no token). Paste-ready text is in `release-notes/v0.2.4.md`, one
+  file per tag now, so the body is written before the tag rather than after.
 - `v0.2.3` is tagged on `6a69445` (the pin commit is `f0836a8`); the release
   workflow (`48146277709`) and CI on that commit (`48146273083`) are green.
   `SHA256SUMS` was fetched from the release and both sums pinned:

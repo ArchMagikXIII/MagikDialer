@@ -6,6 +6,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The log names the setting to change the first time a run sees a text
+  accepted with `202`, so a PBX that will not route texts points at its
+  endpoint's message context instead of only saying the text was accepted.
+
 ## [0.2.4] - 2026-12-09
 
 A patch so a text that never arrived stops looking like one that did.
