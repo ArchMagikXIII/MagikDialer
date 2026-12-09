@@ -412,6 +412,18 @@ things to look at:
 
 ### The release
 
+- `v0.2.3` is tagged on `6a69445` (the pin commit is `f0836a8`); the release
+  workflow (`48146277709`) and CI on that commit (`48146273083`) are green.
+  `SHA256SUMS` was fetched from the release and both sums pinned:
+  `7a958e0c...4bd7` for `x86_64`, `0f96febc...fec5` for `aarch64`.
+  `.SRCINFO` was regenerated with `makepkg --printsrcinfo` and `makepkg -f`
+  built `voipdialer-bin 0.2.3-1` from the release tarball, so the sums match.
+- `~/.local/bin/voipdialer` reports `0.2.3`. It was installed from this
+  checkout's `zig-out/bin`, not the tarball, so it also carries the text-verdict
+  fix committed after the tag; the released tarball has the dialing and cancel
+  work but still prints "delivered" for a `202`.
+- The `v0.2.3` release body is still the workflow's generated compare link for
+  the same reason as below - no `gh` and no token here.
 - `v0.2.2` is tagged on `f90ff15` (the pin commit is `1d58356`); the release
   workflow (`48127957187`) is green and carries the same four tarballs and
   `SHA256SUMS` as `0.2.1`, and CI on that commit (`48127952725`) is green too.
