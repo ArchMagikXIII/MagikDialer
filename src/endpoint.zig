@@ -1590,6 +1590,19 @@ pub const Endpoint = struct {
 
     // --- messaging ----------------------------------------------------------
 
+    /// A 200 means the server handled the MESSAGE; a 202 only means it took it
+    /// (RFC 3261 21.3, "accepted for processing"). A PBX that cannot route a
+    /// text - one with no SMS gateway for a PSTN number, or no `message_context`
+    /// for an extension - can still answer 202 and drop it, so the two are not
+    /// the same thing and this must not claim the text arrived.
+    fn logMessageVerdict(status: u16, peer: []const u8) void {
+        if (status == 202) {
+            util.info("message to {s} accepted by the server (202, not a delivery receipt)", .{peer});
+        } else {
+            util.info("message delivered to {s}", .{peer});
+        }
+    }
+
     pub fn sendMessage(self: *Endpoint, target_input: []const u8, body: []const u8) !void {
         const target = try self.resolveTarget(target_input);
         defer self.allocator.free(target);
@@ -1606,7 +1619,7 @@ pub const Endpoint = struct {
             defer resp.deinit();
 
             if (resp.status == 200 or resp.status == 202 or resp.status == 204) {
-                util.info("message delivered to {s}", .{target_input});
+                logMessageVerdict(resp.status, target_input);
                 return;
             }
             if (resp.status == 401 or resp.status == 407) {
@@ -1746,7 +1759,7 @@ pub const Endpoint = struct {
             if (resp.status < 200) return;
 
             if (resp.status == 200 or resp.status == 202 or resp.status == 204) {
-                util.info("message delivered to {s}", .{m.peer});
+                logMessageVerdict(resp.status, m.peer);
                 self.finishOutbox(null);
                 return;
             }

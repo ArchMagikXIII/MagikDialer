@@ -6,6 +6,15 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A text the server only accepted is no longer reported as delivered. `202
+  Accepted` means the server took the request and says nothing about the text
+  reaching anyone, and a PBX answers it even for a text it drops; the dialer
+  logged "message delivered to <peer>" for that, so a sent-but-never-received
+  text looked like a success. A `202` now reads "accepted by the server (202,
+  not a delivery receipt)" and only `200 OK` still says delivered.
+
 ## [0.2.3] - 2026-12-08
 
 A patch so the panel answers the Call button, while the call is going out and

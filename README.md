@@ -787,6 +787,12 @@ RTP sockets and threads for capture, playback, recording, and optional video.
   our side (we claim the refresher in both directions), and a transfer's
   progress is not followed: `Refer-Sub: false` means the final response to
   the `REFER` is the whole verdict, with no `NOTIFY` sipfrag reports.
+- A SIP text is only as delivered as the server makes it. `200 OK` means the
+  server handled the `MESSAGE`; `202 Accepted` (RFC 3261 21.3) only means it
+  took it, and a PBX that cannot route the text - one with no SMS gateway for
+  a PSTN number, or no message context for an extension - answers `202` and
+  drops it. The dialer says so in its log rather than claiming delivery, but
+  it cannot make a server deliver.
 - No DNS SRV/NAPTR (A/AAAA only).
 - A TCP/TLS reconnect re-registers and re-anchors an active call with a
   re-INVITE, and RTP keeps flowing because the media socket is separate. If

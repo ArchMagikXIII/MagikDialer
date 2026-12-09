@@ -386,6 +386,30 @@ things to look at:
   installed from `zig-out/`; the cancel fix needs a rebuild and reinstall
   before the installed panel has it.
 
+### Texts the server accepts but never delivers
+
+- Reported as "texts send but they don't receive". The dialer was not lying
+  about the send: the `MESSAGE` went out and the PBX answered. It was lying
+  about the word *delivered*, which it printed for any 2xx.
+- What this PBX actually answers was taken off the wire with `strace -f -e
+  trace=recvmsg,recvfrom -s 500 -xx`: `SIP/2.0 202 Accepted`, `Server:
+  FPBX-17.0.33.2(22.11.0)`, `Content-Length: 0` and no body. RFC 3261 21.3
+  makes that "accepted for processing", not a delivery receipt, and Asterisk
+  returns it for a text it will not route; `200 OK` is what a handled one gets.
+- A text to our own extension (`102`) is the clean experiment: it was accepted
+  `202` and never came back as an incoming message, so nothing on this server
+  looped it to the registration. `calls.jsonl` shows the same shape for the
+  real ones - texts to mobile numbers (`352...`), and PSTN SMS needs an SMS
+  gateway or an SMS-capable trunk on the PBX, which this FreePBX does not have
+  for a plain SIP `MESSAGE`. Extension-to-extension texts need a message
+  context (Asterisk 20+ `message_context` on the endpoint, or a dialplan route
+  that calls `MessageSend`); without one the text is accepted and discarded.
+- Fixed on our side: `logMessageVerdict()` distinguishes the two, so a `202`
+  reads "accepted by the server (202, not a delivery receipt)" and only a
+  `200` says delivered. The panel still reports the text as sent, which is
+  true. Making a server deliver is a PBX configuration question, not a client
+  bug, and `README.md`'s limitations now say so.
+
 ### The release
 
 - `v0.2.2` is tagged on `f90ff15` (the pin commit is `1d58356`); the release
