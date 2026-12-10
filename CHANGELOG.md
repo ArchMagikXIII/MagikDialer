@@ -6,6 +6,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-10
+
+One number for calls and texts, even when the account registers as an
+extension.
+
 ### Added
 
 - `account.caller_id` sets the number presented on outbound calls and texts

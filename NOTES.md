@@ -464,6 +464,22 @@ things to look at:
   gitignored repo one - carries `caller_id = "3527821543"`; before that both
   were the 0.2.4 release, which does not know the setting.
 
+### The 0.2.5 release
+
+- `0.2.5` is the caller-ID release, and it is prepared but not published:
+  `version`, `pkgver`, the README tarball names and the integration
+  assertion are bumped, `CHANGELOG.md`'s `[Unreleased]` entries sit under
+  `## [0.2.5] - 2026-12-10`, and `release-notes/v0.2.5.md` holds the body.
+  Tagging `v0.2.5` and pushing is what publishes, so that step is left to
+  whoever cuts the release; nothing here has touched the remote besides the
+  feature commit.
+- `pkgver` moved before the sums exist, which is the documented order but
+  leaves `makepkg -f` refusing in the meantime: the checksums in
+  `packaging/PKGBUILD` are still `0.2.4`'s. That is expected until step 4 of
+  the checklist, not a broken package.
+- `~/.local/bin/voipdialer` was reinstalled from this tree after the bump, so
+  it reports `0.2.5` and carries the caller-ID work.
+
 ### The release
 
 - `v0.2.4` is tagged on `428042d` (the pin commit is `0b79ca9`); the release
