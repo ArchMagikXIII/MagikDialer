@@ -35,6 +35,10 @@ password = "change-me"
 display_name = "Desk Phone"
 # Number to use in the From/Contact URI. Defaults to username when empty.
 number = ""
+# Number presented to the far end on calls and texts (From of the INVITE and
+# MESSAGE). Empty keeps `number`. Registration still uses `number`, so an
+# extension can register while its calls show the trunk's public number.
+caller_id = ""
 
 [audio]
 enabled = true

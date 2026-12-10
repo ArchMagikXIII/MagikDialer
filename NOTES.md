@@ -14,7 +14,7 @@ Last updated: 2026-12-08.
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 140 tests passed"
-bash tests/integration_test.sh  # 135 checks, fake UDP SIP server
+bash tests/integration_test.sh  # 139 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
@@ -429,6 +429,40 @@ things to look at:
   text your own extension and see whether it returns as an incoming message.
   It cannot tell "no message context" from "routes nowhere", but it does
   separate a server that delivers from this one.
+
+### A caller ID that is not the extension
+
+- Calls from this PBX did not present the number its texts did. The dialer was
+  not sending two identities: both the INVITE and the MESSAGE carried `From:
+  "Sean" <sip:102@10.0.0.145>`. FreePBX derives the caller ID of a call from
+  the outbound request's From user when the extension's **Outbound CID** is
+  empty, while the SMS side used the trunk's DID, so only the call looked
+  wrong.
+- Registration must stay on `102` (the AOR the server knows), so the fix is a
+  second identity rather than changing `account.number`: `account.caller_id`
+  feeds the From user of the initial INVITE and MESSAGE and the dialogs we
+  place (re-INVITE, ACK, BYE, REFER), while REGISTER and the Contact URI keep
+  `localNumber()`. An answered call keeps our AOR in its From. Both requests
+  also carry the number as `P-Asserted-Identity` for a trunk that reads that
+  header instead. Empty keeps the old behaviour.
+- Verified by the fake UDP server: four new integration checks assert that a
+  text and a call both present `sip:3527821543@` and that the INVITE carries
+  the P-Asserted-Identity.
+- Verified on the real PBX once 10.0.0.145 answered again. `voipdialer
+  register` still logs `registered as 102`, and `strace -f -e trace=sendto`
+  over `voipdialer call 9999` (a non-existent extension, so nothing rings)
+  shows every INVITE - the first, the one challenged for Digest auth, and the
+  one retried after `491` - with `From: "102" <sip:3527821543@10.0.0.145>`
+  and the same `P-Asserted-Identity`, while `Contact` stays
+  `<sip:102@...>` and `Authorization` stays `username="102"`. What the far
+  end *displays* still needs a call to a phone; a PBX that sets the
+  extension's Outbound CID also overrides the client - that setting is the
+  other half of the fix.
+- The installed `~/.local/bin/voipdialer` on this machine is now this working
+  tree's ReleaseSafe build (`./install.sh`), and
+  `~/.config/voipdialer/dialer.toml` - the copy the app reads, not the
+  gitignored repo one - carries `caller_id = "3527821543"`; before that both
+  were the 0.2.4 release, which does not know the setting.
 
 ### The release
 

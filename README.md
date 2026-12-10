@@ -364,6 +364,7 @@ maps onto four fields:
 | SIP domain / realm        | `server.domain` (defaults to `host`)     |
 | Username / extension      | `account.username` (`account.auth_id` if auth name differs) |
 | Password / secret         | `account.password`                       |
+| Caller ID / public number | `account.caller_id` (optional; defaults to `account.number`) |
 
 If the provider requires you to be reachable on a known port (common for
 inbound calls through NAT), set `server.local_port` and forward it. If another
@@ -623,7 +624,7 @@ confirm the signalling and RTP path.
 
 ```bash
 zig build test                 # 140 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
-bash tests/integration_test.sh # 135 end-to-end checks against a fake UDP SIP server
+bash tests/integration_test.sh # 139 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 124 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect, including a mid-call drop (4 report SKIP without a capture source)
 bash tests/panel_test.sh       # 86 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races

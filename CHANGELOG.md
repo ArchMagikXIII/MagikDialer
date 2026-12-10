@@ -8,6 +8,15 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `account.caller_id` sets the number presented on outbound calls and texts
+  without changing the identity the account registers with. A PBX turns the
+  From user of an outbound request into the caller ID, so a phone that
+  registered as extension `102` can call and text from the trunk's public
+  number (`caller_id = "3527821543"`); an initial INVITE and MESSAGE also
+  carry it as `P-Asserted-Identity`, and the dialog's later requests use the
+  same From. Empty keeps the old behaviour, `account.number` or the username.
+  Four integration checks assert the presented From and the
+  `P-Asserted-Identity`; the unit config test covers the fallback.
 - The log names the setting to change the first time a run sees a text
   accepted with `202`, so a PBX that will not route texts points at its
   endpoint's message context instead of only saying the text was accepted.

@@ -145,6 +145,7 @@ ShellRoot {
     { key: "account.password", label: "Password", kind: "text", secret: true },
     { key: "account.display_name", label: "Display name", kind: "text" },
     { key: "account.number", label: "Number", kind: "text" },
+    { key: "account.caller_id", label: "Caller ID", kind: "text" },
     { section: "Audio" },
     { key: "audio.enabled", label: "Audio", kind: "bool" },
     { key: "audio.capture", label: "Microphone", kind: "bool" },

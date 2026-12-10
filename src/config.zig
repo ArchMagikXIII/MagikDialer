@@ -40,7 +40,12 @@ pub const Config = struct {
         auth_id: []const u8 = "",
         password: []const u8 = "",
         display_name: []const u8 = "",
+        /// The AOR used in From/Contact of REGISTER; usually the extension.
         number: []const u8 = "",
+        /// Number presented on outbound calls and texts. Empty keeps `number`.
+        /// Registration and the Contact URI always stay on `localNumber()`, so
+        /// an extension can register while its calls show the trunk's DID.
+        caller_id: []const u8 = "",
     };
 
     pub const Audio = struct {
@@ -126,6 +131,15 @@ pub const Config = struct {
         if (self.account.number.len > 0) return self.account.number;
         if (self.account.username.len > 0) return self.account.username;
         return self.account.auth_id;
+    }
+
+    /// The number a call or text says it is from. A PBX routes and registers
+    /// us by `localNumber()` (the extension), but presents whatever is in the
+    /// From of an outbound request as the caller ID, so that is where the
+    /// public number belongs.
+    pub fn callerId(self: *const Config) []const u8 {
+        if (self.account.caller_id.len > 0) return self.account.caller_id;
+        return self.localNumber();
     }
 
     pub fn outboundProxy(self: *const Config) ?[]const u8 {
@@ -237,6 +251,7 @@ pub fn load(allocator: std.mem.Allocator, explicit_path: ?[]const u8) !Config {
         .password = t.getString("account.password", ""),
         .display_name = t.getString("account.display_name", t.getString("account.username", "")),
         .number = t.getString("account.number", ""),
+        .caller_id = t.getString("account.caller_id", ""),
     };
     cfg.audio = .{
         .enabled = t.getBool("audio.enabled", true),
@@ -395,6 +410,8 @@ test "load a config file from disk" {
             \\[account]
             \\username = "1001"
             \\password = "secret"
+            \\number = "102"
+            \\caller_id = "3527821543"
             \\[ai]
             \\enabled = true
             \\api_key = "sk-test"
@@ -409,6 +426,12 @@ test "load a config file from disk" {
     try std.testing.expectEqualStrings("pbx.example.com", cfg.server.host);
     try std.testing.expectEqual(@as(u16, 5070), cfg.server.port);
     try std.testing.expectEqualStrings("1001", cfg.account.username);
+    try std.testing.expectEqualStrings("102", cfg.localNumber());
+    try std.testing.expectEqualStrings("3527821543", cfg.callerId());
+    // Without a caller id the presented number stays the account's own.
+    var fallback = cfg;
+    fallback.account.caller_id = "";
+    try std.testing.expectEqualStrings("102", fallback.callerId());
     try std.testing.expectEqualStrings("pbx.example.com", cfg.sipDomain());
     try std.testing.expectEqualStrings("1001", cfg.authUser());
     try std.testing.expect(cfg.ai.enabled);

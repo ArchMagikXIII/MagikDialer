@@ -87,17 +87,19 @@ need only `zig fmt --check` plus the suite that asserts what you touched
 - **Version 0.2.2**, released 2026-12-08 (tag `v0.2.2` on `f90ff15`; checksum
   pin `1d58356`). The release carries four tarballs (x86_64/aarch64 Linux,
   x86_64 Windows, aarch64 macOS) plus `SHA256SUMS`.
-- Test counts on this tree: unit 140, integration 135, TCP 124, panel 86,
+- Test counts on this tree: unit 140, integration 139, TCP 124, panel 86,
   stress 3, `gui_smoke` 11 checks.
 - `packaging/PKGBUILD` is at `pkgver=0.2.2` with the published sums, and
   `.SRCINFO` is generated from it with `makepkg --printsrcinfo`. `makepkg -f`
   in `packaging/` proves the sums match the release; it leaves
   `packaging/src/`, `packaging/pkg/` and the downloaded tarball behind, which
   are either gitignored or should be deleted before committing.
-- The copy installed on this machine is `~/.local/bin/voipdialer` from the
-  released 0.2.2 tarball, with `shell.qml` and `panel.html` in
-  `~/.local/share/voipdialer/gui/`. It is not rebuilt by the suites, which
-  build their own.
+- The copy installed on this machine is `~/.local/bin/voipdialer` built from
+  this working tree with `./install.sh` (ReleaseSafe, so it is ahead of
+  `v0.2.4` and reports `voipdialer 0.2.4`), with `shell.qml` and
+  `panel.html` in `~/.local/share/voipdialer/gui/`. It is not rebuilt by the
+  suites, which build their own; re-run `./install.sh` after changing `src/`
+  or `gui/` if the installed copy should match.
 - `release-notes-0.2.2.md` (untracked, local scratch) holds the release body
   that still has to be pasted over the workflow's generated compare link.
   `v0.2.0`, `v0.2.1` and `v0.2.2` all still have the generated body: pasting
@@ -117,6 +119,14 @@ Kept here because they are the difference between "tests pass" and "works":
 - The phone book is one 5.3 MB JSON document of 41010 entries served over
   plain **HTTP** on port 8089 of a different host; `https` does not connect
   there. `contacts sync` allows 32 MiB responses for exactly this directory.
+- The caller ID a call presents is the From user of its INVITE, which this
+  PBX turns into the outbound caller ID (a text's sender came from the trunk
+  instead, which is why the two looked different). `account.caller_id` sets
+  it without moving registration off `102`; a `strace -f -e trace=sendto`
+  over `call 9999` shows the real INVITEs (including the Digest and `491`
+  retries) presenting `3527821543` while `Contact` and `Authorization` stay
+  on `102`. What the far end displays still has to be read off a phone, and
+  a non-empty **Outbound CID** on the extension overrides the client.
 - DTMF is sent as RFC 4733 `telephone-event` (PT 101) to the media port from
   the PBX's answer, three packets per digit. Nothing logs it and RTP has no
   response, so whether the PBX *acts* on it is unproven. `strace -f -e
