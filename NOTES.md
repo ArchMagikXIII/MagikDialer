@@ -160,12 +160,25 @@ found them on (escaping that line piece by piece, so a `<` in it stays text),
 and labels each transcript button with its call's id; `markWords` is checked on
 case, several words, markup inside a match and overlapping matches. The
 transcript above the list names the open call's peer, falls back to the id for a
-call that has left the list, and closing it clears both. 67 checks, run by CI.
-Deliberately breaking `CONTACT_ROWS` to 0, renaming `id="morecontacts"`,
-dropping the rebuild guard, forcing every bubble to `in`, removing the
-scroll-to-bottom, un-escaping an unsearched match line, making the transcript
-header ignore the row, or dropping the `wrap` class from a matched call each
-make it fail, so it is not just a smoke run. The page in
+call that has left the list, and closing it clears both. The protocol side is
+covered too: `handleLine` hands a `state` line to `applyState`, a `settings`
+line bumps `settingsGeneration` and fills the form's state, a new `contacts`
+snapshot starts the list at the first page again, a transcript for a call that
+is not open is dropped, a thread reply for another peer does not replace the
+open thread, a message the dialer stored stops being pending, sync and summary
+report started/done/failed with the counts and warnings they carry, `ready`
+re-asks for settings and the lists, and an unknown line is ignored. Small
+targets pinned by name: `resolveComposed` maps an exact contact name to its
+number but not a partial one, `typeKey` appends while idle and sends `dtmf`
+mid-call, and `sendSms` trims the draft, queues it, clears the box, and does
+nothing without a peer or with blank text. 98 checks, run by CI. Deliberately
+breaking `CONTACT_ROWS` to 0, renaming `id="morecontacts"`, dropping the
+rebuild guard, forcing every bubble to `in`, removing the scroll-to-bottom,
+un-escaping an unsearched match line, making the transcript header ignore the
+row, dropping the `wrap` class from a matched call, showing a stale transcript,
+leaving a stored message pending, skipping the contact-name lookup, or typing
+mid-call instead of sending `dtmf` each make it fail, so it is not just a
+smoke run. The page in
 a real browser was still not looked at - this machine has no browser of any
 kind and `gui_smoke` drives only the QML panel - so the button's look is
 unverified.
@@ -173,7 +186,7 @@ unverified.
 ### Verified
 
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
-panel 88 and stress 3 all pass on this tree, as do the 67 checks in
+panel 88 and stress 3 all pass on this tree, as do the 98 checks in
 `tests/panel_js_test.js`.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)

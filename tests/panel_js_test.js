@@ -7,9 +7,9 @@
 // `gui/panel.html`, parses the script, checks that every element id it reaches
 // for exists in the markup, and runs the rendering functions against a stub DOM:
 // the contact paging that keeps a 40000-entry directory from building 40000
-// rows, the inbox and one open thread,
-// the calls list, the transcript under it and the words a search marked, and
-// the settings form's rebuild guard.
+// rows, the inbox and one open thread, the calls list, the transcript under it
+// and the words a search marked, the settings form's rebuild guard, and the
+// lines the dialer sends and what the page does with them.
 // `tests/panel_test.sh` covers the HTTP API and `tests/gui_smoke.sh` the QML
 // panel; neither loads this file, which is why it is checked here.
 "use strict";
@@ -82,6 +82,7 @@ function node(id) {
     nodes[id] = {
       textContent: "",
       innerHTML: "",
+      value: "",
       scrollTop: 0,
       scrollHeight: 0,
       disabled: false,
@@ -545,6 +546,241 @@ check(
   "stale form after a new generation",
 );
 check("only a new generation reaches the page", settings.built() === S.settingsGeneration, String(settings.built()));
+
+console.log("== the lines the dialer sends ==");
+const sent = [];
+const notices = [];
+const applied = [];
+let refreshes = 0;
+let renderedCalls = 0;
+let renderedThread = 0;
+const protocol = new Function(
+  "S",
+  "$",
+  "esc",
+  "CONTACT_ROWS",
+  "applyState",
+  "notice",
+  "send",
+  "refresh",
+  "renderCallText",
+  "renderThread",
+  "dropRendered",
+  `${slice("function resolveComposed(", "function handleLine(")}\n` +
+    `${slice("function handleLine(", "async function poll()")}\n` +
+    `${slice("function typeKey(", "function dial(")}\n` +
+    `${slice("function sendSms(", "function wire(")}\n` +
+    "return { handleLine, resolveComposed, typeKey, sendSms };",
+)(
+  S,
+  (sel) => node(sel.replace(/^#/, "")),
+  esc,
+  CONTACT_ROWS,
+  (msg) => applied.push(msg),
+  (text, warn) => notices.push({ text: String(text), warn: !!warn }),
+  (cmd) => sent.push(cmd),
+  () => { refreshes += 1; },
+  () => { renderedCalls += 1; },
+  () => { renderedThread += 1; },
+  () => {},
+);
+const { handleLine, resolveComposed, typeKey, sendSms } = protocol;
+const lastNotice = () => notices[notices.length - 1] || { text: "", warn: false };
+const took = (fn) => {
+  const before = { sent: sent.length, notices: notices.length };
+  fn();
+  return { sent: sent.slice(before.sent), notices: notices.slice(before.notices), applied: applied.length };
+};
+
+handleLine({ type: "state", state: "active" });
+check("a state line is applied, not handled here", applied.length === 1 && applied[0].state === "active", String(applied.length));
+
+S.settingsGeneration = 0;
+handleLine({ type: "settings", settings: { "account.user": "102" }, path: "/tmp/x.toml", capture_devices: [{ name: "hw:1", description: "mic" }] });
+check(
+  "a settings line fills the form and bumps its generation",
+  S.settingsValues["account.user"] === "102" && S.configPath === "/tmp/x.toml" &&
+    S.captureDevices.length === 1 && S.settingsGeneration === 1 && S.settingsLoaded === true,
+  `user=${S.settingsValues["account.user"]} gen=${S.settingsGeneration} devices=${S.captureDevices.length}`,
+);
+
+S.contactRows = 600;
+handleLine({ type: "contacts", items: [{ name: "a", number: "1" }] });
+check(
+  "a fresh phone book starts the list again from the first page",
+  S.contactRows === CONTACT_ROWS && S.contacts.length === 1,
+  `rows=${S.contactRows} contacts=${S.contacts.length}`,
+);
+
+S.callId = "c9";
+S.callText = "";
+const stale = took(() => handleLine({ type: "transcript", id: "c8", text: "someone else's words" }));
+check(
+  "a transcript for another call is dropped",
+  S.callText === "" && renderedCalls === 0 && stale.sent.length === 0,
+  `text=${JSON.stringify(S.callText)} renders=${renderedCalls}`,
+);
+handleLine({ type: "transcript", id: "c9", text: "stored words" });
+check(
+  "a transcript for the open call is shown",
+  S.callText === "stored words" && renderedCalls === 1,
+  `text=${JSON.stringify(S.callText)} renders=${renderedCalls}`,
+);
+handleLine({ type: "transcript", id: "c9", text: null });
+check(
+  "a call with no transcript says how one is made",
+  S.callText.includes("no transcript stored") && S.callText.includes("ai.transcribe_cmd"),
+  S.callText,
+);
+
+S.openPeer = "";
+S.threadItems = [];
+S.pending = [];
+handleLine({ type: "thread", peer: "alice", items: [{ dir: "in", text: "hi" }] });
+check(
+  "the first thread reply opens that thread",
+  S.openPeer === "alice" && S.threadItems.length === 1,
+  `peer=${S.openPeer} items=${S.threadItems.length}`,
+);
+S.threadItems = [{ dir: "in", text: "old" }];
+handleLine({ type: "thread", peer: "bob", items: [] });
+check(
+  "a thread reply for another peer does not replace the open one",
+  S.openPeer === "alice" && S.threadItems.length === 1 && S.threadItems[0].text === "old",
+  `peer=${S.openPeer} items=${JSON.stringify(S.threadItems)}`,
+);
+S.pending = [{ text: "queued" }, { text: "still going" }];
+handleLine({ type: "thread", peer: "alice", items: [{ dir: "out", text: "queued" }] });
+check(
+  "a message the dialer stored stops being pending",
+  S.pending.length === 1 && S.pending[0].text === "still going",
+  JSON.stringify(S.pending),
+);
+
+const started = took(() => handleLine({ type: "sync", state: "started" }));
+check(
+  "a sync in progress is reported",
+  S.syncing === true && started.notices[0].text === "syncing contacts…" && started.notices[0].warn === false,
+  JSON.stringify(started.notices),
+);
+const synced = took(() => handleLine({ type: "sync", state: "done", count: 41010 }));
+check(
+  "a finished sync says how many and asks for the new book",
+  S.syncing === false && synced.notices[0].text === "contacts updated (41010)" &&
+    synced.sent.includes("contacts"),
+  `${JSON.stringify(synced.notices)} sent=${JSON.stringify(synced.sent)}`,
+);
+const failedSync = took(() => handleLine({ type: "sync", state: "failed", message: "HTTP 404" }));
+check(
+  "a failed sync is a warning with the reason",
+  failedSync.notices[0].text === "sync failed: HTTP 404" && failedSync.notices[0].warn === true,
+  JSON.stringify(failedSync.notices),
+);
+
+S.summaryText = "";
+handleLine({ type: "summary", state: "started" });
+check("a summary in progress makes the button busy", S.summarising === true && renderedThread === 0, String(S.summarising));
+handleLine({ type: "summary", state: "done", text: "they agreed" });
+check(
+  "a finished summary is stored and clears the notice",
+  S.summarising === false && S.summaryText === "they agreed" && lastNotice().text === "",
+  `summarising=${S.summarising} text=${S.summaryText} notice=${lastNotice().text}`,
+);
+const failedSummary = took(() => handleLine({ type: "summary", state: "failed", message: "no key" }));
+check(
+  "a failed summary empties the text and warns",
+  S.summaryText === "" && failedSummary.notices[0].text === "summary failed: no key" &&
+    failedSummary.notices[0].warn === true,
+  JSON.stringify(failedSummary.notices),
+);
+
+const ready = took(() => handleLine({ type: "event", event: "ready", account: "102", domain: "pbx" }));
+check(
+  "a ready dialer is asked for settings and the lists",
+  S.account === "102" && S.domain === "pbx" && ready.sent.includes("settings") && refreshes > 0,
+  `sent=${JSON.stringify(ready.sent)} refreshes=${refreshes}`,
+);
+
+handleLine({ type: "event", event: "incoming_call", from: "5551234" });
+check(
+  "an incoming call is shown with its caller",
+  S.incoming === true && S.caller === "5551234",
+  `incoming=${S.incoming} caller=${S.caller}`,
+);
+
+S.openPeer = "alice";
+const message = took(() => handleLine({ type: "event", event: "message", from: "alice", text: "are you there" }));
+check(
+  "a message for the open thread asks for it again",
+  message.notices[0].text === "alice: are you there" && message.sent.includes("thread alice"),
+  `${JSON.stringify(message.notices)} sent=${JSON.stringify(message.sent)}`,
+);
+
+S.pending = [{ text: "on my way" }];
+handleLine({ type: "event", event: "message_sent", peer: "alice", text: "on my way" });
+check(
+  "a sent message stops being pending and is confirmed",
+  S.pending.length === 0 && lastNotice().text === "sent to alice",
+  `pending=${S.pending.length} notice=${lastNotice().text}`,
+);
+S.pending = [{ text: "hello" }];
+handleLine({ type: "event", event: "message_sent", peer: "alice", text: "hello", delivered: false });
+check(
+  "a message the server did not confirm says so",
+  S.pending.length === 0 && lastNotice().text.includes("did not confirm delivery"),
+  lastNotice().text,
+);
+S.pending = [{ text: "hello" }];
+handleLine({ type: "event", event: "message_failed", text: "hello", message: "no route" });
+check(
+  "a failed message stops being pending and warns",
+  S.pending.length === 0 && lastNotice().text === "not sent: no route" && lastNotice().warn === true,
+  `pending=${S.pending.length} notice=${lastNotice().text}`,
+);
+
+const ignored = took(() => handleLine({ type: "nonsense" }));
+check("an unknown line is ignored quietly", ignored.notices.length === 0, JSON.stringify(ignored.notices));
+
+console.log("== typing, dialling and sending ==");
+S.contacts = [
+  { name: "Alice Smith", number: "201" },
+  { name: "Bob", number: "202" },
+];
+check("a contact's name resolves to its number", resolveComposed("alice smith") === "201", resolveComposed("alice smith"));
+check("a number stays itself", resolveComposed(" 202 ") === "202", resolveComposed(" 202 "));
+check("an unknown peer is used as typed, trimmed", resolveComposed(" 999 ") === "999", resolveComposed(" 999 "));
+check("a partial name is not resolved", resolveComposed("alice") === "alice", resolveComposed("alice"));
+
+S.callState = "idle";
+node("number").value = "10";
+typeKey("5");
+check("an idle key appends to the number", node("number").value === "105", node("number").value);
+S.callState = "active";
+const key = took(() => typeKey("#"));
+check(
+  "a key during a call is sent as dtmf",
+  key.sent.length === 1 && key.sent[0] === "dtmf #" && node("number").value === "105",
+  `sent=${JSON.stringify(key.sent)} number=${node("number").value}`,
+);
+
+S.openPeer = "alice";
+S.pending = [];
+node("draft").value = "  see you at 5 ";
+const draft = took(() => sendSms());
+check(
+  "sending a draft queues its text and clears the box",
+  draft.sent[0] === "sms alice see you at 5" && S.pending.length === 1 &&
+    S.pending[0].text === "see you at 5" && node("draft").value === "",
+  `sent=${JSON.stringify(draft.sent)} pending=${JSON.stringify(S.pending)} draft=${JSON.stringify(node("draft").value)}`,
+);
+S.pending = [];
+node("draft").value = "   ";
+const blank = took(() => sendSms());
+check("a blank draft sends nothing", blank.sent.length === 0 && S.pending.length === 0, JSON.stringify(blank.sent));
+S.openPeer = "";
+node("draft").value = "hello";
+const noPeer = took(() => sendSms());
+check("a draft with no thread open sends nothing", noPeer.sent.length === 0, JSON.stringify(noPeer.sent));
 
 console.log("");
 console.log(`passed: ${pass} failed: ${fail}`);

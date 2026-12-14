@@ -34,7 +34,7 @@ bash tests/tcp_test.sh                         # TCP/TLS/Opus/glare against test
 bash tests/panel_test.sh                       # loopback panel HTTP API, token and origin checks
 bash tests/stress_test.sh                      # concurrent calls sharing an allocator
 bash tests/gui_smoke.sh                        # drives the real panel UI (needs a display)
-node tests/panel_js_test.js                    # 67 checks on the browser page's script (needs node)
+node tests/panel_js_test.js                    # 98 checks on the browser page's script (needs node)
 bash packaging/android/test-check-bundled-config.sh  # APK config gate, needs python3
 ```
 
@@ -94,7 +94,7 @@ need only `zig fmt --check` plus the suite that asserts what you touched
   (x86_64/aarch64 Linux, x86_64 Windows, aarch64 macOS) and `SHA256SUMS`
   published cleanly.
 - Test counts on this tree: unit 141, integration 139, TCP 124, panel 88,
-  stress 3, `gui_smoke` 11 checks, 67 checks on the browser page's script
+  stress 3, `gui_smoke` 11 checks, 98 checks on the browser page's script
   (`tests/panel_js_test.js`, needs `node`), and 23 checks in the Android
   bundled-config gate's self-test.
 - There is no Android project here. `packaging/android/README.md` records what

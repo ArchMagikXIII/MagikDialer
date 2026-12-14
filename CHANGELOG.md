@@ -48,7 +48,7 @@ extension, and a ring you can hear while the call is placed.
   filled-in config, an unknown key and a changed default fail naming their
   keys, that no configured value appears in the output, and that a file that
   is not a zip is refused instead of being read as an APK with no asset.
-- `tests/panel_js_test.js` (67 checks under node) now covers the browser page's
+- `tests/panel_js_test.js` (98 checks under node) now covers the browser page's
   inline script, which nothing loaded before: it parses, every element id the
   script reaches for exists in the markup, and the escaper covers markup and
   quotes. `renderContacts()` pages a 1000-entry book 200 rows at a time, reports
@@ -63,7 +63,14 @@ extension, and a ring you can hear while the call is placed.
   calls list draws one row per call with its direction, status, length, talk
   split and turn count, marks the words a search found on the transcript line
   it came from, and labels each transcript button with its call; the transcript
-  names the open call's peer and closing it clears both. It runs in CI.
+  names the open call's peer and closing it clears both. The lines the dialer
+  sends are driven through `handleLine`: a state line is applied, a settings
+  line bumps the form's generation, a new phone book restarts its paging, a
+  transcript for another call is dropped, a thread reply for another peer is
+  ignored, and sync and summary carry their counts, warnings and busy states.
+  Composing is pinned by name too: an exact contact name becomes its number, a
+  key appends while idle and sends `dtmf` mid-call, and a draft is trimmed,
+  queued and cleared. It runs in CI.
 - The panel now receives a phone book of 40000 entries where it used to stop
   at 1 MiB of a single protocol line, which truncated the `contacts` JSON and
   silently dropped entries: the 40001-entry panel test got 24643 back until
