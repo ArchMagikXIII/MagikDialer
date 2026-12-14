@@ -171,13 +171,35 @@ re-asks for settings and the lists, and an unknown line is ignored. Small
 targets pinned by name: `resolveComposed` maps an exact contact name to its
 number but not a partial one, `typeKey` appends while idle and sends `dtmf`
 mid-call, and `sendSms` trims the draft, queues it, clears the box, and does
-nothing without a peer or with blank text. 98 checks, run by CI. Deliberately
+nothing without a peer or with blank text. The interaction layer is exercised
+with a stub document: `switchTab` lights its own nav button, hides the other
+sections, asks for the lists (or the settings on setup, or the conversations on
+messages when none is open) and redraws; `wire()` attaches a handler to every
+control on the page and those handlers are fired - a pad key types, Enter in
+the number field dials, backspace removes a digit, a transfer target is sent
+and cleared, sync disables its button and asks, `show more contacts` adds a
+page, a phone book row fills the dialler and returns to it, both searches wait
+for a pause and send on it (and at once on Enter), a typed contact name opens
+its number, the summary button sends once and not twice, the transcript button
+opens and then closes its call, the global key handler types only on the dial
+tab outside a field, `save` sends every field with a checkbox as its state, and
+rescan and the mic test send theirs. `poll()` runs against a stub `fetch` and
+`setTimeout`: the first reply asks for settings and the lists, the URL carries
+the last sequence with `cache: no-store`, the state and the lines in the body
+are applied in order and the page drawn once, the next poll is 350 ms away, a
+`reset` re-asks for the snapshots and the open thread, a 503 counts a failure
+and retries with a longer delay, the fourth failure warns (once) and does not
+draw, forty-one stop polling, and a reply after a failure clears the count and
+returns to the live delay. 157 checks, run by CI. Deliberately
 breaking `CONTACT_ROWS` to 0, renaming `id="morecontacts"`, dropping the
 rebuild guard, forcing every bubble to `in`, removing the scroll-to-bottom,
 un-escaping an unsearched match line, making the transcript header ignore the
 row, dropping the `wrap` class from a matched call, showing a stale transcript,
-leaving a stored message pending, skipping the contact-name lookup, or typing
-mid-call instead of sending `dtmf` each make it fail, so it is not just a
+leaving a stored message pending, skipping the contact-name lookup, typing
+mid-call instead of sending `dtmf`, no longer hiding the sections on a tab
+change, not asking for the conversations on the messages tab, sending a
+checkbox as its value in `save`, keeping the failure count after a good poll,
+or ignoring a `reset` each make it fail, so it is not just a
 smoke run. The page in
 a real browser was still not looked at - this machine has no browser of any
 kind and `gui_smoke` drives only the QML panel - so the button's look is
@@ -186,7 +208,7 @@ unverified.
 ### Verified
 
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
-panel 88 and stress 3 all pass on this tree, as do the 98 checks in
+panel 88 and stress 3 all pass on this tree, as do the 157 checks in
 `tests/panel_js_test.js`.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)

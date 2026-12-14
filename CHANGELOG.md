@@ -48,7 +48,7 @@ extension, and a ring you can hear while the call is placed.
   filled-in config, an unknown key and a changed default fail naming their
   keys, that no configured value appears in the output, and that a file that
   is not a zip is refused instead of being read as an APK with no asset.
-- `tests/panel_js_test.js` (98 checks under node) now covers the browser page's
+- `tests/panel_js_test.js` (157 checks under node) now covers the browser page's
   inline script, which nothing loaded before: it parses, every element id the
   script reaches for exists in the markup, and the escaper covers markup and
   quotes. `renderContacts()` pages a 1000-entry book 200 rows at a time, reports
@@ -70,7 +70,16 @@ extension, and a ring you can hear while the call is placed.
   ignored, and sync and summary carry their counts, warnings and busy states.
   Composing is pinned by name too: an exact contact name becomes its number, a
   key appends while idle and sends `dtmf` mid-call, and a draft is trimmed,
-  queued and cleared. It runs in CI.
+  queued and cleared. The interaction layer is covered through a stub
+  `document` as well: a tab lights its button, hides the other sections and
+  asks for what it shows; every control `wire()` attaches has a handler, and
+  firing them types, dials, transfers, syncs, pages, searches, opens
+  conversations, summarises once, reads a transcript, saves the form and
+  probes the microphone; and `poll()` asks for the settings and lists on its
+  first reply, carries the last sequence in its URL, applies the state and
+  lines in order, re-asks after a `reset`, backs off after a failure, warns on
+  the fourth, stops after forty-one and resets after a reply. 157 checks in
+  all, run by CI.
 - The panel now receives a phone book of 40000 entries where it used to stop
   at 1 MiB of a single protocol line, which truncated the `contacts` JSON and
   silently dropped entries: the 40001-entry panel test got 24643 back until

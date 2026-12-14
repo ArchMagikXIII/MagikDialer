@@ -8,8 +8,10 @@
 // for exists in the markup, and runs the rendering functions against a stub DOM:
 // the contact paging that keeps a 40000-entry directory from building 40000
 // rows, the inbox and one open thread, the calls list, the transcript under it
-// and the words a search marked, the settings form's rebuild guard, and the
-// lines the dialer sends and what the page does with them.
+// and the words a search marked, the settings form's rebuild guard, the lines
+// the dialer sends and what the page does with them, which tab shows which
+// section, the buttons `wire()` attaches, and what `poll()` asks for, applies
+// and retries.
 // `tests/panel_test.sh` covers the HTTP API and `tests/gui_smoke.sh` the QML
 // panel; neither loads this file, which is why it is checked here.
 "use strict";
@@ -77,20 +79,35 @@ check("a single quote is escaped", esc("it's") === "it&#39;s", esc("it's"));
 
 console.log("== the contact list pages ==");
 const nodes = {};
+const nodeEvents = {};
 function node(id) {
   if (!nodes[id]) {
     nodes[id] = {
+      id,
       textContent: "",
       innerHTML: "",
       value: "",
+      checked: false,
+      dataset: {},
+      tagName: "BUTTON",
       scrollTop: 0,
       scrollHeight: 0,
       disabled: false,
+      focused: false,
       classList: {
         hidden: null,
         toggle(_name, on) {
           this.hidden = !!on;
         },
+        add(name) {
+          if (name === "hidden") this.hidden = true;
+        },
+      },
+      addEventListener(event, fn) {
+        (nodeEvents[id] = nodeEvents[id] || {})[event] = fn;
+      },
+      focus() {
+        nodes[id].focused = true;
       },
     };
   }
@@ -782,6 +799,619 @@ node("draft").value = "hello";
 const noPeer = took(() => sendSms());
 check("a draft with no thread open sends nothing", noPeer.sent.length === 0, JSON.stringify(noPeer.sent));
 
-console.log("");
-console.log(`passed: ${pass} failed: ${fail}`);
-process.exit(fail === 0 ? 0 : 1);
+console.log("== switching tabs ==");
+// The nav and the sections are looked up by selector rather than by id, so the
+// stub document answers the two queries the page makes and nothing else.
+const tabs = ["dial", "contacts", "msgs", "calls", "setup"];
+const navButtons = tabs.map((tab) => ({
+  dataset: { tab },
+  onClick: null,
+  classList: {
+    on: tab === "dial",
+    toggle(name, on) {
+      if (name === "on") this.on = !!on;
+    },
+  },
+  addEventListener(event, fn) {
+    if (event === "click") this.onClick = fn;
+  },
+}));
+const tabSections = tabs.map((tab) => ({
+  id: "tab-" + tab,
+  classList: {
+    hidden: tab !== "dial",
+    toggle(name, on) {
+      if (name === "hidden") this.hidden = !!on;
+    },
+  },
+}));
+const shownSections = () => tabSections.filter((s) => !s.classList.hidden).map((s) => s.id).join(",");
+const litButton = () => navButtons.filter((b) => b.classList.on).map((b) => b.dataset.tab).join(",");
+
+const tabCommands = [];
+let tabRenders = 0;
+let threadsAsked = 0;
+const switchTab = new Function(
+  "S",
+  "document",
+  "send",
+  "refresh",
+  "render",
+  "threadsCommand",
+  `${slice("function switchTab(", "function typeKey(")}\nreturn switchTab;`,
+)(
+  S,
+  {
+    querySelectorAll(sel) {
+      if (sel === "nav button") return navButtons;
+      if (sel === "main section") return tabSections;
+      return [];
+    },
+  },
+  (cmd) => tabCommands.push(cmd),
+  () => tabCommands.push("<refresh>"),
+  () => {
+    tabRenders += 1;
+  },
+  () => {
+    threadsAsked += 1;
+    return "threads";
+  },
+);
+
+switchTab("calls");
+check("a tab lights its own button", litButton() === "calls", litButton());
+check("and hides the other sections", shownSections() === "tab-calls", shownSections());
+check(
+  "a tab that shows lists asks for them",
+  tabCommands.length === 1 && tabCommands[0] === "<refresh>",
+  JSON.stringify(tabCommands),
+);
+check("and the page draws itself again", tabRenders === 1, String(tabRenders));
+
+tabCommands.length = 0;
+switchTab("setup");
+check(
+  "the setup tab asks for the settings instead",
+  tabCommands.length === 1 && tabCommands[0] === "settings",
+  JSON.stringify(tabCommands),
+);
+
+tabCommands.length = 0;
+threadsAsked = 0;
+S.openPeer = "";
+switchTab("msgs");
+check(
+  "the messages tab asks for the conversations",
+  threadsAsked === 1 && tabCommands.length === 2 && tabCommands.includes("<refresh>") &&
+    tabCommands.includes("threads"),
+  `asked=${threadsAsked} sent=${JSON.stringify(tabCommands)}`,
+);
+tabCommands.length = 0;
+threadsAsked = 0;
+S.openPeer = "alice";
+switchTab("msgs");
+check(
+  "an open conversation is not replaced by the index",
+  threadsAsked === 0,
+  `asked=${threadsAsked}`,
+);
+S.openPeer = "";
+
+tabCommands.length = 0;
+switchTab("dial");
+check(
+  "the dial tab asks the dialer for nothing new",
+  tabCommands.length === 0,
+  JSON.stringify(tabCommands),
+);
+
+console.log("== the buttons are wired to the dialer ==");
+const wireSent = [];
+const wireNotices = [];
+const timers = [];
+const padButtons = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"].map((key) => ({
+  dataset: { key },
+  onClick: null,
+  addEventListener(event, fn) {
+    if (event === "click") this.onClick = fn;
+  },
+}));
+const formFields = [
+  { dataset: { key: "server.host", kind: "text" }, value: "10.0.0.145", checked: false },
+  { dataset: { key: "server.register", kind: "bool" }, value: "false", checked: true },
+  { dataset: { key: "account.password", kind: "text" }, value: "s3cret", checked: false },
+];
+const docEvents = {};
+let openedThread = "";
+let closedText = 0;
+let wireRenders = 0;
+let wireListRenders = 0;
+const interaction = new Function(
+  "S",
+  "$",
+  "send",
+  "notice",
+  "resolveComposed",
+  "openThread",
+  "dropRendered",
+  "render",
+  "renderThread",
+  "renderContacts",
+  "renderCallText",
+  "closeCallText",
+  "threadsCommand",
+  "historyCommand",
+  "CONTACT_ROWS",
+  "switchTab",
+  "document",
+  "setTimeout",
+  "clearTimeout",
+  `${slice("function typeKey(", "// The state line carries")}\n` +
+    "return { typeKey, dial, sendSms, wire };",
+)(
+  S,
+  (sel) => node(sel.replace(/^#/, "")),
+  (cmd) => wireSent.push(cmd),
+  (text, warn) => wireNotices.push({ text: String(text), warn: !!warn }),
+  (text) => {
+    const t = String(text).trim().toLowerCase();
+    const hit = S.contacts.find((c) => String(c.name).toLowerCase() === t || String(c.number) === String(text).trim());
+    return hit ? String(hit.number) : String(text).trim();
+  },
+  (peer) => {
+    openedThread = peer;
+    S.openPeer = peer;
+  },
+  () => {},
+  () => {
+    wireRenders += 1;
+  },
+  () => {
+    wireRenders += 1;
+  },
+  () => {
+    wireListRenders += 1;
+  },
+  () => {},
+  () => {
+    closedText += 1;
+    S.callId = "";
+    S.callText = "";
+  },
+  () => (S.threadQuery.trim() ? "threads " + S.threadQuery.trim() : "threads"),
+  () => (S.historyQuery.trim() ? "history 20 " + S.historyQuery.trim() : "history"),
+  CONTACT_ROWS,
+  switchTab,
+  {
+    querySelectorAll(sel) {
+      if (sel === "nav button") return navButtons;
+      if (sel === "#pad button") return padButtons;
+      if (sel === "#form [data-key]") return formFields;
+      return [];
+    },
+    addEventListener(event, fn) {
+      docEvents[event] = fn;
+    },
+  },
+  (fn, ms) => {
+    timers.push({ fn, ms, cleared: false });
+    return timers.length;
+  },
+  (id) => {
+    if (timers[id - 1]) timers[id - 1].cleared = true;
+  },
+);
+const { wire } = interaction;
+const lastWireNotice = () => wireNotices[wireNotices.length - 1] || { text: "", warn: false };
+const lastTimer = () => timers[timers.length - 1];
+const fired = (fn) => {
+  const before = wireSent.length;
+  fn();
+  return wireSent.slice(before);
+};
+
+S.tab = "dial";
+S.contacts = [
+  { name: "Alice Smith", number: "201" },
+  { name: "Bob", number: "202" },
+];
+S.contactRows = CONTACT_ROWS;
+S.openPeer = "";
+S.pending = [];
+S.syncing = false;
+S.composing = false;
+S.threadQuery = "";
+S.historyQuery = "";
+S.callId = "";
+wire();
+const wired = Object.keys(nodeEvents).sort();
+const expectedIds = [
+  "answer", "back", "call", "callfind", "calllist", "calltext-close", "contactlist", "decline",
+  "draft", "hangup", "hold", "morecontacts", "mute", "newmsg", "newopen", "newpeer",
+  "number", "probe", "record", "refreshcalls", "rescan", "save", "search", "send", "swap",
+  "sync", "threadai", "threadback", "threadcall", "threadfind", "threadlist", "transfer",
+  "transferto",
+];
+check(
+  "every control the page offers gets its handler",
+  expectedIds.every((id) => nodeEvents[id]) && wired.every((id) => expectedIds.includes(id)),
+  `wired ${wired.length}: ${wired.filter((id) => !expectedIds.includes(id)).join(", ")}`,
+);
+check("the keyboard is wired once", typeof docEvents.keydown === "function", typeof docEvents.keydown);
+navButtons[2].onClick();
+check(
+  "a nav button switches the tab",
+  S.tab === "msgs" && litButton() === "msgs" && shownSections() === "tab-msgs",
+  `tab=${S.tab} lit=${litButton()} shown=${shownSections()}`,
+);
+
+S.tab = "dial";
+S.callState = "idle";
+node("number").value = "";
+fired(() => padButtons[10].onClick());
+check("a pad key types into the number", node("number").value === "0", node("number").value);
+node("number").value = "105";
+fired(() => nodeEvents.number.keydown({ key: "Enter" }));
+check(
+  "enter in the number field dials it",
+  wireSent[wireSent.length - 1] === "call 105",
+  JSON.stringify(wireSent.slice(-1)),
+);
+fired(() => nodeEvents.back.click());
+check("backspace removes one digit", node("number").value === "10", node("number").value);
+
+node("transferto").value = "   ";
+check(
+  "an empty transfer sends nothing",
+  fired(() => nodeEvents.transfer.click()).length === 0,
+  JSON.stringify(wireSent.slice(-1)),
+);
+node("transferto").value = " 200 ";
+check(
+  "a transfer target is sent and the field cleared",
+  fired(() => nodeEvents.transfer.click())[0] === "transfer 200" && node("transferto").value === "",
+  `sent=${JSON.stringify(wireSent.slice(-1))} field=${JSON.stringify(node("transferto").value)}`,
+);
+
+S.syncing = false;
+const syncSent = fired(() => nodeEvents.sync.click());
+check(
+  "syncing disables the button and asks the dialer",
+  S.syncing === true && syncSent[0] === "sync",
+  `syncing=${S.syncing} sent=${JSON.stringify(syncSent)}`,
+);
+S.syncing = false;
+
+S.contactRows = CONTACT_ROWS;
+fired(() => nodeEvents.morecontacts.click());
+check(
+  "showing more contacts adds a page and redraws",
+  S.contactRows === CONTACT_ROWS * 2 && wireListRenders > 0,
+  `rows=${S.contactRows} renders=${wireListRenders}`,
+);
+
+S.search = "";
+fired(() => nodeEvents.search.input({ target: { value: "bob" } }));
+check(
+  "searching the phone book starts the list again and redraws",
+  S.search === "bob" && S.contactRows === CONTACT_ROWS,
+  `search=${S.search} rows=${S.contactRows}`,
+);
+
+S.tab = "calls";
+node("number").value = "";
+nodeEvents.contactlist.click({ target: { closest: (sel) => (sel === "li[data-number]" ? { dataset: { number: "202" } } : null) } });
+check(
+  "a phone book row fills the dialler and shows it",
+  node("number").value === "202" && S.tab === "dial",
+  `number=${node("number").value} tab=${S.tab}`,
+);
+nodeEvents.contactlist.click({ target: { closest: () => null } });
+check("a click that misses a row changes nothing", node("number").value === "202", node("number").value);
+
+S.threadQuery = "";
+const searchBefore = wireSent.length;
+nodeEvents.threadfind.input({ target: { value: "invoice" } });
+check(
+  "typing in the conversation search waits for a pause",
+  wireSent.length === searchBefore && S.threadQuery === "invoice" && lastTimer().ms > 0,
+  `sent=${wireSent.length - searchBefore} ms=${lastTimer().ms}`,
+);
+lastTimer().fn();
+check(
+  "then sends the words",
+  wireSent[wireSent.length - 1] === "threads invoice",
+  wireSent[wireSent.length - 1],
+);
+let enterSends = 0;
+nodeEvents.threadfind.keydown({ key: "Enter" });
+enterSends = wireSent.length - searchBefore;
+check(
+  "enter sends the search at once without waiting",
+  enterSends === 2,
+  String(enterSends),
+);
+nodeEvents.threadfind.keydown({ key: "a" });
+check("another key in the search field sends nothing", wireSent.length - searchBefore === 2, String(wireSent.length - searchBefore));
+S.threadQuery = "";
+
+S.composing = false;
+fired(() => nodeEvents.newmsg.click());
+check(
+  "new message reveals the peer field and focuses it",
+  S.composing === true && node("newpeer").focused === true && node("newpeer").classList.hidden === false,
+  `composing=${S.composing} focused=${node("newpeer").focused}`,
+);
+node("newpeer").value = "alice smith";
+fired(() => nodeEvents.newopen.click());
+check(
+  "a typed name opens the contact's number",
+  openedThread === "201" && S.composing === false && node("newpeer").value === "",
+  `opened=${openedThread} composing=${S.composing}`,
+);
+
+S.openPeer = "alice";
+S.summarising = false;
+const summaryAsked = fired(() => nodeEvents.threadai.click());
+check(
+  "asking for a summary sends the peer and says so",
+  summaryAsked[0] === "summary alice" && S.summarising === true &&
+    lastWireNotice().text === "summarising alice…",
+  `sent=${JSON.stringify(summaryAsked)} notice=${lastWireNotice().text}`,
+);
+S.summarising = true;
+check(
+  "and does nothing twice",
+  fired(() => nodeEvents.threadai.click()).length === 0,
+  JSON.stringify(wireSent.slice(-1)),
+);
+S.summarising = false;
+
+S.historyQuery = "";
+S.callId = "c7";
+const findBefore = wireSent.length;
+nodeEvents.callfind.input({ target: { value: "  invoice " } });
+check(
+  "typing in the calls search closes a transcript and waits",
+  closedText === 1 && wireSent.length === findBefore && S.historyQuery === "  invoice ",
+  `closed=${closedText} sent=${wireSent.length - findBefore}`,
+);
+lastTimer().fn();
+check(
+  "then searches the history for those words",
+  wireSent[wireSent.length - 1] === "history 20 invoice",
+  wireSent[wireSent.length - 1],
+);
+nodeEvents.callfind.keydown({ key: "Enter" });
+check(
+  "enter searches at once",
+  wireSent.length - findBefore === 2,
+  String(wireSent.length - findBefore),
+);
+S.historyQuery = "";
+
+S.callId = "";
+nodeEvents.calllist.click({ target: { closest: (sel) => (sel === "button[data-read]" ? { dataset: { read: "c7" } } : null) } });
+check(
+  "the text button opens that call's transcript and asks for it",
+  S.callId === "c7" && S.callText === "loading…" && wireSent[wireSent.length - 1] === "transcript c7",
+  `id=${S.callId} sent=${wireSent[wireSent.length - 1]}`,
+);
+nodeEvents.calllist.click({ target: { closest: (sel) => (sel === "button[data-read]" ? { dataset: { read: "c7" } } : null) } });
+check(
+  "pressing it again closes the transcript",
+  S.callId === "" && closedText === 2,
+  `id=${S.callId} closed=${closedText}`,
+);
+nodeEvents.calllist.click({ target: { closest: (sel) => (sel === "li[data-peer]" ? { dataset: { peer: "201" } } : null) } });
+check(
+  "a call row puts its peer in the dialler",
+  node("number").value === "201",
+  node("number").value,
+);
+
+S.tab = "dial";
+S.callState = "idle";
+node("number").value = "";
+const typed = fired(() => docEvents.keydown({ key: "7", target: { tagName: "BODY" }, preventDefault() {} }));
+check("a digit with nothing focused types", node("number").value === "7", node("number").value);
+docEvents.keydown({ key: "7", target: { tagName: "INPUT" }, preventDefault() {} });
+check("a digit inside a field does not", node("number").value === "7", node("number").value);
+S.tab = "calls";
+docEvents.keydown({ key: "7", target: { tagName: "BODY" }, preventDefault() {} });
+check("and neither does one off the dial tab", node("number").value === "7", node("number").value);
+S.tab = "dial";
+fired(() => docEvents.keydown({ key: "Enter", target: { tagName: "BODY" }, preventDefault() {} }));
+check(
+  "enter dials from the keyboard",
+  wireSent[wireSent.length - 1] === "call 7",
+  wireSent[wireSent.length - 1],
+);
+
+const beforeSave = wireSent.length;
+nodeEvents.save.click();
+const savedCommand = wireSent[beforeSave];
+let savedValues = {};
+try {
+  savedValues = JSON.parse(String(savedCommand).replace(/^save-settings /, ""));
+} catch (e) {
+  savedValues = {};
+}
+check(
+  "saving sends every field, a checkbox as its state",
+  savedCommand && savedCommand.startsWith("save-settings ") &&
+    savedValues["server.host"] === "10.0.0.145" &&
+    savedValues["server.register"] === true &&
+    savedValues["account.password"] === "s3cret",
+  savedCommand,
+);
+check("and says it is saving", lastWireNotice().text === "saving settings…", lastWireNotice().text);
+
+fired(() => nodeEvents.rescan.click());
+check(
+  "rescan asks for the settings again",
+  wireSent[wireSent.length - 1] === "settings" && lastWireNotice().text.includes("devices again"),
+  `${wireSent[wireSent.length - 1]} / ${lastWireNotice().text}`,
+);
+node("probe").textContent = "test mic";
+fired(() => nodeEvents.probe.click());
+check(
+  "the mic test shows it is recording and sends the probe",
+  node("probe").textContent === "recording…" && wireSent[wireSent.length - 1] === "probe",
+  `text=${node("probe").textContent} sent=${wireSent[wireSent.length - 1]}`,
+);
+
+console.log("== polling the dialer ==");
+const pollSent = [];
+const pollNotices = [];
+let pollRenders = 0;
+let pollApplies = 0;
+let pollLines = [];
+let pollRefreshes = 0;
+const pollTimers = [];
+const pollUrls = [];
+let answer = { body: { seq: 0, lines: [] } };
+async function fakeFetch(url, opts) {
+  pollUrls.push({ url, cache: opts && opts.cache });
+  if (answer.throws) throw new Error(answer.throws);
+  if (answer.status) return { ok: false, status: answer.status, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => answer.body };
+}
+const poll = new Function(
+  "S",
+  "send",
+  "refresh",
+  "applyState",
+  "handleLine",
+  "render",
+  "notice",
+  "fetch",
+  "setTimeout",
+  `${slice("async function poll(", "// --- interaction")}\nreturn poll;`,
+)(
+  S,
+  (cmd) => pollSent.push(cmd),
+  () => {
+    pollRefreshes += 1;
+    pollSent.push("<refresh>");
+  },
+  (msg) => {
+    pollApplies += 1;
+    S.applied = msg;
+  },
+  (line) => pollLines.push(line),
+  () => {
+    pollRenders += 1;
+  },
+  (text, warn) => pollNotices.push({ text: String(text), warn: !!warn }),
+  fakeFetch,
+  (fn, ms) => {
+    pollTimers.push({ fn, ms });
+    return pollTimers.length;
+  },
+);
+
+async function checkPolling() {
+  S.seq = 0;
+  S.failures = 0;
+  S.started = false;
+  S.openPeer = "";
+  answer = { body: { seq: 7, state: { state: "active", peer: "201" }, lines: [{ type: "threads", items: [] }, { type: "history", items: [] }] } };
+  await poll();
+  check(
+    "the first poll asks for the settings and the lists",
+    pollSent.includes("settings") && pollSent.includes("<refresh>") && S.started === true,
+    JSON.stringify(pollSent),
+  );
+  check(
+    "the poll carries the last sequence number and skips the cache",
+    pollUrls[0].url === "api/poll?since=0" && pollUrls[0].cache === "no-store",
+    `${pollUrls[0].url} cache=${pollUrls[0].cache}`,
+  );
+  check("and remembers the new one", S.seq === 7, String(S.seq));
+  check("a state line in the body is applied", pollApplies === 1 && S.applied.peer === "201", String(pollApplies));
+  check(
+    "the lines in the body are handled in order",
+    pollLines.length === 2 && pollLines[0].type === "threads",
+    JSON.stringify(pollLines),
+  );
+  check("and the page is drawn once afterwards", pollRenders === 1, String(pollRenders));
+  check("the next poll is set for the live delay", pollTimers.length === 1 && pollTimers[0].ms === 350, String(pollTimers[0] && pollTimers[0].ms));
+
+  S.openPeer = "alice";
+  pollSent.length = 0;
+  answer = { body: { seq: 9, reset: true, lines: [] } };
+  await poll();
+  check(
+    "a reset asks for the snapshots again instead of trusting the lists",
+    pollSent.includes("<refresh>") && pollSent.includes("settings") && pollSent.includes("thread alice"),
+    JSON.stringify(pollSent),
+  );
+
+  const urlsBefore = pollUrls.length;
+  answer = { status: 503 };
+  await poll();
+  check(
+    "a failed poll counts and retries, with the url carrying the last sequence",
+    S.failures === 1 && pollUrls.length === urlsBefore + 1 && pollUrls[urlsBefore].url === "api/poll?since=9",
+    `failures=${S.failures} url=${pollUrls[urlsBefore] && pollUrls[urlsBefore].url}`,
+  );
+  await poll();
+  check(
+    "after two failures it waits longer before trying again",
+    pollTimers[pollTimers.length - 1].ms === 1500,
+    String(pollTimers[pollTimers.length - 1].ms),
+  );
+  check("and says nothing yet", pollNotices.length === 0, JSON.stringify(pollNotices));
+
+  answer = { status: 500 };
+  await poll();
+  check(
+    "a third failure still says nothing",
+    S.failures === 3 && pollNotices.length === 0,
+    `failures=${S.failures} notices=${JSON.stringify(pollNotices)}`,
+  );
+  answer = { throws: "connection refused" };
+  await poll();
+  check(
+    "the fourth failure tells the user how to start it again",
+    S.failures === 4 && pollNotices.length === 1 && pollNotices[0].warn === true &&
+      pollNotices[0].text.includes("voipdialer panel"),
+    JSON.stringify(pollNotices),
+  );
+  check(
+    "a failure does not draw a stale page",
+    pollRenders === 2,
+    String(pollRenders),
+  );
+
+  const timersBefore = pollTimers.length;
+  S.failures = 40;
+  await poll();
+  check(
+    "after forty failures it gives up polling",
+    S.failures === 41 && pollTimers.length === timersBefore,
+    `failures=${S.failures} timers=${pollTimers.length - timersBefore}`,
+  );
+
+  S.failures = 1;
+  answer = { body: { seq: 10, lines: [] } };
+  await poll();
+  check(
+    "a poll that works again clears the failure count",
+    S.failures === 0 && pollTimers[pollTimers.length - 1].ms === 350,
+    `failures=${S.failures} ms=${pollTimers[pollTimers.length - 1].ms}`,
+  );
+}
+
+function report() {
+  console.log("");
+  console.log(`passed: ${pass} failed: ${fail}`);
+  process.exit(fail === 0 ? 0 : 1);
+}
+
+checkPolling().then(report, (e) => {
+  console.error(e);
+  process.exit(1);
+});
