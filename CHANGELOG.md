@@ -4,45 +4,10 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims
 to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Added
-
-- `packaging/android/check-bundled-config.sh` rejects an Android APK whose
-  bundled `assets/dialer.toml` carries a live server, account, caller ID, AI
-  key or contact URL instead of the blank example's placeholders. It prints the
-  key names only, so a password never reaches the log. The `0.2.20` APK fails
-  it, and `packaging/android/README.md` records what that APK was built with,
-  how it is signed, and which Android sources this repository does not contain.
-  `packaging/android/test-check-bundled-config.sh` now checks the gate itself
-  (14 checks, run in CI): it builds a blank and a filled-in APK in a temp dir
-  with only `python3`, and asserts the first passes, the second fails naming
-  its keys, and no value from the config appears in the output.
-
-- Outgoing and incoming calls play local tones through the configured output
-  device. The far end's `180 Ringing` is a SIP message, not audio, and this PBX
-  sends no early media, so an outgoing call used to be silent for the whole
-  ring. A dial now gets a 440/480 Hz ringback (`dial.ringback`, on for
-  `ringback_on_secs` then silent for `ringback_off_secs`, defaults 2 and 4),
-  and an incoming call gets a shorter 1 s on, 2 s off ring (`dial.ringtone`)
-  until it is answered or declined. Both run in the endpoint on the same
-  `pacat`/WASAPI path as call audio, so the console, the Quickshell panel and
-  the browser panel all get them; `audio.playback = false` or a missing output
-  device leaves them silent with one warning. The four settings are in
-  `dialer.toml.example` and both panels' Setup tabs.
-- The panel suite now loads a 5001-entry phone book and asserts the page
-  receives exactly 5000 contacts, so the cap is tested rather than implied.
-
-### Changed
-
-- The phone book handed to the panels holds up to 5000 entries instead of 500.
-  A larger directory was cut off at the 500th contact even though the cache on
-  disk held every entry.
-
 ## [0.2.5] - 2026-12-10
 
 One number for calls and texts, even when the account registers as an
-extension.
+extension, and a ring you can hear while the call is placed.
 
 ### Added
 
@@ -58,6 +23,35 @@ extension.
 - The log names the setting to change the first time a run sees a text
   accepted with `202`, so a PBX that will not route texts points at its
   endpoint's message context instead of only saying the text was accepted.
+- Outgoing and incoming calls play local tones through the configured output
+  device. The far end's `180 Ringing` is a SIP message, not audio, and this PBX
+  sends no early media, so an outgoing call used to be silent for the whole
+  ring. A dial now gets a 440/480 Hz ringback (`dial.ringback`, on for
+  `ringback_on_secs` then silent for `ringback_off_secs`, defaults 2 and 4),
+  and an incoming call gets a shorter 1 s on, 2 s off ring (`dial.ringtone`)
+  until it is answered or declined. Both run in the endpoint on the same
+  `pacat`/WASAPI path as call audio, so the console, the Quickshell panel and
+  the browser panel all get them; `audio.playback = false` or a missing output
+  device leaves them silent with one warning. The four settings are in
+  `dialer.toml.example` and both panels' Setup tabs.
+- `packaging/android/check-bundled-config.sh` rejects an Android APK whose
+  bundled `assets/dialer.toml` carries a live server, account, caller ID, AI
+  key or contact URL instead of the blank example's placeholders. It prints the
+  key names only, so a password never reaches the log. The `0.2.20` APK fails
+  it, and `packaging/android/README.md` records what that APK was built with,
+  how it is signed, and which Android sources this repository does not contain.
+  `packaging/android/test-check-bundled-config.sh` now checks the gate itself
+  (14 checks, run in CI): it builds a blank and a filled-in APK in a temp dir
+  with only `python3`, and asserts the first passes, the second fails naming
+  its keys, and no value from the config appears in the output.
+- The panel suite now loads a 5001-entry phone book and asserts the page
+  receives exactly 5000 contacts, so the cap is tested rather than implied.
+
+### Changed
+
+- The phone book handed to the panels holds up to 5000 entries instead of 500.
+  A larger directory was cut off at the 500th contact even though the cache on
+  disk held every entry.
 
 ## [0.2.4] - 2026-12-09
 
