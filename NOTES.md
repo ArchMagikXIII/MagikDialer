@@ -141,9 +141,22 @@ That function now has coverage: `tests/panel_js_test.js` reads
 the script reaches for exist in the markup, and runs `renderContacts()` under
 node with a stub DOM - 1000 contacts render 200 rows with the button visible,
 the next page 400, a search of 11 matches renders 11 with the button hidden, a
-short book renders all 50, and a contact name and number are escaped. 22
-checks, run by CI. Deliberately breaking `CONTACT_ROWS` to 0 or renaming
-`id="morecontacts"` makes it fail, so it is not just a smoke run. The page in
+short book renders all 50, and a contact name and number are escaped.
+
+The same harness now drives the rest of the rendering: the inbox draws one row
+per conversation with its unread badge and escaped peer, and says so when a
+search matches nothing; an open thread shows in/out bubbles, a pending message,
+the empty state, the summary and a busy `ai` button, scrolls to the newest
+message, and leaves a reader's scroll position alone when the content did not
+change. The settings form is built from `ROWS`: 53 fields and 8 section
+headings, a password input for `account.password`, an unchecked checkbox for a
+false value, the stored `opus` choice selected, a capture field whose datalist
+holds `system default` and the dialer's device, an escaped value, and the
+config path. Its rebuild guard is pinned by changing a value without bumping
+`settingsGeneration` and asserting the old form survives. 45 checks, run by CI.
+Deliberately breaking `CONTACT_ROWS` to 0, renaming `id="morecontacts"`,
+dropping the rebuild guard, forcing every bubble to `in`, or removing the
+scroll-to-bottom each make it fail, so it is not just a smoke run. The page in
 a real browser was still not looked at - this machine has no browser of any
 kind and `gui_smoke` drives only the QML panel - so the button's look is
 unverified.
@@ -151,7 +164,8 @@ unverified.
 ### Verified
 
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
-panel 88 and stress 3 all pass on this tree.
+panel 88 and stress 3 all pass on this tree, as do the 45 checks in
+`tests/panel_js_test.js`.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)
 

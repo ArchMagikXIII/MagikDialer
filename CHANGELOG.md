@@ -48,12 +48,19 @@ extension, and a ring you can hear while the call is placed.
   filled-in config, an unknown key and a changed default fail naming their
   keys, that no configured value appears in the output, and that a file that
   is not a zip is refused instead of being read as an APK with no asset.
-- `tests/panel_js_test.js` (22 checks under node) now covers the browser page's
+- `tests/panel_js_test.js` (45 checks under node) now covers the browser page's
   inline script, which nothing loaded before: it parses, every element id the
-  script reaches for exists in the markup, the escaper covers markup and quotes,
-  and `renderContacts()` pages a 1000-entry book 200 rows at a time, reports how
-  many it left out, shows and hides the button, and still pages search results.
-  It runs in CI.
+  script reaches for exists in the markup, and the escaper covers markup and
+  quotes. `renderContacts()` pages a 1000-entry book 200 rows at a time, reports
+  how many it left out, shows and hides the button, and still pages search
+  results. The inbox renders one row per conversation with its unread badge and
+  escapes its peer, an open thread shows bubbles on the right side, a pending
+  message, the empty state, the summary and a button busy while one is made,
+  and it scrolls to the newest message without moving a reader who is already
+  there. The settings form draws one control per field, a password input for a
+  secret, the stored choice and the device list, and is only rebuilt when the
+  dialer sends a new settings object, so half-typed values survive a poll. It
+  runs in CI.
 - The panel now receives a phone book of 40000 entries where it used to stop
   at 1 MiB of a single protocol line, which truncated the `contacts` JSON and
   silently dropped entries: the 40001-entry panel test got 24643 back until

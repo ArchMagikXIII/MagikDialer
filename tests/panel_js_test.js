@@ -5,8 +5,9 @@
 //
 // The page carries one inline script and no test framework, so this reads
 // `gui/panel.html`, parses the script, checks that every element id it reaches
-// for exists in the markup, and runs `renderContacts()` against a stub DOM to
-// pin the paging that keeps a 40000-entry directory from building 40000 rows.
+// for exists in the markup, and runs the rendering functions against a stub DOM:
+// the contact paging that keeps a 40000-entry directory from building 40000
+// rows, the inbox and one open thread, and the settings form's rebuild guard.
 // `tests/panel_test.sh` covers the HTTP API and `tests/gui_smoke.sh` the QML
 // panel; neither loads this file, which is why it is checked here.
 "use strict";
@@ -78,6 +79,9 @@ function node(id) {
   if (!nodes[id]) {
     nodes[id] = {
       textContent: "",
+      innerHTML: "",
+      scrollTop: 0,
+      scrollHeight: 0,
       disabled: false,
       classList: {
         hidden: null,
@@ -161,6 +165,205 @@ S.contacts = [{ name: "A & B <script>", number: '12"3' }];
 render();
 check("a contact is escaped into its row", !listHTML.includes("<script>") && listHTML.includes("&amp;"), listHTML);
 check("a number's quote is escaped", listHTML.includes("&quot;"), listHTML);
+
+console.log("== the inbox and one thread ==");
+const fmtTime = lift("function fmtTime(", "function fmtDuration(");
+const threadsSource = slice("function renderThreads(", "function renderCalls(");
+const threadHTML = {};
+const renderedThreads = {};
+const threadNode = (sel) => node(sel.replace(/^#/, ""));
+const { renderThreads, renderThread } = new Function(
+  "S",
+  "$",
+  "setHTML",
+  "esc",
+  "fmtTime",
+  "rendered",
+  `${threadsSource}\nreturn { renderThreads, renderThread };`,
+)(S, threadNode, (sel, markup) => {
+  renderedThreads[sel] = markup;
+  threadHTML[sel] = markup;
+}, esc, fmtTime, renderedThreads);
+
+S.threads = [
+  { peer: "alice", last: "see you at 5", unread: 2, at: Date.now() },
+  { peer: "bob", last: "ok", unread: 0, at: Date.now() },
+];
+S.threadQuery = "";
+renderThreads();
+check(
+  "a conversation renders one row",
+  (threadHTML["#threadlist"].match(/<li data-peer=/g) || []).length === 2,
+  threadHTML["#threadlist"],
+);
+check(
+  "an unread count is badged",
+  threadHTML["#threadlist"].includes('<span class="unread">2</span>'),
+  threadHTML["#threadlist"],
+);
+
+S.threads = [{ peer: 'a<b"c', last: "x", unread: 0, at: Date.now() }];
+renderThreads();
+check(
+  "a peer is escaped into its row",
+  threadHTML["#threadlist"].includes("&lt;b&quot;c") && !threadHTML["#threadlist"].includes("a<b"),
+  threadHTML["#threadlist"],
+);
+
+S.threads = [];
+S.threadQuery = "nobody";
+renderThreads();
+check(
+  "a search with no conversation says so",
+  threadHTML["#threadlist"] === '<li class="muted">no conversations match</li>',
+  threadHTML["#threadlist"],
+);
+
+S.openPeer = "";
+renderThread();
+check(
+  "with no thread open the index is shown",
+  node("msgs-index").classList.hidden === false && node("msgs-thread").classList.hidden === true,
+  `index hidden=${node("msgs-index").classList.hidden} thread hidden=${node("msgs-thread").classList.hidden}`,
+);
+
+S.openPeer = "alice";
+S.threadItems = [
+  { dir: "in", text: "hi there", at: Date.now() },
+  { dir: "out", text: "hello", at: Date.now() },
+];
+S.pending = [{ text: "on my way" }];
+node("bubbles").scrollHeight = 640;
+renderThread();
+check("opening a thread names the peer", node("threadpeer").textContent === "alice", node("threadpeer").textContent);
+check(
+  "each message is a bubble on its own side",
+  threadHTML["#bubbles"].includes('class="bubble in"') && threadHTML["#bubbles"].includes('class="bubble out"'),
+  threadHTML["#bubbles"],
+);
+check(
+  "a message still being sent is shown as pending",
+  threadHTML["#bubbles"].includes('class="bubble out pending"') && threadHTML["#bubbles"].includes("on my way"),
+  threadHTML["#bubbles"],
+);
+check(
+  "a new thread scrolls to its newest message",
+  node("bubbles").scrollTop === 640,
+  String(node("bubbles").scrollTop),
+);
+
+node("bubbles").scrollTop = 0;
+renderThread();
+check(
+  "an unchanged thread keeps the reader's scroll position",
+  node("bubbles").scrollTop === 0,
+  String(node("bubbles").scrollTop),
+);
+
+S.threadItems = [];
+S.pending = [];
+S.summaryText = "a summary";
+S.summarising = true;
+renderThread();
+check(
+  "an empty thread says to say something",
+  threadHTML["#bubbles"].includes("no messages yet"),
+  threadHTML["#bubbles"],
+);
+check(
+  "a summary is shown above the thread",
+  node("summary").classList.hidden === false && node("summary").textContent === "a summary",
+  `hidden=${node("summary").classList.hidden} text=${node("summary").textContent}`,
+);
+check(
+  "the ai button is busy while a summary is made",
+  node("threadai").textContent === "…" && node("threadai").disabled === true,
+  `text=${node("threadai").textContent} disabled=${node("threadai").disabled}`,
+);
+
+console.log("== the settings form ==");
+const rowsSource = slice("const ROWS", "const S = {");
+const settingsSource = slice("function settingValue(", "function render()");
+const form = {};
+const settings = new Function(
+  "S",
+  "$",
+  "esc",
+  `${rowsSource}\nlet builtSettings = -1;\n${settingsSource}\nreturn { renderSettings, ROWS, built: () => builtSettings };`,
+)(S, (sel) => node(sel.replace(/^#/, "")), esc);
+const { ROWS, renderSettings } = settings;
+
+const fieldCount = ROWS.filter((row) => !row.section).length;
+const sectionCount = ROWS.filter((row) => row.section).length;
+S.settingsValues = {
+  "server.register": "false",
+  "audio.codec": "opus",
+  "account.password": "s3cret",
+  "account.display_name": 'a"b<c',
+};
+S.settingsGeneration = 1;
+S.configPath = "/tmp/dialer.toml";
+S.captureDevices = [{ name: "hw:1", description: "USB mic" }];
+S.playbackDevices = [];
+renderSettings();
+const formHTML = () => node("form").innerHTML;
+check(
+  `the ${fieldCount} fields and ${sectionCount} sections become one row each`,
+  (formHTML().match(/class="fieldrow"/g) || []).length === fieldCount &&
+    (formHTML().match(/<h3>/g) || []).length === sectionCount,
+  `${(formHTML().match(/class="fieldrow"/g) || []).length} rows, ` +
+    `${(formHTML().match(/<h3>/g) || []).length} headings`,
+);
+check(
+  "a secret field is a password input",
+  formHTML().includes('type="password" data-kind="text" data-key="account.password"'),
+  "account.password control",
+);
+check(
+  "a false checkbox is unchecked",
+  /data-key="server\.register"(?! checked)/.test(formHTML()) &&
+    !/data-key="server\.register" checked/.test(formHTML()),
+  "server.register control",
+);
+check(
+  "a choice selects the stored value",
+  formHTML().includes('<option value="opus" selected>opus</option>'),
+  "audio.codec control",
+);
+check(
+  "a device field offers the default and the dialer's devices",
+  formHTML().includes('list="devices-capture"') &&
+    formHTML().includes('<datalist id="devices-capture">') &&
+    formHTML().includes('<option value="">system default</option>') &&
+    formHTML().includes('<option value="hw:1">USB mic</option>'),
+  "audio.capture_device control",
+);
+check(
+  "a value is escaped into its input",
+  formHTML().includes('value="a&quot;b&lt;c"') && !formHTML().includes('value="a"b'),
+  "account.display_name control",
+);
+check(
+  "the form says where the config is read from",
+  node("configpath").textContent === "config: /tmp/dialer.toml",
+  node("configpath").textContent,
+);
+
+S.settingsValues["server.local_ip"] = "10.0.0.9";
+renderSettings();
+check(
+  "the same generation is not rebuilt, so half-typed values survive",
+  !formHTML().includes("10.0.0.9"),
+  "rebuilt on an unchanged generation",
+);
+S.settingsGeneration += 1;
+renderSettings();
+check(
+  "a new generation rebuilds it",
+  formHTML().includes('value="10.0.0.9"'),
+  "stale form after a new generation",
+);
+check("only a new generation reaches the page", settings.built() === S.settingsGeneration, String(settings.built()));
 
 console.log("");
 console.log(`passed: ${pass} failed: ${fail}`);
