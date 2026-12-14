@@ -80,3 +80,9 @@ jobs:
       # each, which is about 32 s.
       - name: Stress suite (concurrent calls, shared allocator)
         run: bash tests/stress_test.sh
+
+      # An APK is not built here, but the gate that checks one must not rot:
+      # this builds blank and filled-in APKs in a temp dir and asserts the
+      # gate passes the first and fails the second without echoing values.
+      - name: Android bundled-config gate self-test
+        run: bash packaging/android/test-check-bundled-config.sh

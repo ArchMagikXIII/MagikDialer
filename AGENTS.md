@@ -34,6 +34,7 @@ bash tests/tcp_test.sh                         # TCP/TLS/Opus/glare against test
 bash tests/panel_test.sh                       # loopback panel HTTP API, token and origin checks
 bash tests/stress_test.sh                      # concurrent calls sharing an allocator
 bash tests/gui_smoke.sh                        # drives the real panel UI (needs a display)
+bash packaging/android/test-check-bundled-config.sh  # APK config gate, needs python3
 ```
 
 The shell suites start their own fake servers and need `python3`, `openssl`,
@@ -60,7 +61,7 @@ need only `zig fmt --check` plus the suite that asserts what you touched
 | `src/config.zig`, `src/toml.zig`, `src/settings.zig`, `src/util.zig` | config parsing and validation, TOML, runtime settings, small helpers |
 | `src/devices.zig`, `src/video.zig`, `src/win_audio.zig` | device listing, H.264 video via ffmpeg, the WASAPI backend |
 | `src/panel.zig`, `gui/shell.qml`, `gui/panel.html` | the loopback panel server and the two frontends |
-| `tests/` | the fake SIP servers and the shell suites; `packaging/make-dist.sh` builds tarballs |
+| `tests/` | the fake SIP servers and the shell suites; `packaging/make-dist.sh` builds tarballs, `packaging/android/` holds the APK config gate and Android handoff notes |
 
 ## Conventions
 
@@ -91,8 +92,15 @@ need only `zig fmt --check` plus the suite that asserts what you touched
   (tag on `428042d`, checksum pin `0b79ca9`), whose four tarballs
   (x86_64/aarch64 Linux, x86_64 Windows, aarch64 macOS) and `SHA256SUMS`
   published cleanly.
-- Test counts on this tree: unit 140, integration 139, TCP 124, panel 86,
-  stress 3, `gui_smoke` 11 checks.
+- Test counts on this tree: unit 140, integration 139, TCP 124, panel 88,
+  stress 3, `gui_smoke` 11 checks, and 14 checks in the Android
+  bundled-config gate's self-test.
+- There is no Android project here. `packaging/android/README.md` records what
+  the `0.2.20` APK (debug-signed, arm64 only, live `assets/dialer.toml`) was
+  built with and which sources are missing, and
+  `packaging/android/check-bundled-config.sh` fails an APK whose bundled
+  config carries real settings. Both are run by CI; neither can build an APK,
+  which needs the original Android tree, the SDK/NDK and a keystore.
 - `packaging/PKGBUILD` is at `pkgver=0.2.5` but still carries the `0.2.4`
   sums, so `makepkg -f` will refuse until the `v0.2.5` `SHA256SUMS` is pinned;
   `.SRCINFO` is generated from it with `makepkg --printsrcinfo`. `makepkg -f`
@@ -164,3 +172,6 @@ dated `CHANGELOG.md` heading; update the tarball names in `README.md` and the
 version assertion in `tests/integration_test.sh`; commit `Release <version>`,
 tag, push, and wait for the release workflow; then pin the published
 `SHA256SUMS`, regenerate `.SRCINFO`, run `makepkg -f`, and commit the pin.
+An Android APK is not part of a release; if one is handed out, run
+`packaging/android/check-bundled-config.sh` on it first and ship it only when
+the gate passes.

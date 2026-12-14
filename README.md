@@ -33,6 +33,11 @@ $ voipdialer calls
   applied to the call it addresses, active or parked, and answered with SDP.
   When both sides re-INVITE at once, the far end's offer is answered
   `491 Request Pending` and ours is retried after a random wait.
+- **Local call tones** — an outgoing call plays a configurable ringback
+  (`dial.ringback`, cadence `ringback_on_secs`/`ringback_off_secs`) and an
+  incoming call a shorter ring tone (`dial.ringtone`). `180 Ringing` carries no
+  audio and a PBX often sends no early media, so without these the line is
+  silent until someone answers. Both use the configured output device.
 - **Session timers (RFC 4028)** — every INVITE offers `Session-Expires` with
   `refresher=uac` and honours the server's interval (raising ours after a
   `422`); the refresh is an in-dialog re-INVITE at half the interval, and a
@@ -626,16 +631,19 @@ confirm the signalling and RTP path.
 zig build test                 # 140 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 139 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 124 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect, including a mid-call drop (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 86 checks driving the browser panel's HTTP API, token, origin and busy-port checks included
+bash tests/panel_test.sh       # 88 checks driving the browser panel's HTTP API, token, origin, busy-port and 5000-contact checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
+bash packaging/android/test-check-bundled-config.sh  # 14 checks on the APK config gate
 ```
 
 The same list runs in CI (`.github/workflows/ci.yml`) on every push and pull
 request, minus `gui_smoke.sh`, which needs a desktop session and skips itself.
 The scripts use `.toolchain/zig/zig` when the checkout has it and `zig` on
-`PATH` otherwise, which is what CI installs.
+`PATH` otherwise, which is what CI installs. The last line tests the gate that
+rejects an Android APK carrying a filled-in `assets/dialer.toml`; it builds the
+APKs it needs in a temp directory, so it needs only `python3`.
 
 The integration suite (`tests/fake_sip_server.py`) speaks real SIP with MD5
 digest verification, answers INVITEs with SDP, streams a 440 Hz PCMU tone, and

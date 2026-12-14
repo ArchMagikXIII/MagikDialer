@@ -5,7 +5,7 @@ changed most recently, how it was verified, and what is known to be missing.
 User-facing documentation lives in `README.md`; this file is the record of
 decisions and state.
 
-Last updated: 2026-12-08.
+Last updated: 2026-12-14.
 
 ## Build and test
 
@@ -17,7 +17,7 @@ zig test src/main.zig -lc       # same tests, prints "All 140 tests passed"
 bash tests/integration_test.sh  # 139 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
-bash tests/panel_test.sh        # 73 checks, the browser panel's HTTP API
+bash tests/panel_test.sh        # 88 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 11 checks, real clicks/keys into the panel
 zig build check-windows         # compile-only Windows cross-build
@@ -41,6 +41,51 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   recordings and the real `dialer.toml` stay out of it (see `.gitignore`),
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
+
+## Latest increment: local call tones and a 5000-contact phone book (complete)
+
+Two related complaints from real use: a call was silent until the far end
+answered, and the panel only saw 500 of the cached phone book.
+
+### Why it was silent
+
+`placeCall()` blocks in the INVITE transaction until the final response, but
+the media session — and with it the `pacat`/WASAPI playback pipe — is only
+created after `200 OK`. A `180 Ringing` is a SIP message and the PBX sends no
+early media, so nothing reached the speaker during the ring. Incoming calls
+had the same gap: `180` went out, but the local output stayed quiet.
+
+`Endpoint.startTone()` now opens the configured output itself and runs an
+8 kHz/20 ms tone thread: 440 + 480 Hz at 12 % of full scale. `startRingback()`
+uses `dial.ringback_on_secs`/`dial.ringback_off_secs` (default 2/4) and is
+called before the INVITE transaction waits; `startRingtone()` uses 1/2 for an
+incoming call. `placeCall()` has `defer self.stopTone()`, `clearPendingInvite()`
+stops a ring on answer/decline/CANCEL, and both code paths stop explicitly
+before `Session.start()` so the tone pipe and the call's playback pipe never
+overlap. A missing output device logs one warning and the call goes on
+silently; `audio.playback = false`, `dial.ringback = false` or
+`dial.ringtone = false` skips the respective tone. Because it lives in the
+endpoint, `call`, `ipc`, the daemon and both panels behave the same.
+
+Two focused harnesses ran against the fake server with a stand-in `pacat`
+that captured stdin. An unanswered outgoing call produced 3.02 s of audio,
+1.98 s non-silent, peak 3960 (the expected 12 % scale). An incoming call to
+the daemon produced tone runs of 0.00-1.00 s and 3.00-3.02 s, with 1.5-2.5 s
+quiet: the 1 s on, 2 s off cadence, cut at the 3 s decline. The shell suites
+run with `playback = false`, so they do not cover the tones themselves.
+
+### The contacts cap
+
+`ipcContacts()` stopped after 500 entries; that is the list the panels filter,
+so a directory of 41010 entries looked smaller than the cache on disk. The cap
+is now 5000. The 32 MiB fetch limit and the 8 MiB cache read were already
+large enough for it. The panel suite writes a 5001-entry cache and asserts the
+page receives exactly 5000 entries through the HTTP command/poll path.
+
+### Verified
+
+`zig build`, `zig fmt --check`, 140 unit tests, integration 139, TCP 124,
+panel 88 and stress 3 all pass on this tree.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)
 
