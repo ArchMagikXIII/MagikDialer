@@ -134,12 +134,19 @@ measurement above needed only the cache.
 The page itself drew one `<li>` per entry, so a full directory would build
 40000 rows on every poll. It now renders the first 200 matches, says
 `first 200 shown` and reveals a `show more contacts` button for the next 200;
-a search resets it, and a fresh `contacts` snapshot does too. That function
-was checked by extracting `renderContacts()` and running it under node with a
-stub DOM: 1000 contacts render 200 rows with the button visible, 50 render all
-50 with it hidden, and the caption text is as above. The page in a real
-browser was not looked at - this machine has no Chrome and `gui_smoke` drives
-only the QML panel - so the button's look is unverified.
+a search resets it, and a fresh `contacts` snapshot does too.
+
+That function now has coverage: `tests/panel_js_test.js` reads
+`gui/panel.html`, parses its one inline script, checks that all 55 element ids
+the script reaches for exist in the markup, and runs `renderContacts()` under
+node with a stub DOM - 1000 contacts render 200 rows with the button visible,
+the next page 400, a search of 11 matches renders 11 with the button hidden, a
+short book renders all 50, and a contact name and number are escaped. 22
+checks, run by CI. Deliberately breaking `CONTACT_ROWS` to 0 or renaming
+`id="morecontacts"` makes it fail, so it is not just a smoke run. The page in
+a real browser was still not looked at - this machine has no browser of any
+kind and `gui_smoke` drives only the QML panel - so the button's look is
+unverified.
 
 ### Verified
 

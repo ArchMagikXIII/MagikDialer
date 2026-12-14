@@ -75,6 +75,13 @@ jobs:
       - name: Panel suite (loopback HTTP API, token and origin checks)
         run: bash tests/panel_test.sh
 
+      # The browser page is one inline script and no browser harness loads it,
+      # so this checks that it parses, that every element id it reaches for
+      # exists, and that the contact list pages instead of drawing every row.
+      # `node` is preinstalled on the runner.
+      - name: Browser panel script (node)
+        run: node tests/panel_js_test.js
+
       # Every thread in a dialer allocates through one allocator, so sharing it
       # wrongly only shows under concurrent load; four processes place 45 calls
       # each, which is about 32 s.
