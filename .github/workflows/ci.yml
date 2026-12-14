@@ -82,6 +82,12 @@ jobs:
       - name: Browser panel script (node)
         run: node tests/panel_js_test.js
 
+      # Same reason, for the QML panel: its functions are lifted out of
+      # shell.qml and run against stub properties, so the commands it sends and
+      # the lines it applies are checked without Quickshell or a display.
+      - name: QML panel script (node)
+        run: node tests/qml_js_test.js
+
       # Every thread in a dialer allocates through one allocator, so sharing it
       # wrongly only shows under concurrent load; four processes place 45 calls
       # each, which is about 32 s.

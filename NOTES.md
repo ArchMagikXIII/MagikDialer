@@ -205,11 +205,46 @@ a real browser was still not looked at - this machine has no browser of any
 kind and `gui_smoke` drives only the QML panel - so the button's look is
 unverified.
 
+The QML panel had no check of its own logic, although `gui/shell.qml` holds
+the same kind of code behind its bindings. `tests/qml_js_test.js` lifts the
+root item's 41 functions out of the file and evaluates each as an expression
+inside `with (scope)`: the root properties are a stub object, so `notice = ...`
+lands on the stub exactly as a QML property write would, and `inCall`,
+`dialing` and `busy` are getters over `callState` the way the `readonly`
+bindings are. The extraction brace-matches the body while skipping strings,
+comments and regular expressions, the last because `escapeHtml`'s
+`replace(/"/g, "&quot;")` would otherwise look like the start of a string.
+170 checks: escaping and `markWords` (the accent span, every occurrence, a
+case-insensitive match that keeps the transcript's own text, escaped markup);
+`clock`, `fmtTime`, `fmtDay` and `fmtDuration` against a stub `Qt`;
+`settingValue`, the device picker, `setSetting` replacing the map instead of
+mutating it, the bool toggle, the choice cycle and `saveSettings` sending the
+whole map only once the settings arrived; the dial pad (a digit appends, a key
+mid-call is a `dtmf` tone, backspace, an empty number is not called), hangup,
+swap and a trimmed transfer that clears its field; the tabs and the three
+refresh commands, including an inbox and a calls search; `resolveComposed`,
+the composer, `sendSms` queueing a draft and clearing it, `dropPending`, and a
+summary asked for once; `toggleCall` opening and closing a transcript;
+`probeMicrophone` and `quitPanel` guarding their second call; the position
+clamp against the card and window size, a saved file read once, a mangled one
+left in the corner; and every line `handleLine` accepts - state (including a
+waiting call keeping the banner and a finished call refreshing), settings,
+contacts, threads and history, a transcript for another call dropped and an
+empty one explained, the probe, a stored message no longer pending, sync and
+summary, `ready`, `incoming_call`, `message`, `message_sent` with and without
+delivery, `message_failed`, and the eight events that only set a notice.
+Deliberately dropping `|| waiting`, not reloading an open thread on a message,
+keeping a stored message pending, ignoring the calls search, unclamping the
+right edge, or answering a transcript for another call each make it fail. The
+items themselves - layout, the restart budget in the `Process` handlers, the
+position file - are still only exercised by `gui_smoke.sh` over a real
+display.
+
 ### Verified
 
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
 panel 88 and stress 3 all pass on this tree, as do the 157 checks in
-`tests/panel_js_test.js`.
+`tests/panel_js_test.js` and the 170 in `tests/qml_js_test.js`.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)
 

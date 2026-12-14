@@ -638,6 +638,7 @@ bash tests/panel_test.sh       # 88 checks driving the browser panel's HTTP API,
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
 node tests/panel_js_test.js    # 157 checks on the browser page's script: parses, every element id exists, escaping, contact paging, the inbox and a thread, the calls list and a transcript, the settings form, the lines the dialer sends, tab switching, the wired buttons and polling (needs node)
+node tests/qml_js_test.js      # 170 checks on the QML panel's script: parses, the settings form, dial pad, tabs, threads and messages, the calls list, panel position, and every line the dialer sends (needs node)
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
 bash packaging/android/test-check-bundled-config.sh  # 23 checks on the APK config gate
 ```
