@@ -34,6 +34,7 @@ bash tests/tcp_test.sh                         # TCP/TLS/Opus/glare against test
 bash tests/panel_test.sh                       # loopback panel HTTP API, token and origin checks
 bash tests/stress_test.sh                      # concurrent calls sharing an allocator
 bash tests/gui_smoke.sh                        # drives the real panel UI (needs a display)
+bash tests/installed_panel_test.sh             # the installed panel: named config, baked path, restart (needs ./install.sh and a display)
 node tests/panel_js_test.js                    # 157 checks on the browser page's script (needs node)
 node tests/qml_js_test.js                      # 184 checks on the QML panel's script (needs node)
 bash packaging/android/test-check-bundled-config.sh  # APK config gate, needs python3
@@ -46,7 +47,9 @@ is the total; the counts below are what a healthy tree reports.
 
 Run the whole suite after touching `src/endpoint.zig`, `src/sdp.zig`,
 `src/transport.zig` or either fake server; a change to `gui/shell.qml` needs
-`node tests/qml_js_test.js`, and to its layout or items `gui_smoke.sh` too. Doc-only or version-only changes
+`node tests/qml_js_test.js`, and to its layout or items `gui_smoke.sh` too;
+`tests/installed_panel_test.sh` is the one to run after `./install.sh` or a
+change to `install.sh`'s path handling. Doc-only or version-only changes
 need only `zig fmt --check` plus the suite that asserts what you touched
 (usually integration, for the version string).
 
@@ -96,7 +99,8 @@ need only `zig fmt --check` plus the suite that asserts what you touched
   (x86_64/aarch64 Linux, x86_64 Windows, aarch64 macOS) and `SHA256SUMS`
   published cleanly.
 - Test counts on this tree: unit 141, integration 139, TCP 124, panel 88,
-  stress 3, `gui_smoke` 11 checks, 157 checks on the browser page's script
+  stress 3, `gui_smoke` 11 checks, `installed_panel_test` 11 checks, 157
+  checks on the browser page's script
   (`tests/panel_js_test.js`, needs `node`), 184 on the QML panel's script
   (`tests/qml_js_test.js`, needs `node`), and 23 checks in the Android
   bundled-config gate's self-test.

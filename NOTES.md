@@ -20,12 +20,13 @@ bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INV
 bash tests/panel_test.sh        # 88 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 11 checks, real clicks/keys into the panel
+bash tests/installed_panel_test.sh  # 11 checks, the installed panel and its child
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
 packaging/make-dist.sh          # release tarballs for four targets + SHA256SUMS
 ```
 
-All of it except `gui_smoke.sh` runs in CI (`.github/workflows/ci.yml`) on
+All of it except the two panel suites runs in CI (`.github/workflows/ci.yml`) on
 every push and pull request. The test scripts use `.toolchain/zig/zig`
 when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
 
@@ -252,7 +253,11 @@ exercised by `gui_smoke.sh` over a real display.
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
 panel 88 and stress 3 all pass on this tree, as do the 157 checks in
 `tests/panel_js_test.js` and the 184 in `tests/qml_js_test.js`, and
-`gui_smoke` passed 11 of 11 against the refactored panel.
+`gui_smoke` passed 11 of 11 against the refactored panel, and
+`tests/installed_panel_test.sh` passed 11 of 11 on the installed copy
+(`./install.sh`, ReleaseSafe): named config loaded, the baked binary spawned
+as the dialer, layout reported on the Dial tab, a killed dialer replaced by a
+different process, nothing left behind and no QML errors.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)
 

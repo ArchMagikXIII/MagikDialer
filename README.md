@@ -637,6 +637,7 @@ bash tests/tcp_test.sh         # 124 end-to-end checks over TCP, TLS, Opus, SRTP
 bash tests/panel_test.sh       # 88 checks driving the browser panel's HTTP API, token, origin, busy-port and 40000-contact checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
+bash tests/installed_panel_test.sh  # 11 checks on the installed panel: named config, baked binary path, layout, a killed dialer restarted, nothing left behind (needs ./install.sh and a session)
 node tests/panel_js_test.js    # 157 checks on the browser page's script: parses, every element id exists, escaping, contact paging, the inbox and a thread, the calls list and a transcript, the settings form, the lines the dialer sends, tab switching, the wired buttons and polling (needs node)
 node tests/qml_js_test.js      # 184 checks on the QML panel's script: parses, the settings form, dial pad, tabs, threads and messages, the calls list, panel position, the dialer's restart budget, and every line the dialer sends (needs node)
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
@@ -685,13 +686,18 @@ authenticate the caller's packets with its own SRTP implementation, so both
 directions are verified end to end. A final case has the server drop the
 connection mid-session and checks that the dialer reconnects and re-registers.
 
-The GUI suite (`tests/gui_smoke.sh`) is the only one that needs a desktop: it
+The GUI suites are the only ones that need a desktop. `tests/gui_smoke.sh`
 starts the panel against a throwaway config with registration and audio off,
 then uses `swaymsg` to place the cursor and `ydotool`/`wtype` to click and type.
 It checks that the panel comes up, that `+ new message` opens and Escape
 collapses the compose field, that the `×` and `Ctrl+Q` close the panel, and that
-nothing is left running. Without those tools (or outside a sway session) it
-skips instead of failing. How the tools are obtained is in `NOTES.md`.
+nothing is left running. `tests/installed_panel_test.sh` checks the copy
+`./install.sh` put on the machine rather than the checkout: `qs -c voipdialer`
+with a scratch `XDG_CONFIG_HOME` and a loopback config has to load the installed
+named config, spawn the binary path baked into it, report its first layout on
+the Dial tab, replace a killed dialer with a different process, and leave no
+child behind at exit. Without a session, `qs` or an install, both skip instead
+of failing. How the tools are obtained is in `NOTES.md`.
 
 The panel suite (`tests/panel_test.sh`) needs no desktop: it starts the fake PBX
 and `voipdialer panel`, then drives the loopback HTTP API the page uses — the
