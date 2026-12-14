@@ -463,16 +463,23 @@ function renderDial() {
   $("#callinfo").textContent = text;
 }
 
+// The phone book can hold 40000 entries and every row is a DOM node, so the
+// list renders a page of them and the search box is the way into the rest.
+// Without the cut, a full PBX directory locks the page up for seconds on every
+// poll that carries it.
+const CONTACT_ROWS = 200;
+
 function renderContacts() {
   const query = S.search.trim().toLowerCase();
   const shown = S.contacts.filter((c) =>
     !query || c.name.toLowerCase().includes(query) || c.number.toLowerCase().includes(query));
-  setHTML("#contactlist", shown.map((c) =>
+  setHTML("#contactlist", shown.slice(0, CONTACT_ROWS).map((c) =>
     '<li data-number="' + esc(c.number) + '">' +
       '<span class="name">' + esc(c.name || c.number) + "</span>" +
       '<span class="tail">' + esc(c.number) + "</span>" +
     "</li>").join(""));
-  $("#contactmeta").textContent = shown.length + " of " + S.contacts.length + " contacts" +
+  const more = shown.length > CONTACT_ROWS ? ", first " + CONTACT_ROWS + " shown" : "";
+  $("#contactmeta").textContent = shown.length + " of " + S.contacts.length + " contacts" + more +
     (S.syncing ? " · syncing…" : "");
   $("#sync").disabled = S.syncing;
 }

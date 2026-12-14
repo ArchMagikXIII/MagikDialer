@@ -48,14 +48,21 @@ extension, and a ring you can hear while the call is placed.
   filled-in config, an unknown key and a changed default fail naming their
   keys, that no configured value appears in the output, and that a file that
   is not a zip is refused instead of being read as an APK with no asset.
-- The panel suite now loads a 5001-entry phone book and asserts the page
-  receives exactly 5000 contacts, so the cap is tested rather than implied.
+- The panel now receives a phone book of 40000 entries where it used to stop
+  at 1 MiB of a single protocol line, which truncated the `contacts` JSON and
+  silently dropped entries: the 40001-entry panel test got 24643 back until
+  `max_ipc_line` was raised to 16 MiB. A unit test pushes a 40000-entry line
+  through the dialer-to-panel pipe and asserts the last entry arrives.
 
 ### Changed
 
-- The phone book handed to the panels holds up to 5000 entries instead of 500.
-  A larger directory was cut off at the 500th contact even though the cache on
-  disk held every entry.
+- The phone book handed to the panels holds up to 40000 entries instead of
+  5000. The PBX directory this is sized against holds 41010 entries, so a
+  cap at 5000 still cut it off; the panel suite loads 40001 and asserts the
+  page receives exactly 40000.
+- The browser panel draws the first 200 matching contacts and says how many
+  it left out, instead of one DOM row per entry: the search box is the way to
+  the rest, and 40000 rows would stall the page on every poll.
 
 ## [0.2.4] - 2026-12-09
 

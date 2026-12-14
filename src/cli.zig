@@ -2763,7 +2763,10 @@ fn ipcContacts(allocator: std.mem.Allocator, cfg: *Config, out: anytype, query: 
         try writeJsonString(out, entry.number);
         try out.writeByte('}');
         shown += 1;
-        if (shown >= 5000) break;
+        // The PBX phone book is one 5.3 MB document of 41010 entries, so a cap
+        // below that truncates a directory people actually have. This is a
+        // guard against an unbounded cache, not a sensible working set.
+        if (shown >= 40000) break;
     }
     try out.writeAll("]}\n");
 }

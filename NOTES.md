@@ -13,7 +13,7 @@ Last updated: 2026-12-14.
 .zig-cache is disposable; the toolchain ships in .toolchain/zig/zig (0.14.1)
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
-zig test src/main.zig -lc       # same tests, prints "All 140 tests passed"
+zig test src/main.zig -lc       # same tests, prints "All 141 tests passed"
 bash tests/integration_test.sh  # 139 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
@@ -42,7 +42,7 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
-## Latest increment: local call tones and a 5000-contact phone book (complete)
+## Latest increment: local call tones and a 40000-contact phone book (complete)
 
 Two related complaints from real use: a call was silent until the far end
 answered, and the panel only saw 500 of the cached phone book.
@@ -78,13 +78,21 @@ run with `playback = false`, so they do not cover the tones themselves.
 
 `ipcContacts()` stopped after 500 entries; that is the list the panels filter,
 so a directory of 41010 entries looked smaller than the cache on disk. The cap
-is now 5000. The 32 MiB fetch limit and the 8 MiB cache read were already
-large enough for it. The panel suite writes a 5001-entry cache and asserts the
-page receives exactly 5000 entries through the HTTP command/poll path.
+is now 40000, above the whole 41010-entry PBX directory short of its last
+ten entries, rather than a working set that happens to fit a small exchange.
+The 32 MiB fetch limit and the 8 MiB cache read were already large enough.
+
+The panel suite writes a 40001-entry cache and asserts the page receives
+exactly 40000 entries through the HTTP command/poll path. Raising the cap
+exposed a second, silent cut: `readLoop()` in `panel.zig` stopped appending to
+a protocol line at 1 MiB, so the `contacts` line arrived truncated and the page
+got 24643 of 40000 entries with valid-looking JSON before it. The cap is now
+`max_ipc_line` at 16 MiB, and a unit test feeds a 40000-entry line through the
+dialer-to-panel pipe and asserts the last entry survives.
 
 ### Verified
 
-`zig build`, `zig fmt --check`, 140 unit tests, integration 139, TCP 124,
+`zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
 panel 88 and stress 3 all pass on this tree.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)

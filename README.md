@@ -216,9 +216,11 @@ wherever you like on the screen; the position is remembered for next time
   `transfer to` field once the call connects (the footer shows `held`, `rec`
   and `waiting <peer>`). `swap` appears when a second call is on hold behind
   the active one.
-- **Contacts** — the cached phone book with incremental search; picking an
-  entry fills the number field, and `sync` downloads `contacts.url` in the
-  background without freezing the panel.
+- **Contacts** — the cached phone book (up to 40000 entries) with incremental
+  search; picking an entry fills the number field, and `sync` downloads
+  `contacts.url` in the background without freezing the panel. The browser
+  page renders the first 200 matches and says so, because a row per contact
+  from a 40000-entry directory would stall the page.
 - **Msgs** — conversations with unread counts and the last line, one thread at
   a time with bubbles and a composer, plus a `call` shortcut and `ai` for a
   summary of the thread (produced off the UI thread). `+ new message` opens a
@@ -628,10 +630,10 @@ confirm the signalling and RTP path.
 ## Testing
 
 ```bash
-zig build test                 # 140 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
+zig build test                 # 141 unit tests: codecs, SRTP/SRTCP, framing, SIP, SDP, RTP, RTCP, config, store, contacts, HTTP, WAV, IPC, settings, devices, panel
 bash tests/integration_test.sh # 139 end-to-end checks against a fake UDP SIP server
 bash tests/tcp_test.sh         # 124 end-to-end checks over TCP, TLS, Opus, SRTP and reconnect, including a mid-call drop (4 report SKIP without a capture source)
-bash tests/panel_test.sh       # 88 checks driving the browser panel's HTTP API, token, origin, busy-port and 5000-contact checks included
+bash tests/panel_test.sh       # 88 checks driving the browser panel's HTTP API, token, origin, busy-port and 40000-contact checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
