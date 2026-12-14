@@ -35,7 +35,7 @@ bash tests/panel_test.sh                       # loopback panel HTTP API, token 
 bash tests/stress_test.sh                      # concurrent calls sharing an allocator
 bash tests/gui_smoke.sh                        # drives the real panel UI (needs a display)
 node tests/panel_js_test.js                    # 157 checks on the browser page's script (needs node)
-node tests/qml_js_test.js                      # 170 checks on the QML panel's script (needs node)
+node tests/qml_js_test.js                      # 184 checks on the QML panel's script (needs node)
 bash packaging/android/test-check-bundled-config.sh  # APK config gate, needs python3
 ```
 
@@ -97,7 +97,7 @@ need only `zig fmt --check` plus the suite that asserts what you touched
   published cleanly.
 - Test counts on this tree: unit 141, integration 139, TCP 124, panel 88,
   stress 3, `gui_smoke` 11 checks, 157 checks on the browser page's script
-  (`tests/panel_js_test.js`, needs `node`), 170 on the QML panel's script
+  (`tests/panel_js_test.js`, needs `node`), 184 on the QML panel's script
   (`tests/qml_js_test.js`, needs `node`), and 23 checks in the Android
   bundled-config gate's self-test.
 - There is no Android project here. `packaging/android/README.md` records what

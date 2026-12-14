@@ -123,7 +123,8 @@ const expected = [
   "toggleCall", "openThread", "startCompose", "resolveComposed", "openComposed",
   "sendSms", "dropPending", "requestSummary", "clock", "fmtTime", "fmtDay",
   "fmtDuration", "clampPanelX", "clampPanelY", "loadPanelPosition",
-  "savePanelPosition", "commitPanelPosition", "handleLine",
+  "savePanelPosition", "commitPanelPosition", "handleLine", "dialerStarted",
+  "dialerStopped",
 ];
 const names = new Set(functions.map((f) => f.name));
 const missing = expected.filter((n) => !names.has(n));
@@ -202,6 +203,7 @@ function makeScope() {
     reloading: false,
     // What the shell and the dialer hand the panel.
     proc,
+    binPath: "/opt/voipdialer/bin/voipdialer",
     Qt,
     root: { accent: "#89b4fa" },
     window: { width: 1920, height: 1080 },
@@ -222,6 +224,22 @@ function makeScope() {
       restarts: 0,
       restart() {
         this.restarts += 1;
+      },
+    },
+    restartTimer: {
+      starts: 0,
+      restart() {
+        this.starts += 1;
+      },
+    },
+    healthyTimer: {
+      starts: 0,
+      stops: 0,
+      restart() {
+        this.starts += 1;
+      },
+      stop() {
+        this.stops += 1;
       },
     },
     console: {
@@ -500,6 +518,58 @@ check("clicking it again closes it", scope.openCall === "" && scope.callText ===
 check("closing sends nothing", written().length === 0);
 api.toggleCall();
 check("an id-less row toggles nothing harmful", scope.openCall === "", scope.openCall);
+
+console.log("== the dialer process coming and going ==");
+fresh();
+api.dialerStarted();
+check("a dialer that comes up is asked for everything", written().join(",") === "contacts,threads,history", written().join(","));
+check("and the restart budget starts refilling", scope.healthyTimer.starts === 1, String(scope.healthyTimer.starts));
+
+fresh();
+scope.registered = true;
+scope.callState = "active";
+scope.incoming = true;
+api.dialerStopped();
+check(
+  "a stopped dialer is no longer shown as up",
+  scope.registered === false && scope.callState === "idle" && scope.incoming === false,
+  `${scope.registered}/${scope.callState}/${scope.incoming}`,
+);
+check("the health timer stops with it", scope.healthyTimer.stops === 1, String(scope.healthyTimer.stops));
+check("the first stop is retried", scope.restarts === 1 && scope.restartTimer.starts === 1, String(scope.restarts));
+check("and says so", scope.notice === "dialer stopped - restarting", scope.notice);
+
+fresh();
+scope.quitting = true;
+scope.restarts = 2;
+scope.notice = "sentinel";
+api.dialerStopped();
+check("a panel that is quitting does not restart the dialer", scope.restartTimer.starts === 0 && scope.restarts === 2, String(scope.restarts));
+check("and leaves its notice alone", scope.notice === "sentinel", scope.notice);
+
+fresh();
+scope.reloading = true;
+scope.restarts = 4;
+scope.notice = "sentinel";
+api.dialerStopped();
+check("a restart after a save is not a crash", scope.restarts === 0 && scope.restartTimer.starts === 1, String(scope.restarts));
+check("its flag is cleared", scope.reloading === false && scope.notice === "sentinel", scope.notice);
+
+fresh();
+for (let i = 0; i < 5; i += 1) api.dialerStopped();
+check("five stops in a row are five retries", scope.restarts === 5 && scope.restartTimer.starts === 5, `${scope.restarts}/${scope.restartTimer.starts}`);
+api.dialerStopped();
+check("the sixth is what stops the loop", scope.restartTimer.starts === 5, String(scope.restartTimer.starts));
+check(
+  "and the panel names the binary it gave up on",
+  scope.notice === "dialer keeps exiting - gave up (/opt/voipdialer/bin/voipdialer)",
+  scope.notice,
+);
+check(
+  "the process handler still calls both",
+  qml.includes("onRunningChanged: running ? root.dialerStarted() : root.dialerStopped()"),
+  "the handler no longer wires the two functions",
+);
 
 console.log("== the microphone probe and quitting ==");
 fresh();
