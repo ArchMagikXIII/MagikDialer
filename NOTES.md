@@ -2992,6 +2992,16 @@ control mode, so no SIP/audio code was duplicated in QML.
   named "VoIP Dialer (Terminal)".
 - Run from the checkout without installing:
   `VOIPDIALER_BIN=$PWD/zig-out/bin/voipdialer qs -p gui`.
+- The installed copy is checked the same way, without touching the real PBX:
+  with `XDG_CONFIG_HOME` over a scratch copy of the installed named config and
+  `VOIPDIALER_CONFIG` pointing at a loopback config with `register = false`,
+  `qs -c voipdialer` printed `Configuration Loaded`, spawned
+  `~/.local/bin/voipdialer ipc` (the path `install.sh` baked into the QML), and
+  drew the panel: its header with an offline dot, the Dial, Contacts, Msgs,
+  Calls and Setup tabs, the dial pad and a `ready` status line, read off a grim
+  capture on 2026-12-14. That also shows the lifted `dialerStarted()` and
+  `dialerStopped()` in a real session, not just under node. The panel and its
+  child were stopped afterwards; nothing registered with the PBX.
 
 ### Verification (2026-12-05)
 
