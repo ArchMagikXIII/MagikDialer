@@ -172,6 +172,7 @@
         <button id="sync">sync</button>
       </div>
       <ul class="list" id="contactlist"></ul>
+      <button id="morecontacts" class="hidden">show more contacts</button>
       <div class="muted" id="contactmeta"></div>
     </section>
 
@@ -304,7 +305,7 @@ const S = {
   registered: false, callState: "idle", peer: "", duration: 0,
   muted: false, held: false, recording: false, unread: 0,
   incoming: false, caller: "", notice: "", account: "", domain: "",
-  tab: "dial", search: "", contacts: [], threads: [], history: [],
+  tab: "dial", search: "", contactRows: 200, contacts: [], threads: [], history: [],
   historyQuery: "", threadQuery: "",
   callId: "", callText: "",
   openPeer: "", threadItems: [], composing: false, pending: [],
@@ -473,14 +474,16 @@ function renderContacts() {
   const query = S.search.trim().toLowerCase();
   const shown = S.contacts.filter((c) =>
     !query || c.name.toLowerCase().includes(query) || c.number.toLowerCase().includes(query));
-  setHTML("#contactlist", shown.slice(0, CONTACT_ROWS).map((c) =>
+  setHTML("#contactlist", shown.slice(0, S.contactRows).map((c) =>
     '<li data-number="' + esc(c.number) + '">' +
       '<span class="name">' + esc(c.name || c.number) + "</span>" +
       '<span class="tail">' + esc(c.number) + "</span>" +
     "</li>").join(""));
-  const more = shown.length > CONTACT_ROWS ? ", first " + CONTACT_ROWS + " shown" : "";
+  const more = shown.length > S.contactRows
+    ? ", first " + S.contactRows + " shown" : "";
   $("#contactmeta").textContent = shown.length + " of " + S.contacts.length + " contacts" + more +
     (S.syncing ? " · syncing…" : "");
+  $("#morecontacts").classList.toggle("hidden", shown.length <= S.contactRows);
   $("#sync").disabled = S.syncing;
 }
 
@@ -692,6 +695,8 @@ function handleLine(msg) {
   }
   if (msg.type === "contacts") {
     S.contacts = msg.items || [];
+    // A fresh directory starts its list from the top again.
+    S.contactRows = CONTACT_ROWS;
     return;
   }
   if (msg.type === "threads") {
@@ -934,6 +939,11 @@ function wire() {
 
   $("#search").addEventListener("input", (event) => {
     S.search = event.target.value;
+    S.contactRows = CONTACT_ROWS;
+    renderContacts();
+  });
+  $("#morecontacts").addEventListener("click", () => {
+    S.contactRows += CONTACT_ROWS;
     renderContacts();
   });
   $("#sync").addEventListener("click", () => {

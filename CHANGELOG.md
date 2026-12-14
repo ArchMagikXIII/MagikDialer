@@ -60,9 +60,9 @@ extension, and a ring you can hear while the call is placed.
   5000. The PBX directory this is sized against holds 41010 entries, so a
   cap at 5000 still cut it off; the panel suite loads 40001 and asserts the
   page receives exactly 40000.
-- The browser panel draws the first 200 matching contacts and says how many
-  it left out, instead of one DOM row per entry: the search box is the way to
-  the rest, and 40000 rows would stall the page on every poll.
+- The browser panel draws the first 200 matching contacts, says how many it
+  left out and offers a `show more contacts` button for the next 200, instead
+  of one DOM row per entry: 40000 rows would stall the page on every poll.
 
 ## [0.2.4] - 2026-12-09
 

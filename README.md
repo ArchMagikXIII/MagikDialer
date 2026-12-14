@@ -219,8 +219,9 @@ wherever you like on the screen; the position is remembered for next time
 - **Contacts** — the cached phone book (up to 40000 entries) with incremental
   search; picking an entry fills the number field, and `sync` downloads
   `contacts.url` in the background without freezing the panel. The browser
-  page renders the first 200 matches and says so, because a row per contact
-  from a 40000-entry directory would stall the page.
+  page renders the first 200 matches, says so and offers `show more contacts`
+  for the next page, because one row per contact from a 40000-entry directory
+  would stall the page.
 - **Msgs** — conversations with unread counts and the last line, one thread at
   a time with bubbles and a composer, plus a `call` shortcut and `ai` for a
   summary of the thread (produced off the UI thread). `+ new message` opens a

@@ -42,6 +42,38 @@ when it exists and `zig` on `PATH` otherwise, which is how CI runs them.
   so `dialer.toml.example` is the committed reference. `NOTES.md` and
   `README.md` remain the detailed record of decisions.
 
+## Latest increment: the Android handoff, and a gate for its bundled config
+
+The Android build went to AVS/Anthony without its sources, so what could be
+checked here is the artifact he has: `voipdialer-0.2.20.apk`, which contains a
+`panel.html` of its own and a `dialer.toml` asset. Two things came out of that.
+
+`packaging/android/check-bundled-config.sh` is the gate. It unpacks the asset
+and compares it key by key against `dialer.toml.example`, so a build that
+ships the maintainer's live password, or a value that drifted from the example,
+fails instead of passing because a hand-written list of keys happened to match.
+It ignores comments, blank lines, CRLF and ordering, prints key names but never
+values, exits 2 on a file that is not a zip rather than calling it an APK with
+no asset, and supports an `EXAMPLE_TOML` override so its own self-test can feed
+it a changed default or an unknown key. `test-check-bundled-config.sh` covers
+those cases in 23 checks and runs in CI; on the real APK it exits 1 naming 15
+keys, including `account.password`.
+
+The APK's `panel.html` is not a drop-in for the repository one. It talks to a
+`Phone` JS bridge - `Phone.unrestricted`, `Phone.tail`, `Phone.inCall`,
+`Phone.speaker`, `Phone.openBatterySettings`, and `mic`/`speaker` commands -
+so the WebView needs an injected object before that page can drive the phone.
+That contract is written down in `packaging/android/README.md` instead of
+porting the page, because the Java service, `android_main.zig`,
+`android_audio.zig` and the Android `build.zig` target are in no commit on any
+branch, and no SDK/NDK/JDK here can rebuild or re-sign the APK.
+
+### Verified
+
+The gate self-test passes 23 checks on this tree and the real APK fails the gate
+naming 15 keys. The Android app itself was not built or run: there is no
+Android source, SDK or NDK on this machine.
+
 ## Latest increment: local call tones and a 40000-contact phone book (complete)
 
 Two related complaints from real use: a call was silent until the far end
@@ -89,6 +121,25 @@ a protocol line at 1 MiB, so the `contacts` line arrived truncated and the page
 got 24643 of 40000 entries with valid-looking JSON before it. The cap is now
 `max_ipc_line` at 16 MiB, and a unit test feeds a 40000-entry line through the
 dialer-to-panel pipe and asserts the last entry survives.
+
+The real directory was measured, not estimated: a copy of this machine's
+41010-entry `contacts.jsonl` in a throwaway data dir, `ipc` answered
+`contacts` with 40000 entries in a 2400935-byte line (2.29 MiB, read in 1.09 s
+including startup), and the same through `panel` was a 2401205-byte poll body
+in 7 ms over loopback. 16 MiB leaves about 7x headroom over the whole PBX
+directory. A fresh `contacts sync` against the PBX was not run: the installed
+config still points at the `https` URL that does not answer on 8089, and the
+measurement above needed only the cache.
+
+The page itself drew one `<li>` per entry, so a full directory would build
+40000 rows on every poll. It now renders the first 200 matches, says
+`first 200 shown` and reveals a `show more contacts` button for the next 200;
+a search resets it, and a fresh `contacts` snapshot does too. That function
+was checked by extracting `renderContacts()` and running it under node with a
+stub DOM: 1000 contacts render 200 rows with the button visible, 50 render all
+50 with it hidden, and the caption text is as above. The page in a real
+browser was not looked at - this machine has no Chrome and `gui_smoke` drives
+only the QML panel - so the button's look is unverified.
 
 ### Verified
 
