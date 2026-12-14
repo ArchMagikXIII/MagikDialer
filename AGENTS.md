@@ -36,7 +36,8 @@ bash tests/stress_test.sh                      # concurrent calls sharing an all
 bash tests/gui_smoke.sh                        # drives the real panel UI (needs a display)
 bash tests/installed_panel_test.sh             # the installed panel: named config, baked path, restart (needs ./install.sh and a display)
 node tests/panel_js_test.js                    # 157 checks on the browser page's script (needs node)
-node tests/qml_js_test.js                      # 184 checks on the QML panel's script (needs node)
+node tests/qml_js_test.js                    # 184 checks on the QML panel's script (needs node)
+node tests/panel_browser_test.js             # 16 checks on the browser page in headless Chromium
 bash packaging/android/test-check-bundled-config.sh  # APK config gate, needs python3
 ```
 
@@ -49,7 +50,9 @@ Run the whole suite after touching `src/endpoint.zig`, `src/sdp.zig`,
 `src/transport.zig` or either fake server; a change to `gui/shell.qml` needs
 `node tests/qml_js_test.js`, and to its layout or items `gui_smoke.sh` too;
 `tests/installed_panel_test.sh` is the one to run after `./install.sh` or a
-change to `install.sh`'s path handling. Doc-only or version-only changes
+change to `install.sh`'s path handling, and a change to `gui/panel.html`'s
+markup or CSS needs `node tests/panel_browser_test.js` (a Chromium build is
+installed here as `brave-origin`; CI's runner ships Chrome). Doc-only or version-only changes
 need only `zig fmt --check` plus the suite that asserts what you touched
 (usually integration, for the version string).
 
@@ -101,7 +104,9 @@ need only `zig fmt --check` plus the suite that asserts what you touched
 - Test counts on this tree: unit 141, integration 139, TCP 124, panel 88,
   stress 3, `gui_smoke` 11 checks, `installed_panel_test` 11 checks, 157
   checks on the browser page's script
-  (`tests/panel_js_test.js`, needs `node`), 184 on the QML panel's script
+  (`tests/panel_js_test.js`, needs `node`), 16 on the page in headless Chromium
+  (`tests/panel_browser_test.js`, skips without a browser), 184 on the QML
+  panel's script
   (`tests/qml_js_test.js`, needs `node`), and 23 checks in the Android
   bundled-config gate's self-test.
 - There is no Android project here. `packaging/android/README.md` records what

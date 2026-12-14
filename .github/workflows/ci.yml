@@ -88,6 +88,12 @@ jobs:
       - name: QML panel script (node)
         run: node tests/qml_js_test.js
 
+      # Neither suite above ever draws the page, so this one loads it in a real
+      # Chromium (GitHub's Ubuntu image ships Chrome), clicks every tab and
+      # renders it at phone widths. Without a browser it prints a skip.
+      - name: Browser panel in Chromium (node + Chrome)
+        run: node tests/panel_browser_test.js
+
       # Every thread in a dialer allocates through one allocator, so sharing it
       # wrongly only shows under concurrent load; four processes place 45 calls
       # each, which is about 32 s.

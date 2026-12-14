@@ -37,6 +37,7 @@ bash tests/panel_test.sh       # 88 checks against the browser panel's HTTP API
 bash tests/gui_smoke.sh        # 11 checks that click and type (needs a desktop)
 bash tests/installed_panel_test.sh # 11 checks on the installed panel (needs both)
 node tests/panel_js_test.js    # 157 checks on the browser page's script
+node tests/panel_browser_test.js # 16 checks on that page in real Chromium
 node tests/qml_js_test.js      # 184 checks on the QML panel's script
 zig build check-windows
 ```

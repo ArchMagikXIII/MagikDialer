@@ -640,6 +640,7 @@ bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
 bash tests/installed_panel_test.sh  # 11 checks on the installed panel: named config, baked binary path, layout, a killed dialer restarted, nothing left behind (needs ./install.sh and a session)
 node tests/panel_js_test.js    # 157 checks on the browser page's script: parses, every element id exists, escaping, contact paging, the inbox and a thread, the calls list and a transcript, the settings form, the lines the dialer sends, tab switching, the wired buttons and polling (needs node)
 node tests/qml_js_test.js      # 184 checks on the QML panel's script: parses, the settings form, dial pad, tabs, threads and messages, the calls list, panel position, the dialer's restart budget, and every line the dialer sends (needs node)
+node tests/panel_browser_test.js  # 16 checks on the browser page in real headless Chromium: it loads, every tab switches and draws, the setup form matches the config, nothing overflows at 320/390/412 px (needs node and a Chromium-family browser)
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
 bash packaging/android/test-check-bundled-config.sh  # 23 checks on the APK config gate
 ```
@@ -707,7 +708,9 @@ panel when `qs` is missing, that a second panel, a `gui`, the `daemon` and
 `register` on a pinned port each say which port is busy and exit 1 instead of
 opening an empty tab or a panel whose dialer died, that the frontends and the
 daemon print the identical sentence, and that SIGTERM takes the dialer child
-with it. The page's JavaScript itself needs a browser and is not covered there.
+with it. The page's JavaScript itself needs a browser and is not covered there;
+`tests/panel_browser_test.js` covers how the page *looks*, by loading it in
+headless Chromium, clicking each tab and rendering it at phone widths.
 
 The stress suite (`tests/stress_test.sh`) is about the allocator every thread
 allocates through: four processes, each with its own fake PBX and SIP port,

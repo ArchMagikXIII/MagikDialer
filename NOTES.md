@@ -21,6 +21,7 @@ bash tests/panel_test.sh        # 88 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 11 checks, real clicks/keys into the panel
 bash tests/installed_panel_test.sh  # 11 checks, the installed panel and its child
+node tests/panel_browser_test.js # 16 checks, the browser page in real Chromium
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
 packaging/make-dist.sh          # release tarballs for four targets + SHA256SUMS
@@ -202,9 +203,13 @@ change, not asking for the conversations on the messages tab, sending a
 checkbox as its value in `save`, keeping the failure count after a good poll,
 or ignoring a `reset` each make it fail, so it is not just a
 smoke run. The page in
-a real browser was still not looked at - this machine has no browser of any
-kind and `gui_smoke` drives only the QML panel - so the button's look is
-unverified.
+a real browser was still not looked at.
+
+Correction, 2026-12-14: this machine *does* have a browser —
+`/usr/bin/brave-origin` (Brave Origin 159.1.101.63, Chromium 159) — and the
+earlier "no browser of any kind" came from asking `command -v` about
+`firefox`, `chromium`, `google-chrome` and friends, none of which is the name
+it installs under. See "The browser panel, looked at" below.
 
 The QML panel had no check of its own logic, although `gui/shell.qml` holds
 the same kind of code behind its bindings. `tests/qml_js_test.js` lifts the
@@ -248,6 +253,44 @@ the cleared `reloading` flag, or the handler's call to `dialerStopped()`.
 The items themselves - layout, the timers, the position file - are still only
 exercised by `gui_smoke.sh` over a real display.
 
+### The browser panel, looked at
+
+The QML panel was not the only frontend nobody had *seen*. `gui/panel.html` is
+one inline script with no build step, so `tests/panel_test.sh` covered its HTTP
+API and `tests/panel_js_test.js` covered the script against a stub DOM, but
+neither drew the page. That gap closed on 2026-12-14 because this machine has
+Chromium after all (`/usr/bin/brave-origin`, Brave Origin 159.1.101.63,
+Chromium 159); what had been checked was `command -v firefox`, `chromium`,
+`google-chrome` and the other usual names, not the one Brave installs under.
+
+`tests/panel_browser_test.js` (16 checks) starts the built binary's `panel`
+subcommand against a scratch config with `register = false` and drives headless
+Chromium over `--remote-debugging-pipe`: nothing to install, no npm package, no
+HTTP debugging port, just node's `child_process` and NUL-separated JSON on fds
+3 and 4. It requires the page to load with the account and server in its
+header, `not registered` for a dialer that never registered, twelve keys on the
+dial pad, every tab to switch and hide the other four, the setup form to show
+the port the dialer was started with, no sideways overflow at 320, 390 and
+412 px, the card to go full-bleed at 390 px and to stay at its 400 px maximum
+in a wide window, and it writes a screenshot per tab into a temp directory.
+
+What was seen, at 532 px and at 390 px: the dark card with the account line
+`1001 · 127.0.0.1`, a red `not registered` pill top right, five tabs with the
+active one raised, the number field and the 3x4 pad, a full-width blue `Call`
+button with the backspace key beside it, and `not registered` again at the
+bottom. Setup showed `test mic` and `rescan`, the config path and the server
+form filled from the running config (host `127.0.0.1`, port from the scratch
+file, transport `udp`, `Register` unchecked, `Verify TLS` checked).
+
+Measurements from the same runs: `document.documentElement.scrollWidth` equal
+to `clientWidth` at 320, 360, 390 and 532 px; the card 400 px wide and centred
+(left 66 px at 532) above 400 px, and exactly the viewport width with no side
+margin at 320, 360 and 390 px, the number field inset 15 px either side. Five
+deliberate breakages each made it fail: not hiding the other panes, a 300 px
+card, an added `min-width: 500px`, a header without the domain, and a pad key
+removed. Without a browser or without a build the script prints a skip and
+exits 0.
+
 ### Verified
 
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
@@ -257,7 +300,9 @@ panel 88 and stress 3 all pass on this tree, as do the 157 checks in
 `tests/installed_panel_test.sh` passed 11 of 11 on the installed copy
 (`./install.sh`, ReleaseSafe): named config loaded, the baked binary spawned
 as the dialer, layout reported on the Dial tab, a killed dialer replaced by a
-different process, nothing left behind and no QML errors.
+different process, nothing left behind and no QML errors, and
+`tests/panel_browser_test.js` passed 16 of 16 in headless Chromium 159 on the
+built binary.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)
 
@@ -2152,9 +2197,10 @@ page.
 
 ### Known gaps
 
-- No browser exists on this machine, so the page has not been looked at or
-  clicked: layout, focus and scroll behaviour are unverified, and nothing has
-  been run on Windows (the increment "compiles", it is not "supported").
+- The page's layout and tab switching are now checked in a real browser (see
+  "The browser panel, looked at"); focus order, scrolling inside long threads
+  and anything on Windows remain unseen (the increment "compiles", it is not
+  "supported").
 - The port has no authentication. It is loopback-only, but any local process
   that finds the port can drive the dialer, so the printed URL is a capability.
 - Closing the tab does not stop anything: the panel and the dialer keep running
