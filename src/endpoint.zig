@@ -1043,6 +1043,14 @@ fn readExact(file: std.fs.File, buf: []u8) !void {
     }
 }
 
+/// Local ringback: 8 kHz mono, 20 ms frames, so it needs no codec and can
+/// start before any media session exists.
+const ringback_rate: u32 = 8000;
+const ringback_frame_samples: usize = ringback_rate / 50;
+/// Incoming ring: 1 s on, 2 s off, shorter than the ringback cadence.
+const ringtone_on_ms: u64 = 1000;
+const ringtone_off_ms: u64 = 2000;
+
 fn spawnParec(allocator: std.mem.Allocator, device: []const u8, rate: u32) !std.process.Child {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -1272,6 +1280,18 @@ pub const Endpoint = struct {
     state: State = .idle,
     dialog: ?Dialog = null,
     session: ?*Session = null,
+    /// Local ringback for an outgoing call. The media session, and with it the
+    /// playback pipe, only opens on connect, so one plays on its own from the
+    /// moment the INVITE goes out until `placeCall` returns.
+    ring_thread: ?std.Thread = null,
+    ring_child: ?std.process.Child = null,
+    ring_wasapi: ?win_audio.Render = null,
+    ring_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ring_on_ms: u64 = 0,
+    ring_off_ms: u64 = 0,
+    /// Answer and a CANCEL can arrive on different threads; without this two
+    /// stoppers could kill or join the same child twice.
+    ring_mutex: std.Thread.Mutex = .{},
     pending_invite: ?[]u8 = null,
     pending_call_id: ?[]u8 = null,
     last_invite_raw: ?[]u8 = null,
@@ -1391,6 +1411,7 @@ pub const Endpoint = struct {
             while (self.ai_pending.load(.acquire) > 0) std.Thread.sleep(20 * std.time.ns_per_ms);
         }
 
+        self.stopTone();
         self.running.store(false, .release);
         if (self.rx_thread) |t| t.join();
         self.rx_thread = null;
@@ -1837,6 +1858,12 @@ pub const Endpoint = struct {
         const local_tag = try sip.newTag(self.allocator);
         errdefer self.allocator.free(local_tag);
 
+        // The far end's 180 Ringing is a SIP message, not audio, and this PBX
+        // sends no early media, so without a local tone a call is silent until
+        // it is answered. Start one before the INVITE transaction waits.
+        self.startRingback();
+        defer self.stopTone();
+
         self.state = .dialing;
         // A hang-up queued before this call belongs to whatever was happening
         // then; only one that arrives while this INVITE is out cancels it.
@@ -2019,6 +2046,9 @@ pub const Endpoint = struct {
 
         session.dtmf_pt = dtmf_pt;
         session.video_pt = video_pt;
+        // Hand the audio output over to the call before the media session
+        // opens its own playback pipe, so the two never overlap.
+        self.stopTone();
         session.start(remote_ip, remote_port, remote_video_port) catch |e| {
             ok.deinit();
             util.err("could not start media: {s}", .{@errorName(e)});
@@ -2034,6 +2064,124 @@ pub const Endpoint = struct {
         self.startCallRecord("out", peer);
 
         util.info("call connected to {s}", .{peer});
+    }
+
+    /// Local tones are a plain 8 kHz sine pair rather than the call's codec:
+    /// they play before there is a codec or a media session at all. 440 + 480
+    /// Hz is what a North-American line sounds like.
+    fn startRingback(self: *Endpoint) void {
+        if (!self.cfg.dial.ringback) return;
+        self.startTone(
+            @as(u64, self.cfg.dial.ringback_on_secs) * std.time.ms_per_s,
+            @as(u64, self.cfg.dial.ringback_off_secs) * std.time.ms_per_s,
+        );
+    }
+
+    /// Incoming calls use a shorter cadence than the ringback, so the phone's
+    /// own ring is distinguishable from a call it is placing.
+    fn startRingtone(self: *Endpoint) void {
+        if (!self.cfg.dial.ringtone) return;
+        self.startTone(ringtone_on_ms, ringtone_off_ms);
+    }
+
+    fn startTone(self: *Endpoint, on_ms: u64, off_ms: u64) void {
+        self.ring_mutex.lock();
+        defer self.ring_mutex.unlock();
+        if (!self.cfg.audio.playback or self.ring_thread != null) return;
+        if (on_ms == 0 and off_ms == 0) return;
+        self.ring_on_ms = on_ms;
+        self.ring_off_ms = off_ms;
+        self.ring_stop.store(false, .release);
+        if (comptime win_audio.enabled) {
+            self.ring_wasapi = win_audio.Render.open(ringback_rate) catch |e| {
+                util.warn("local tone disabled: no audio output ({s})", .{@errorName(e)});
+                return;
+            };
+        } else {
+            self.ring_child = spawnPacat(self.allocator, self.cfg.audio.playback_device, ringback_rate) catch |e| {
+                util.warn("local tone disabled: cannot start pacat ({s})", .{@errorName(e)});
+                return;
+            };
+        }
+        self.ring_thread = std.Thread.spawn(.{}, Endpoint.toneLoop, .{self}) catch |e| blk: {
+            util.warn("local tone disabled: {s}", .{@errorName(e)});
+            break :blk null;
+        };
+        if (self.ring_thread != null) return;
+        // The thread could not start, so close what was opened for it. Calling
+        // stopTone() here would deadlock on the mutex this function holds.
+        if (comptime win_audio.enabled) {
+            if (self.ring_wasapi) |*r| r.close();
+            self.ring_wasapi = null;
+        } else if (self.ring_child) |*c| {
+            _ = c.kill() catch {};
+            _ = c.wait() catch {};
+            self.ring_child = null;
+        }
+    }
+
+    fn stopTone(self: *Endpoint) void {
+        self.ring_mutex.lock();
+        defer self.ring_mutex.unlock();
+        self.ring_stop.store(true, .release);
+        if (comptime win_audio.enabled) {
+            if (self.ring_thread) |t| t.join();
+            self.ring_thread = null;
+            if (self.ring_wasapi) |*r| r.close();
+            self.ring_wasapi = null;
+            return;
+        }
+        // Killing pacat unblocks a thread parked in writeAll; SIGPIPE is
+        // ignored by the Zig runtime, so that shows up as a write error.
+        if (self.ring_child) |*c| _ = c.kill() catch {};
+        if (self.ring_thread) |t| t.join();
+        self.ring_thread = null;
+        if (self.ring_child) |*c| {
+            _ = c.wait() catch {};
+            self.ring_child = null;
+        }
+    }
+
+    fn toneLoop(self: *Endpoint) void {
+        var frame: [ringback_frame_samples * 2]u8 = undefined;
+        const period_ms = self.ring_on_ms + self.ring_off_ms;
+        var elapsed_ms: u64 = 0;
+        var next = util.monoMs();
+
+        while (!self.ring_stop.load(.acquire)) {
+            const in_tone = elapsed_ms % period_ms < self.ring_on_ms;
+            for (0..ringback_frame_samples) |i| {
+                var sample: i16 = 0;
+                if (in_tone) {
+                    const t = @as(f64, @floatFromInt(elapsed_ms * 8 + i)) / @as(f64, ringback_rate);
+                    const mixed = 0.5 * @sin(2 * std.math.pi * 440.0 * t) +
+                        0.5 * @sin(2 * std.math.pi * 480.0 * t);
+                    sample = @intFromFloat(mixed * 4000.0);
+                }
+                std.mem.writeInt(i16, frame[i * 2 ..][0..2], sample, .little);
+            }
+            self.writeTone(&frame);
+
+            elapsed_ms += 20;
+            next += 20;
+            const now = util.monoMs();
+            if (next > now) {
+                std.Thread.sleep((next - now) * std.time.ns_per_ms);
+            } else {
+                next = now;
+            }
+        }
+    }
+
+    fn writeTone(self: *Endpoint, pcm: []const u8) void {
+        if (comptime win_audio.enabled) {
+            if (self.ring_wasapi) |*render| render.write(pcm) catch {
+                self.ring_stop.store(true, .release);
+            };
+            return;
+        }
+        const stdin = (self.ring_child orelse return).stdin orelse return;
+        stdin.writeAll(pcm) catch self.ring_stop.store(true, .release);
     }
 
     pub fn answer(self: *Endpoint) !void {
@@ -2100,6 +2248,8 @@ pub const Endpoint = struct {
         session.dtmf_pt = dtmf;
         session.video_pt = if (wants_video) offer.video.?.payloadType() else null;
 
+        // The ring tone holds the output until now; hand it to the call.
+        self.stopTone();
         session.start(remote_ip, remote_audio_port, remote_video_port) catch |e| {
             util.err("could not start media: {s}", .{@errorName(e)});
             if (self.dialog) |*d| d.deinit(self.allocator);
@@ -2574,6 +2724,9 @@ pub const Endpoint = struct {
     }
 
     fn clearPendingInvite(self: *Endpoint) void {
+        // Answer, decline, CANCEL and a BYE all end the ring; a tone thread
+        // outliving them would keep playing into the next call.
+        self.stopTone();
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.pending_invite) |p| self.allocator.free(p);
@@ -3465,7 +3618,10 @@ pub const Endpoint = struct {
             return;
         }
 
-        if (!waiting) self.state = .ringing_in;
+        if (!waiting) {
+            self.state = .ringing_in;
+            self.startRingtone();
+        }
         self.pushEvent(.{ .incoming_call = .{
             .raw_invite = self.allocator.dupe(u8, raw) catch return,
             .from_uri = self.allocator.dupe(u8, from_uri) catch return,

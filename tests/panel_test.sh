@@ -200,6 +200,23 @@ fi
 await '"event":"ready"'; check "the ready event reaches the page" "$?"
 await '"registered":true'; check "the state stream reports the registration" "$?"
 
+echo "== a phone book larger than the old cap =="
+# The panel used to receive the first 500 cached contacts only. A 5001-entry
+# cache has to come back with 5000 entries, and the cut has to be the cap, not
+# a side effect of deduplication or the JSON framing.
+mkdir -p "$tmp/data"
+python3 - "$tmp/data/contacts.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    for i in range(5001):
+        f.write(json.dumps({"name": "Contact %d" % i, "number": "9%05d" % i}) + "\n")
+PY
+post "contacts" > /dev/null
+await '"type":"contacts"'; check "the panel serves the phone book" "$?"
+contact_count=$(poll | grep -o '"number":' | wc -l)
+[ "$contact_count" -eq 5000 ]
+check "it carries 5000 of 5001 cached entries (got $contact_count)" "$?"
+
 echo "== call, mute, hangup =="
 post "call 1002" | grep -q '"ok":true'; check "call is accepted" "$?"
 # The dialer blocks in the INVITE transaction, so it has to publish this itself

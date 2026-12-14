@@ -319,6 +319,10 @@ fn cmdInit(allocator: std.mem.Allocator, config_path: ?[]const u8, args: []const
         \\ring_timeout_secs = 45
         \\strip_prefix = ""
         \\dial_prefix = ""
+        \\ringback = true          # local tone while an outgoing call rings
+        \\ringback_on_secs = 2
+        \\ringback_off_secs = 4
+        \\ringtone = true          # local tone for an incoming call
         \\
         \\[contacts]
         \\# Optional phone book; `contacts sync` downloads and caches it.
@@ -2759,7 +2763,7 @@ fn ipcContacts(allocator: std.mem.Allocator, cfg: *Config, out: anytype, query: 
         try writeJsonString(out, entry.number);
         try out.writeByte('}');
         shown += 1;
-        if (shown >= 500) break;
+        if (shown >= 5000) break;
     }
     try out.writeAll("]}\n");
 }
