@@ -34,6 +34,14 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Without this an ordinary file, or an AAB whose layout differs, would hit the
+# missing-asset branch below and pass. A gate that reports OK for something it
+# could not read is worse than no gate, because the build gets the green light.
+if ! unzip -l "$apk" > /dev/null 2>&1; then
+    echo "FAIL: $apk is not a readable apk/zip" >&2
+    exit 2
+fi
+
 if ! unzip -p "$apk" assets/dialer.toml > "$tmp/apk.toml" 2>/dev/null; then
     echo "OK: $apk has no assets/dialer.toml"
     exit 0

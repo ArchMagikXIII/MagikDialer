@@ -117,6 +117,15 @@ echo "== gate without the example =="
 EXAMPLE_TOML="$tmp/absent.toml" bash "$gate" "$tmp/blank.apk" >/dev/null 2>&1
 [ $? -eq 2 ]; check "an unreadable example is a usage error" "$?"
 
+echo "== gate on something that is not an APK =="
+printf 'not a zip\n' > "$tmp/plain.txt"
+out=$(bash "$gate" "$tmp/plain.txt" 2>&1)
+[ $? -eq 2 ]; check "a file that is not a zip is refused" "$?"
+case "$out" in *"not a readable apk"*) check "the unreadable file is named" 0 ;; *) check "the unreadable file is named" 1 ;; esac
+
+bash "$gate" "$tmp" >/dev/null 2>&1
+[ $? -eq 2 ]; check "a directory is refused" "$?"
+
 echo "== gate usage =="
 bash "$gate" >/dev/null 2>&1
 [ $? -eq 2 ]; check "no argument is a usage error" "$?"

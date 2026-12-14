@@ -42,11 +42,12 @@ extension, and a ring you can hear while the call is placed.
   keys, and `packaging/android/README.md` records what that APK was built with,
   how it is signed, what the Android panel expects, and which Android sources
   this repository does not contain.
-  `packaging/android/test-check-bundled-config.sh` checks the gate itself (20
+  `packaging/android/test-check-bundled-config.sh` checks the gate itself (23
   checks, run in CI): it builds APKs in a temp dir with only `python3` and
   asserts that the example and the same settings reformatted pass, that a
   filled-in config, an unknown key and a changed default fail naming their
-  keys, and that no configured value appears in the output.
+  keys, that no configured value appears in the output, and that a file that
+  is not a zip is refused instead of being read as an APK with no asset.
 - The panel suite now loads a 5001-entry phone book and asserts the page
   receives exactly 5000 contacts, so the cap is tested rather than implied.
 

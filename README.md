@@ -635,7 +635,7 @@ bash tests/panel_test.sh       # 88 checks driving the browser panel's HTTP API,
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
-bash packaging/android/test-check-bundled-config.sh  # 20 checks on the APK config gate
+bash packaging/android/test-check-bundled-config.sh  # 23 checks on the APK config gate
 ```
 
 The same list runs in CI (`.github/workflows/ci.yml`) on every push and pull

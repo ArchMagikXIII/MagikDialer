@@ -93,7 +93,7 @@ need only `zig fmt --check` plus the suite that asserts what you touched
   (x86_64/aarch64 Linux, x86_64 Windows, aarch64 macOS) and `SHA256SUMS`
   published cleanly.
 - Test counts on this tree: unit 140, integration 139, TCP 124, panel 88,
-  stress 3, `gui_smoke` 11 checks, and 20 checks in the Android
+  stress 3, `gui_smoke` 11 checks, and 23 checks in the Android
   bundled-config gate's self-test.
 - There is no Android project here. `packaging/android/README.md` records what
   the `0.2.20` APK (debug-signed, arm64 only, live `assets/dialer.toml`) was
