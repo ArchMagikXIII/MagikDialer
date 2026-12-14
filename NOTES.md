@@ -153,10 +153,19 @@ headings, a password input for `account.password`, an unchecked checkbox for a
 false value, the stored `opus` choice selected, a capture field whose datalist
 holds `system default` and the dialer's device, an escaped value, and the
 config path. Its rebuild guard is pinned by changing a value without bumping
-`settingsGeneration` and asserting the old form survives. 45 checks, run by CI.
+`settingsGeneration` and asserting the old form survives. The calls list draws
+one row per call with its direction, status, length, talk split, turn count and
+summary, puts the words a search matched in `<mark>` on the transcript line it
+found them on (escaping that line piece by piece, so a `<` in it stays text),
+and labels each transcript button with its call's id; `markWords` is checked on
+case, several words, markup inside a match and overlapping matches. The
+transcript above the list names the open call's peer, falls back to the id for a
+call that has left the list, and closing it clears both. 67 checks, run by CI.
 Deliberately breaking `CONTACT_ROWS` to 0, renaming `id="morecontacts"`,
-dropping the rebuild guard, forcing every bubble to `in`, or removing the
-scroll-to-bottom each make it fail, so it is not just a smoke run. The page in
+dropping the rebuild guard, forcing every bubble to `in`, removing the
+scroll-to-bottom, un-escaping an unsearched match line, making the transcript
+header ignore the row, or dropping the `wrap` class from a matched call each
+make it fail, so it is not just a smoke run. The page in
 a real browser was still not looked at - this machine has no browser of any
 kind and `gui_smoke` drives only the QML panel - so the button's look is
 unverified.
@@ -164,7 +173,7 @@ unverified.
 ### Verified
 
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
-panel 88 and stress 3 all pass on this tree, as do the 45 checks in
+panel 88 and stress 3 all pass on this tree, as do the 67 checks in
 `tests/panel_js_test.js`.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)

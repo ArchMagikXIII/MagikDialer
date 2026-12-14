@@ -7,7 +7,9 @@
 // `gui/panel.html`, parses the script, checks that every element id it reaches
 // for exists in the markup, and runs the rendering functions against a stub DOM:
 // the contact paging that keeps a 40000-entry directory from building 40000
-// rows, the inbox and one open thread, and the settings form's rebuild guard.
+// rows, the inbox and one open thread,
+// the calls list, the transcript under it and the words a search marked, and
+// the settings form's rebuild guard.
 // `tests/panel_test.sh` covers the HTTP API and `tests/gui_smoke.sh` the QML
 // panel; neither loads this file, which is why it is checked here.
 "use strict";
@@ -279,6 +281,185 @@ check(
   "the ai button is busy while a summary is made",
   node("threadai").textContent === "…" && node("threadai").disabled === true,
   `text=${node("threadai").textContent} disabled=${node("threadai").disabled}`,
+);
+
+console.log("== the calls list and a transcript ==");
+const fmtDuration = lift("function fmtDuration(", "// --- rendering");
+S.history = [];
+S.historyQuery = "";
+S.callId = "";
+S.callText = "";
+const { markWords, historyCommand } = new Function(
+  "esc",
+  "S",
+  `${slice("function markWords(", "function setHTML(")}\n` +
+    `${slice("function historyCommand(", "function threadsCommand(")}\n` +
+    "return { markWords, historyCommand };",
+)(esc, S);
+
+const callsSource = slice("function renderCalls(", "function settingValue(");
+const callHTML = {};
+const { renderCalls, renderCallText, closeCallText } = new Function(
+  "S",
+  "$",
+  "setHTML",
+  "esc",
+  "markWords",
+  "fmtTime",
+  "fmtDuration",
+  `${callsSource}\nreturn { renderCalls, renderCallText, closeCallText };`,
+)(S, (sel) => node(sel.replace(/^#/, "")), (sel, markup) => {
+  callHTML[sel] = markup;
+}, esc, markWords, fmtTime, fmtDuration);
+
+check("a search with no words asks for the plain history", historyCommand() === "history", historyCommand());
+S.historyQuery = "  invoice  ";
+check(
+  "a search sends the words to the dialer",
+  historyCommand() === "history 20 invoice",
+  historyCommand(),
+);
+S.historyQuery = "";
+
+// The transcript line is the one a search matched on, so the words it was
+// found by are marked; the line is escaped piece by piece so a "<" in it
+// cannot become markup.
+check("an unsearched line is only escaped", markWords('a<b"c', "") === "a&lt;b&quot;c", markWords('a<b"c', ""));
+check(
+  "a matched word is marked",
+  markWords("the invoice is paid", "INVOICE") === "the <mark>invoice</mark> is paid",
+  markWords("the invoice is paid", "INVOICE"),
+);
+check(
+  "every word of the search is marked",
+  markWords("invoice paid today", "invoice today") ===
+    "<mark>invoice</mark> paid <mark>today</mark>",
+  markWords("invoice paid today", "invoice today"),
+);
+check(
+  "a marked line still escapes markup",
+  markWords("<b>invoice</b>", "invoice") ===
+    "&lt;b&gt;<mark>invoice</mark>&lt;/b&gt;",
+  markWords("<b>invoice</b>", "invoice"),
+);
+check(
+  "overlapping matches are not marked twice",
+  markWords("abc", "ab bc") === "<mark>ab</mark>c",
+  markWords("abc", "ab bc"),
+);
+
+S.history = [
+  { id: "c1", peer: "alice", dir: "in", status: "answered", duration: 95, at: Date.now(), talk: "08s / 1m 27s", turns: 3, summary: "a delivery timeslot" },
+  { id: "c2", peer: "bob", dir: "out", status: "missed", duration: 0, at: Date.now() },
+];
+S.historyQuery = "";
+S.callId = "";
+renderCalls();
+check(
+  "each call is one row",
+  (callHTML["#calllist"].match(/<li data-peer=/g) || []).length === 2,
+  callHTML["#calllist"],
+);
+check(
+  "the direction of the call is on the row",
+  callHTML["#calllist"].includes("← alice") && callHTML["#calllist"].includes("→ bob"),
+  callHTML["#calllist"],
+);
+check(
+  "the call's status and length are shown",
+  callHTML["#calllist"].includes("answered · 1m 35s") && callHTML["#calllist"].includes("missed"),
+  callHTML["#calllist"],
+);
+check(
+  "the talk split and turn count are shown",
+  callHTML["#calllist"].includes("08s / 1m 27s") && callHTML["#calllist"].includes("3 turns"),
+  callHTML["#calllist"],
+);
+check(
+  "the transcript button names its call",
+  callHTML["#calllist"].includes('data-read="c1"') && callHTML["#calllist"].includes('data-read="c2"'),
+  callHTML["#calllist"],
+);
+check(
+  "a call with no length shows none",
+  !/data-read="c2"[^]*?0m 0s/.test(callHTML["#calllist"]),
+  callHTML["#calllist"],
+);
+
+S.history = [{ id: 'a"b', peer: 'x<y', dir: "in", status: "answered", at: Date.now() }];
+renderCalls();
+check(
+  "a peer and an id are escaped into the row",
+  callHTML["#calllist"].includes("x&lt;y") && callHTML["#calllist"].includes('data-read="a&quot;b"'),
+  callHTML["#calllist"],
+);
+
+S.historyQuery = "invoice";
+S.history = [
+  { id: "c3", peer: "carol", dir: "in", status: "answered", at: Date.now(), match: "the invoice is paid" },
+  { id: "c4", peer: "dave", dir: "out", status: "answered", at: Date.now() },
+];
+renderCalls();
+check(
+  "a matched call carries the line it was found on",
+  callHTML["#calllist"].includes('<li data-peer="carol" class="wrap">') &&
+    callHTML["#calllist"].includes("match: the <mark>invoice</mark> is paid"),
+  callHTML["#calllist"],
+);
+check(
+  "a call with no match is not wrapped",
+  callHTML["#calllist"].includes('<li data-peer="dave">'),
+  callHTML["#calllist"],
+);
+
+S.history = [];
+renderCalls();
+check(
+  "a search with no call says so",
+  callHTML["#calllist"] === '<li class="muted">no calls match</li>',
+  callHTML["#calllist"],
+);
+S.historyQuery = "";
+
+S.callId = "";
+S.callText = "stored words";
+renderCallText();
+check(
+  "with no transcript open the panel is hidden",
+  node("calltext-wrap").classList.hidden === true,
+  String(node("calltext-wrap").classList.hidden),
+);
+
+S.history = [{ id: "c5", peer: "erin", dir: "in", status: "answered", at: Date.now() }];
+S.callId = "c5";
+S.callText = "the words stored at hangup";
+renderCallText();
+check(
+  "an open transcript names the call's peer",
+  node("calltext-wrap").classList.hidden === false && node("calltext-peer").textContent === "erin",
+  `hidden=${node("calltext-wrap").classList.hidden} peer=${node("calltext-peer").textContent}`,
+);
+check(
+  "the stored text reaches the panel as text, not markup",
+  node("calltext").textContent === "the words stored at hangup",
+  node("calltext").textContent,
+);
+
+S.callId = "gone";
+renderCallText();
+check(
+  "a transcript for a call no longer in the list names its id",
+  node("calltext-peer").textContent === "gone",
+  node("calltext-peer").textContent,
+);
+
+S.callId = "c5";
+renderCallText();
+closeCallText();
+check(
+  "closing a transcript clears it",
+  S.callId === "" && S.callText === "" && node("calltext-wrap").classList.hidden === true,
+  `id=${JSON.stringify(S.callId)} text=${JSON.stringify(S.callText)} wrapper hidden=${node("calltext-wrap").classList.hidden}`,
 );
 
 console.log("== the settings form ==");

@@ -637,7 +637,7 @@ bash tests/tcp_test.sh         # 124 end-to-end checks over TCP, TLS, Opus, SRTP
 bash tests/panel_test.sh       # 88 checks driving the browser panel's HTTP API, token, origin, busy-port and 40000-contact checks included
 bash tests/stress_test.sh      # 4 processes place 45 calls at once (180 calls) to catch allocator races
 bash tests/gui_smoke.sh        # 11 checks that click and type into the panel
-node tests/panel_js_test.js    # 45 checks on the browser page's script: parses, every element id exists, escaping, contact paging, the inbox and a thread, the settings form (needs node)
+node tests/panel_js_test.js    # 67 checks on the browser page's script: parses, every element id exists, escaping, contact paging, the inbox and a thread, the calls list and a transcript, the settings form (needs node)
 zig build check-windows        # compile-only: cross-compiles the binary for Windows
 bash packaging/android/test-check-bundled-config.sh  # 23 checks on the APK config gate
 ```
