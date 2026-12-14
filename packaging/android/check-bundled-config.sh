@@ -8,8 +8,14 @@
 #
 #   bash packaging/android/check-bundled-config.sh path/to/app.apk
 #
-# Exit 0 when the asset is absent or blank, 1 when it carries a setting, 2 on
-# usage or archive errors.
+# Exit 0 when the asset is absent or matches dialer.toml.example, 1 when any
+# setting differs from the example, 2 on usage or archive errors.
+#
+# The comparison is against the example itself rather than a fixed list of
+# interesting keys. A packaged config may only differ from the example by
+# being absent, so a setting added to dialer.toml.example later, or a renamed
+# one, is covered without editing this script - the failure mode of a list is
+# that the key nobody thought of is the one that ships a password.
 set -uo pipefail
 
 apk=${1:-}
@@ -18,63 +24,74 @@ if [ -z "$apk" ] || [ ! -f "$apk" ]; then
     exit 2
 fi
 
-tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+example=${EXAMPLE_TOML:-$here/../../dialer.toml.example}
+if [ ! -f "$example" ]; then
+    echo "FAIL: cannot read $example" >&2
+    exit 2
+fi
 
-if ! unzip -p "$apk" assets/dialer.toml > "$tmp" 2>/dev/null; then
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+if ! unzip -p "$apk" assets/dialer.toml > "$tmp/apk.toml" 2>/dev/null; then
     echo "OK: $apk has no assets/dialer.toml"
     exit 0
 fi
 
-# These keys identify a live account or PBX. The blank example may carry its
-# own placeholders; anything else is a real setting and must not ship. The
-# values are compared here and never printed.
-bad=""
-while IFS=$'\t' read -r key val; do
-    case "$key" in
-        server.host)          [ "$val" = "" ] || [ "$val" = "sip.example.com" ] || bad="$bad $key" ;;
-        server.domain)        [ "$val" = "" ] || bad="$bad $key" ;;
-        server.outbound_proxy) [ "$val" = "" ] || bad="$bad $key" ;;
-        server.local_ip)      [ "$val" = "" ] || bad="$bad $key" ;;
-        account.username)     [ "$val" = "" ] || [ "$val" = "1001" ] || bad="$bad $key" ;;
-        account.auth_id)      [ "$val" = "" ] || bad="$bad $key" ;;
-        account.password)     [ "$val" = "" ] || [ "$val" = "change-me" ] || bad="$bad $key" ;;
-        account.display_name) [ "$val" = "" ] || [ "$val" = "Desk Phone" ] || bad="$bad $key" ;;
-        account.number)       [ "$val" = "" ] || bad="$bad $key" ;;
-        account.caller_id)    [ "$val" = "" ] || bad="$bad $key" ;;
-        ai.api_key)           [ "$val" = "" ] || bad="$bad $key" ;;
-        contacts.url)         [ "$val" = "" ] || bad="$bad $key" ;;
-    esac
-done < <(awk '
-    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
-    /^[ \t]*\[/ {
-        line = $0
-        sub(/^[ \t]*\[/, "", line)
-        sub(/\][ \t]*.*/, "", line)
-        section = trim(line)
-        next
-    }
-    /^[ \t]*#/ || /^[ \t]*$/ { next }
-    {
-        eq = index($0, "=")
-        if (eq == 0) next
-        key = trim(substr($0, 1, eq - 1))
-        val = trim(substr($0, eq + 1))
-        if (val ~ /^"/) {
-            sub(/^"/, "", val)
-            sub(/"[ \t]*$/, "", val)
-        } else {
-            sub(/[ \t]+#.*/, "", val)
-            val = trim(val)
+# `section.key<TAB>value`, sorted so join can line the two files up. Values are
+# never printed; they are only compared.
+parse() {
+    LC_ALL=C awk '
+        # \r is trimmed as well: a config that came through a Windows editor
+        # has CRLF line endings, and leaving the \r on the value would report
+        # every key as changed.
+        function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+        /^[ \t]*\[/ {
+            line = $0
+            sub(/^[ \t]*\[/, "", line)
+            sub(/\][ \t]*.*/, "", line)
+            section = trim(line)
+            next
         }
-        print section "." key "\t" val
-    }
-' "$tmp")
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        {
+            eq = index($0, "=")
+            if (eq == 0) next
+            key = trim(substr($0, 1, eq - 1))
+            val = trim(substr($0, eq + 1))
+            if (substr(val, 1, 1) == "\"") {
+                val = substr(val, 2)
+                sub(/"[ \t\r]*$/, "", val)
+            } else {
+                sub(/[ \t]+#.*/, "", val)
+                val = trim(val)
+            }
+            print section "." key "\t" val
+        }
+    ' "$1" | LC_ALL=C sort -t "$(printf '\t')" -k1,1
+}
+
+parse "$tmp/apk.toml" > "$tmp/apk.keys"
+parse "$example" > "$tmp/example.keys"
+
+# Keys only in the APK (first file) are reported, as are shared keys whose
+# values differ. -e '' makes a missing example value compare as empty, which
+# reports an APK-only key instead of dropping it.
+bad=$(
+    LC_ALL=C join -t "$(printf '\t')" -j1 -a1 -e '' -o '0,1.2,2.2' \
+        "$tmp/apk.keys" "$tmp/example.keys" |
+    while IFS=$'\t' read -r key apkval exval; do
+        [ -n "$key" ] || continue
+        [ "$apkval" = "$exval" ] || printf '%s ' "$key"
+    done
+)
+bad=${bad% }
 
 if [ -n "$bad" ]; then
-    echo "FAIL: $apk bundles live configuration:$bad" >&2
-    echo "The APK asset must be the blank dialer.toml.example; values are not printed." >&2
+    echo "FAIL: $apk bundles configuration that differs from dialer.toml.example:$bad" >&2
+    echo "The APK asset must be the blank example; values are not printed." >&2
     exit 1
 fi
 
-echo "OK: bundled dialer.toml carries only blank or placeholder settings"
+echo "OK: bundled dialer.toml matches the blank example"

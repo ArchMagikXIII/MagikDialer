@@ -69,20 +69,53 @@ The APK proves these exist somewhere but are not in this repository:
    binary is newer than this tree in Android-specific ways (AAudio, phone UI,
    volume controls, log tab), but those sources are not here.
 
+## What the Android panel expects
+
+The APK's `assets/gui/panel.html` is a phone build of `gui/panel.html`, not a
+drop-in replacement for it. It speaks the same command vocabulary as the
+desktop panel (`call`, `hangup`, `hold`, `swap`, `transfer`, `dtmf`, `sms`,
+`thread`, `summary`, `transcript`, `sync`, `settings`, `contacts`, `probe`,
+`record`, `redial`, `mute`, `answer`, `decline`), and adds an interface the
+Android tree has to provide. Rebuilding it here would leave dead controls, so
+the contract is recorded instead:
+
+- A JavaScript interface named `Phone` on the WebView (`addJavascriptInterface`)
+  with `unrestricted()` (is the app exempt from battery optimization),
+  `tail()` (the dialer's recent console output, for the Log tab),
+  `inCall(boolean)` (hold/release the phone's call audio mode), `speaker(boolean)`
+  (earpiece or loudspeaker) and `openBatterySettings()`.
+- Commands `mic <0-200>` and `speaker <0-200>` from the page, and `mic`,
+  `speaker` and `loud` in the state the server returns. The desktop server has
+  none of these; `grep` for `micvol` in `src/panel.zig` returns nothing.
+
+That is the whole difference in practice: the phone layout, the two volume
+sliders, the Log tab and the battery row. If a shared panel is ever wanted,
+those two commands and three state fields are what `src/cli.zig` and
+`src/panel.zig` would have to grow, and the desktop could drive them with
+`pactl set-source-volume` and `pactl set-sink-volume`.
+
 ## Bundled configuration gate
 
-`check-bundled-config.sh` rejects an APK whose `assets/dialer.toml` carries a
-real server, account, AI key, caller ID or contact URL instead of the blank
-example's placeholders. It prints key names only, never values.
+`check-bundled-config.sh` rejects an APK whose `assets/dialer.toml` is not the
+blank example. It does not carry a list of interesting keys: it parses the
+asset and `dialer.toml.example` the same way and reports every key whose value
+differs, plus every key the example does not have. A list would miss the key
+nobody thought of, which is how a password ships. Formatting is ignored
+(comments, blank lines, CRLF, order), and only key names are printed, never
+values.
 
 ```bash
 bash packaging/android/check-bundled-config.sh voipdialer-0.2.20.apk
 ```
 
-`test-check-bundled-config.sh` checks the gate itself: it builds a blank and a
-filled-in APK in a temp directory (only `python3` is needed, an APK is a zip),
-asserts the blank one passes and the filled-in one fails naming its keys, and
-asserts no configured value reaches the output. CI runs it, so the gate keeps
+On the `0.2.20` APK that reports 15 keys, including `server.host`,
+`account.password`, `account.caller_id`, `audio.codec` and `contacts.url`.
+
+`test-check-bundled-config.sh` checks the gate itself: it builds APKs in a temp
+directory (only `python3` is needed, an APK is a zip) carrying the example, the
+same settings reformatted, a filled-in config, a key the example does not have
+and a changed default, then asserts which pass, that failures name their keys,
+and that no configured value reaches the output. CI runs it, so the gate keeps
 working even though no APK is built there.
 
 ```bash

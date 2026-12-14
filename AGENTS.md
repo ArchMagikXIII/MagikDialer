@@ -93,14 +93,15 @@ need only `zig fmt --check` plus the suite that asserts what you touched
   (x86_64/aarch64 Linux, x86_64 Windows, aarch64 macOS) and `SHA256SUMS`
   published cleanly.
 - Test counts on this tree: unit 140, integration 139, TCP 124, panel 88,
-  stress 3, `gui_smoke` 11 checks, and 14 checks in the Android
+  stress 3, `gui_smoke` 11 checks, and 20 checks in the Android
   bundled-config gate's self-test.
 - There is no Android project here. `packaging/android/README.md` records what
   the `0.2.20` APK (debug-signed, arm64 only, live `assets/dialer.toml`) was
   built with and which sources are missing, and
   `packaging/android/check-bundled-config.sh` fails an APK whose bundled
-  config carries real settings. Both are run by CI; neither can build an APK,
-  which needs the original Android tree, the SDK/NDK and a keystore.
+  config differs from `dialer.toml.example` in any key, so a new setting is
+  covered without editing the gate. Both are run by CI; neither can build an
+  APK, which needs the original Android tree, the SDK/NDK and a keystore.
 - `packaging/PKGBUILD` is at `pkgver=0.2.5` but still carries the `0.2.4`
   sums, so `makepkg -f` will refuse until the `v0.2.5` `SHA256SUMS` is pinned;
   `.SRCINFO` is generated from it with `makepkg --printsrcinfo`. `makepkg -f`

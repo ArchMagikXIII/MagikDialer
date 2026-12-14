@@ -35,15 +35,18 @@ extension, and a ring you can hear while the call is placed.
   device leaves them silent with one warning. The four settings are in
   `dialer.toml.example` and both panels' Setup tabs.
 - `packaging/android/check-bundled-config.sh` rejects an Android APK whose
-  bundled `assets/dialer.toml` carries a live server, account, caller ID, AI
-  key or contact URL instead of the blank example's placeholders. It prints the
-  key names only, so a password never reaches the log. The `0.2.20` APK fails
-  it, and `packaging/android/README.md` records what that APK was built with,
-  how it is signed, and which Android sources this repository does not contain.
-  `packaging/android/test-check-bundled-config.sh` now checks the gate itself
-  (14 checks, run in CI): it builds a blank and a filled-in APK in a temp dir
-  with only `python3`, and asserts the first passes, the second fails naming
-  its keys, and no value from the config appears in the output.
+  bundled `assets/dialer.toml` differs from `dialer.toml.example` in any key,
+  including a key the example does not have, instead of watching a fixed list
+  of settings; formatting, comments and CRLF are ignored. It prints key names
+  only, so a password never reaches the log. The `0.2.20` APK fails it on 15
+  keys, and `packaging/android/README.md` records what that APK was built with,
+  how it is signed, what the Android panel expects, and which Android sources
+  this repository does not contain.
+  `packaging/android/test-check-bundled-config.sh` checks the gate itself (20
+  checks, run in CI): it builds APKs in a temp dir with only `python3` and
+  asserts that the example and the same settings reformatted pass, that a
+  filled-in config, an unknown key and a changed default fail naming their
+  keys, and that no configured value appears in the output.
 - The panel suite now loads a 5001-entry phone book and asserts the page
   receives exactly 5000 contacts, so the cap is tested rather than implied.
 
