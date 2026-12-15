@@ -415,7 +415,11 @@ dir = "${tmp}/store"
       30,
     );
     check("a new conversation opens for the typed peer", opened);
-    await evaluate(`document.getElementById('draft').value = 'hello from the page'`);
+    await evaluate(`(() => {
+      const draft = document.getElementById('draft');
+      draft.value = 'hello from the page';
+      draft.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
     await evaluate(`document.getElementById('send').click()`);
     const bubbles = await evaluate("document.getElementById('bubbles').innerText");
     check("the page shows the outgoing text", bubbles.includes("hello from the page"), bubbles);

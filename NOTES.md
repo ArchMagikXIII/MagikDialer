@@ -7,7 +7,30 @@ decisions and state.
 
 Last updated: 2026-12-15.
 
-## Current increment: modern Messages tab and caller-ID proof (complete)
+## Current increment: Messages drafts, suggestions and header detail (complete)
+
+The Messages tab in both panels got three practical additions. `+ New message`
+now searches the cached phone book while the user types and shows up to six
+matching contacts (name and number), so a conversation no longer needs an exact
+name or number; clicking a suggestion opens that number's thread. Drafts now
+belong to their conversation: leaving a thread saves its draft, opening it
+restores it, sending removes it, and the conversation list previews it as
+`Draft: …`. The thread header shows the number under a known contact's name,
+the browser panel's thread avatar gets its color (it was missing the inline
+background), and the send button stays disabled while the composer is empty.
+
+### Verified
+
+`node tests/panel_js_test.js` 173 of 173 (10 new checks: suggestions, draft
+persistence, draft preview, header subtitle and avatar color),
+`node tests/qml_js_test.js` 205 of 205 (10 new checks for the same helpers),
+`node tests/panel_browser_test.js` 30 of 30 in headless Chromium (the text now
+fires an input event before clicking send) and `bash tests/gui_smoke.sh` 20 of
+20 (the QML panel loads and calls with no QML errors). No Zig source changed,
+so the desktop binary and the other suites were not rerun. The browser and GUI
+screenshots from those runs were not viewed by eye.
+
+## Earlier increment: modern Messages tab and caller-ID proof (complete)
 
 The Messages tab in `gui/panel.html` and `gui/shell.qml` was restyled like a
 modern phone chat app: avatar circles with a contact initial (and the cached

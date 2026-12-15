@@ -87,10 +87,14 @@ ShellRoot {
   property string openPeer: ""
   property var threadItems: []
   property string draft: ""
+  // Half-written messages kept per peer, so switching conversations neither
+  // loses a draft nor carries it into the wrong chat.
+  property var drafts: ({})
   // New-conversation composer: the thread list only shows peers that already
   // have messages, so this is how a number with none gets its first one.
   property bool composing: false
   property string composePeer: ""
+  property var composeSuggestions: []
   property int restarts: 0
   // Set once the user closed the panel, so the dialer exiting is not treated
   // as a crash to recover from.
@@ -363,10 +367,33 @@ ShellRoot {
     send("transcript " + callId)
   }
 
+  function saveDraft(peer, text) {
+    var copy = {}
+    for (var key in drafts) copy[key] = drafts[key]
+    if (String(peer).length > 0) {
+      if (String(text || "").length > 0) copy[peer] = String(text)
+      else delete copy[peer]
+    }
+    drafts = copy
+  }
+
+  function closeThread() {
+    if (openPeer.length > 0) saveDraft(openPeer, draft)
+    openPeer = ""
+    draft = ""
+    threadItems = []
+    summaryText = ""
+    summarising = false
+    pendingSms = []
+  }
+
   function openThread(p) {
+    if (openPeer.length > 0 && openPeer !== p) saveDraft(openPeer, draft)
     openPeer = p
+    draft = drafts[p] || ""
     composing = false
     composePeer = ""
+    composeSuggestions = []
     threadItems = []
     summaryText = ""
     summarising = false
@@ -376,7 +403,24 @@ ShellRoot {
 
   function startCompose() {
     composePeer = ""
+    composeSuggestions = []
     composing = true
+  }
+
+  // Phone-book entries matching what is typed in the new-message field; six
+  // is enough because the cached book can hold 40000 entries.
+  function composeMatches(query) {
+    var q = String(query || "").trim().toLowerCase()
+    if (q.length === 0) return []
+    var out = []
+    for (var i = 0; i < contactsList.length && out.length < 6; i++) {
+      var c = contactsList[i]
+      var name = String(c.name || "")
+      var number = String(c.number || "")
+      if (name.toLowerCase().indexOf(q) >= 0 || number.toLowerCase().indexOf(q) >= 0)
+        out.push({ name: name || number, number: number })
+    }
+    return out
   }
 
   // What was typed becomes a peer. An exact contact name (or number) resolves
@@ -402,6 +446,7 @@ ShellRoot {
     pendingSms = pendingSms.concat([{ text: draft }])
     send("sms " + openPeer + " " + draft)
     draft = ""
+    saveDraft(openPeer, "")
     bubbleList.positionViewAtEnd()
   }
 
@@ -474,6 +519,17 @@ ShellRoot {
   function peerInitial(p) {
     var name = peerName(p).trim()
     return name.length > 0 ? name.charAt(0).toUpperCase() : "#"
+  }
+
+  // The thread header shows the number under a known contact's name.
+  function peerDetail(p) {
+    var peer = String(p || "")
+    return peerName(peer) !== peer && peer.length > 0 ? peer : "text message"
+  }
+
+  function draftPreview(p, last) {
+    var text = String((drafts || {})[p] || "")
+    return text.length > 0 ? "Draft: " + text : String(last || "")
   }
 
   function avatarColor(p) {
@@ -1539,10 +1595,16 @@ ShellRoot {
                     color: root.text
                     font.pixelSize: 12
                     font.family: "monospace"
-                    onTextChanged: root.composePeer = text
+                    onTextChanged: {
+                      root.composePeer = text
+                      root.composeSuggestions = root.composeMatches(text)
+                    }
                     onAccepted: root.openComposed()
                     onVisibleChanged: if (visible) forceActiveFocus()
-                    Keys.onEscapePressed: root.composing = false
+                    Keys.onEscapePressed: {
+                      root.composing = false
+                      root.composeSuggestions = []
+                    }
                   }
 
                   Text {
@@ -1648,8 +1710,9 @@ ShellRoot {
 
                         Text {
                           Layout.fillWidth: true
-                          text: modelData.last
-                          color: modelData.unread > 0 ? root.text : root.subtext
+                          text: root.draftPreview(modelData.peer, modelData.last)
+                          color: modelData.unread > 0 || (root.drafts[modelData.peer] || "").length > 0
+                            ? root.text : root.subtext
                           font.pixelSize: 11
                           font.weight: modelData.unread > 0 ? Font.DemiBold : Font.Normal
                           elide: Text.ElideRight
@@ -1679,6 +1742,65 @@ ShellRoot {
                     id: threadMouse
                     anchors.fill: parent
                     onClicked: root.openThread(modelData.peer)
+                  }
+                }
+              }
+
+              // Suggestions drop over the conversation list while a new peer
+              // is being typed; picking one opens that number's thread.
+              Rectangle {
+                id: composeSuggestBox
+                anchors.top: composeRow.bottom
+                anchors.topMargin: 4
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: Math.min(root.composeSuggestions.length, 5) * 36 + 8
+                visible: root.composing && root.composeSuggestions.length > 0
+                z: 20
+                radius: 10
+                color: root.surface
+                border.width: 1
+                border.color: "#2a2a3e"
+
+                ListView {
+                  anchors.fill: parent
+                  anchors.margins: 4
+                  clip: true
+                  spacing: 2
+                  model: root.composeSuggestions
+
+                  delegate: Rectangle {
+                    width: ListView.view.width
+                    height: 34
+                    radius: 8
+                    color: suggestMouse.pressed ? root.surfaceHover : "transparent"
+
+                    RowLayout {
+                      anchors.fill: parent
+                      anchors.leftMargin: 8
+                      anchors.rightMargin: 8
+                      spacing: 8
+
+                      Text {
+                        Layout.fillWidth: true
+                        text: modelData.name
+                        color: root.text
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        text: modelData.number
+                        color: root.subtext
+                        font.pixelSize: 10
+                      }
+                    }
+
+                    MouseArea {
+                      id: suggestMouse
+                      anchors.fill: parent
+                      onClicked: root.openThread(modelData.number)
+                    }
                   }
                 }
               }
@@ -1717,7 +1839,7 @@ ShellRoot {
                     MouseArea {
                       id: backMouse
                       anchors.fill: parent
-                      onClicked: root.openPeer = ""
+                      onClicked: root.closeThread()
                     }
                   }
 
@@ -1750,7 +1872,7 @@ ShellRoot {
                     }
 
                     Text {
-                      text: "text message"
+                      text: root.peerDetail(root.openPeer)
                       color: root.subtext
                       font.pixelSize: 10
                     }

@@ -94,6 +94,7 @@ function node(id) {
       scrollHeight: 0,
       disabled: false,
       focused: false,
+      style: {},
       classList: {
         hidden: null,
         toggle(_name, on) {
@@ -317,12 +318,25 @@ check("a contact name replaces the number in the header", node("threadpeer").tex
 check("the thread avatar shows the initial", node("threadavatar").textContent === "A", node("threadavatar").textContent);
 check("a day separator heads the messages", threadHTML["#bubbles"].includes('class="daysep"') && threadHTML["#bubbles"].includes("Today"), threadHTML["#bubbles"]);
 check("an outgoing bubble carries a sent tick", threadHTML["#bubbles"].includes('class="ticks"'), threadHTML["#bubbles"]);
+check("the thread avatar is colored and the header shows the number", node("threadavatar").style.background && node("threadsub").textContent === "alice", `color=${node("threadavatar").style.background} sub=${node("threadsub").textContent}`);
 S.threads = [{ peer: "alice", last: "hi", unread: 2, at: Date.now() }];
 S.threadQuery = "";
 renderThreads();
 check("a conversation row shows an avatar with the initial", threadHTML["#threadlist"].includes('class="avatar"') && threadHTML["#threadlist"].includes(">A</span>"), threadHTML["#threadlist"]);
 check("an unread conversation is marked", threadHTML["#threadlist"].includes('class="conv unread"'), threadHTML["#threadlist"]);
+S.drafts = { alice: "half written" };
+renderThreads();
+check("a saved draft is shown in the conversation row", threadHTML["#threadlist"].includes('class="draftflag">Draft:</span> half written'), threadHTML["#threadlist"]);
+S.drafts = {};
 S.contacts = [];
+S.openPeer = "bob";
+S.threadItems = [];
+S.pending = [];
+S.summaryText = "";
+S.summarising = false;
+node("threadsub").textContent = "";
+renderThread();
+check("an unknown peer keeps the text message subtitle", node("threadsub").textContent === "text message", node("threadsub").textContent);
 
 console.log("== the calls list and a transcript ==");
 const fmtDuration = lift("function fmtDuration(", "// --- rendering");
@@ -822,6 +836,25 @@ node("draft").value = "hello";
 const noPeer = took(() => sendSms());
 check("a draft with no thread open sends nothing", noPeer.sent.length === 0, JSON.stringify(noPeer.sent));
 
+// Drafts belong to their conversation: leaving one keeps its text and another
+// conversation brings its own text back.
+const openThreadSource = slice("function openThread(", "// What was typed");
+const openThreadForDrafts = new Function(
+  "S", "$", "send", "dropRendered", "updateComposer",
+  `${openThreadSource}\nreturn openThread;`,
+)(S, (sel) => node(sel.replace(/^#/, "")), () => {}, () => {}, () => {});
+S.drafts = {};
+S.openPeer = "alice";
+node("draft").value = "half written";
+openThreadForDrafts("bob");
+check("leaving a conversation keeps its draft", S.drafts.alice === "half written" && node("draft").value === "", `drafts=${JSON.stringify(S.drafts)} draft=${node("draft").value}`);
+node("draft").value = "to bob";
+openThreadForDrafts("alice");
+check("returning brings the saved draft back", S.drafts.bob === "to bob" && node("draft").value === "half written", `drafts=${JSON.stringify(S.drafts)} draft=${node("draft").value}`);
+S.drafts = {};
+S.openPeer = "";
+node("draft").value = "";
+
 console.log("== switching tabs ==");
 // The nav and the sections are looked up by selector rather than by id, so the
 // stub document answers the two queries the page makes and nothing else.
@@ -970,8 +1003,9 @@ const interaction = new Function(
   "document",
   "setTimeout",
   "clearTimeout",
+  "esc",
   `${slice("function typeKey(", "// The state line carries")}\n` +
-    "return { typeKey, dial, sendSms, wire };",
+    "return { typeKey, dial, sendSms, wire, composeMatches, renderComposeSuggestions, closeCompose };",
 )(
   S,
   (sel) => node(sel.replace(/^#/, "")),
@@ -1024,8 +1058,9 @@ const interaction = new Function(
   (id) => {
     if (timers[id - 1]) timers[id - 1].cleared = true;
   },
+  esc,
 );
-const { wire } = interaction;
+const { wire, composeMatches, renderComposeSuggestions, closeCompose } = interaction;
 const lastWireNotice = () => wireNotices[wireNotices.length - 1] || { text: "", warn: false };
 const lastTimer = () => timers[timers.length - 1];
 const fired = (fn) => {
@@ -1051,7 +1086,7 @@ wire();
 const wired = Object.keys(nodeEvents).sort();
 const expectedIds = [
   "answer", "back", "call", "callfind", "calllist", "calltext-close", "contactlist", "decline",
-  "draft", "hangup", "hold", "morecontacts", "mute", "newmsg", "newopen", "newpeer",
+  "draft", "hangup", "hold", "morecontacts", "mute", "newmsg", "newopen", "newpeer", "newsuggest",
   "number", "probe", "record", "refreshcalls", "rescan", "save", "search", "send", "swap",
   "sync", "threadai", "threadback", "threadcall", "threadfind", "threadlist", "transfer",
   "transferto",
@@ -1159,6 +1194,30 @@ nodeEvents.threadfind.keydown({ key: "a" });
 check("another key in the search field sends nothing", wireSent.length - searchBefore === 2, String(wireSent.length - searchBefore));
 S.threadQuery = "";
 
+check(
+  "new message suggestions match a name or number and stop at six",
+  composeMatches("  ALI ").length === 1 && composeMatches("  ALI ")[0].number === "201" &&
+    composeMatches("20").length === 2 && composeMatches("").length === 0,
+  JSON.stringify(composeMatches("  ALI ")),
+);
+S.contacts = Array.from({ length: 20 }, (_, i) => ({ name: "Test " + i, number: "70" + i }));
+check("suggestions are capped at six", composeMatches("test").length === 6, String(composeMatches("test").length));
+S.contacts = [
+  { name: "Alice Smith", number: "201" },
+  { name: "Bob", number: "202" },
+];
+
+S.composing = true;
+node("newpeer").value = "ali";
+renderComposeSuggestions();
+check(
+  "typing in new message offers matching contacts",
+  node("newsuggest").classList.hidden === false && node("newsuggest").innerHTML.includes('data-number="201"'),
+  `hidden=${node("newsuggest").classList.hidden} html=${node("newsuggest").innerHTML}`,
+);
+closeCompose();
+check("closing the composer clears and hides the suggestions", S.composing === false && node("newpeer").value === "" && node("newsuggest").classList.hidden === true, `hidden=${node("newsuggest").classList.hidden}`);
+
 S.composing = false;
 fired(() => nodeEvents.newmsg.click());
 check(
@@ -1173,6 +1232,8 @@ check(
   openedThread === "201" && S.composing === false && node("newpeer").value === "",
   `opened=${openedThread} composing=${S.composing}`,
 );
+nodeEvents.newsuggest.click({ target: { closest: (sel) => (sel === "li[data-number]" ? { dataset: { number: "202" } } : null) } });
+check("clicking a suggestion opens that contact", openedThread === "202", openedThread);
 
 S.openPeer = "alice";
 S.summarising = false;

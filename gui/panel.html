@@ -100,6 +100,11 @@
   .msgsearch input { border-radius: 22px; padding-left: 14px; background: var(--surface); }
   #newmsg { border-radius: 22px; padding: 9px 14px; background: var(--surface); font-weight: 600; }
   #newpeer, #newopen { border-radius: 22px; }
+  .suggest { max-height: 170px; overflow-y: auto; gap: 2px; padding: 4px; border-radius: 14px; background: var(--surface); }
+  .suggest li { cursor: pointer; border-radius: 10px; padding: 7px 10px !important; }
+  .suggest li:hover { background: var(--surface-hover, var(--inset)); }
+  .draftflag { color: var(--red); font-weight: 600; }
+  #send:disabled { opacity: .45; }
   .conv {
     display: flex !important; align-items: center; gap: 10px; padding: 10px 10px !important;
     border-radius: 14px !important; background: transparent !important;
@@ -235,6 +240,7 @@
           <input id="newpeer" class="hidden grow" placeholder="Number or contact name">
           <button id="newopen" class="hidden primary">open</button>
         </div>
+        <ul class="list suggest hidden" id="newsuggest"></ul>
         <ul class="list" id="threadlist"></ul>
       </div>
       <div id="msgs-thread" class="hidden">
@@ -243,7 +249,7 @@
           <span class="avatar small" id="threadavatar"></span>
           <div class="grow">
             <div class="name" id="threadpeer"></div>
-            <div class="muted">text message</div>
+            <div class="muted" id="threadsub">text message</div>
           </div>
           <button id="threadcall" class="ghost" title="Call this number">call</button>
           <button id="threadai" class="ghost" title="Summarise this conversation">ai</button>
@@ -361,7 +367,7 @@ const S = {
   tab: "dial", search: "", contactRows: 200, contacts: [], threads: [], history: [],
   historyQuery: "", threadQuery: "",
   callId: "", callText: "",
-  openPeer: "", threadItems: [], composing: false, pending: [],
+  openPeer: "", threadItems: [], composing: false, pending: [], drafts: {},
   settingsValues: {}, settingsLoaded: false, configPath: "",
   captureDevices: [], playbackDevices: [], settingsGeneration: -1,
   summarising: false, summaryText: "", syncing: false,
@@ -549,6 +555,10 @@ function renderThreads() {
     const name = contactName(t.peer);
     const initial = peerInitial(t.peer);
     const unread = t.unread > 0;
+    const draft = String((S.drafts || {})[t.peer] || "");
+    const snippet = draft.length > 0
+      ? '<span class="draftflag">Draft:</span> ' + esc(draft)
+      : esc(String(t.last || ""));
     return '<li data-peer="' + esc(t.peer) + '" class="conv' + (unread ? " unread" : "") + '">' +
       '<span class="avatar" style="background:' + avatarColor(t.peer) + '">' + esc(initial) + "</span>" +
       '<span class="convbody">' +
@@ -557,7 +567,7 @@ function renderThreads() {
           '<span class="time">' + esc(fmtListTime(t.at)) + "</span>" +
         "</span>" +
         '<span class="convbottom">' +
-          '<span class="snippet">' + esc(String(t.last || "")) + "</span>" +
+          '<span class="snippet">' + snippet + "</span>" +
           (unread ? '<span class="unread">' + t.unread + "</span>" : "") +
         "</span>" +
       "</span>" +
@@ -617,9 +627,16 @@ function renderThread() {
   if (!open) return;
 
   const peer = S.openPeer;
-  $("#threadpeer").textContent = contactName(peer);
+  const name = contactName(peer);
+  $("#threadpeer").textContent = name;
+  $("#threadsub").textContent = name !== peer ? peer : "text message";
   const avatar = $("#threadavatar");
-  if (avatar) avatar.textContent = peerInitial(peer);
+  if (avatar) {
+    avatar.textContent = peerInitial(peer);
+    if (avatar.style) avatar.style.background = avatarColor(peer);
+  }
+  const sendBtn = $("#send");
+  if (sendBtn) sendBtn.disabled = !(($("#draft").value || "").trim().length > 0);
 
   const bubbles = [];
   let prevAt = 0;
@@ -786,7 +803,12 @@ function applyState(msg) {
 }
 
 function openThread(peer) {
+  // Keep the half-written message with its own conversation while the user
+  // looks at another one, and bring that conversation's draft back.
+  if (S.openPeer.length > 0) S.drafts[S.openPeer] = $("#draft").value || "";
   S.openPeer = peer;
+  $("#draft").value = S.drafts[peer] || "";
+  updateComposer();
   S.threadItems = [];
   S.summaryText = "";
   S.summarising = false;
@@ -1027,8 +1049,55 @@ function sendSms() {
   S.pending.push({ text });
   send("sms " + S.openPeer + " " + text);
   draft.value = "";
+  if (S.drafts) delete S.drafts[S.openPeer];
+  updateComposer();
   dropRendered("#bubbles");
   renderThread();
+}
+
+// Matching phone-book entries for the new-message field. Only the first few
+// are offered: the cached book can hold 40000 entries and the user only needs
+// the row they are typing.
+function composeMatches(query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (q.length === 0) return [];
+  const out = [];
+  for (const c of S.contacts || []) {
+    const name = String(c.name || "");
+    const number = String(c.number || "");
+    if (name.toLowerCase().includes(q) || number.toLowerCase().includes(q)) {
+      out.push({ name: name || number, number });
+      if (out.length >= 6) break;
+    }
+  }
+  return out;
+}
+
+function renderComposeSuggestions() {
+  const list = $("#newsuggest");
+  if (!list) return;
+  const field = $("#newpeer");
+  const matches = S.composing ? composeMatches(field ? field.value : "") : [];
+  list.innerHTML = matches.map((c) =>
+    '<li data-number="' + esc(c.number) + '">' +
+      '<span class="name">' + esc(c.name) + "</span>" +
+      '<span class="tail">' + esc(c.number) + "</span>" +
+    "</li>").join("");
+  list.classList.toggle("hidden", matches.length === 0);
+}
+
+function updateComposer() {
+  const sendBtn = $("#send");
+  if (sendBtn) sendBtn.disabled = !(($("#draft").value || "").trim().length > 0);
+}
+
+function closeCompose() {
+  S.composing = false;
+  const field = $("#newpeer");
+  if (field) field.value = "";
+  $("#newpeer").classList.add("hidden");
+  $("#newopen").classList.add("hidden");
+  renderComposeSuggestions();
 }
 
 function wire() {
@@ -1107,23 +1176,31 @@ function wire() {
     $("#newpeer").classList.toggle("hidden", !S.composing);
     $("#newopen").classList.toggle("hidden", !S.composing);
     if (S.composing) $("#newpeer").focus();
+    renderComposeSuggestions();
   });
   const openComposed = () => {
     const field = $("#newpeer");
     const peer = resolveComposed(field.value || "");
     if (!peer) return;
-    S.composing = false;
-    field.value = "";
-    $("#newpeer").classList.add("hidden");
-    $("#newopen").classList.add("hidden");
+    closeCompose();
     openThread(peer);
   };
   $("#newopen").addEventListener("click", openComposed);
+  $("#newpeer").addEventListener("input", renderComposeSuggestions);
   $("#newpeer").addEventListener("keydown", (event) => {
     if (event.key === "Enter") openComposed();
   });
+  $("#newsuggest").addEventListener("click", (event) => {
+    const row = event.target.closest("li[data-number]");
+    if (!row) return;
+    closeCompose();
+    openThread(row.dataset.number);
+  });
   $("#threadback").addEventListener("click", () => {
+    if (S.openPeer.length > 0) S.drafts[S.openPeer] = $("#draft").value || "";
     S.openPeer = "";
+    $("#draft").value = "";
+    updateComposer();
     S.threadItems = [];
     S.pending = [];
     S.summaryText = "";
@@ -1131,6 +1208,7 @@ function wire() {
     send(threadsCommand());
     render();
   });
+  $("#draft").addEventListener("input", updateComposer);
   $("#threadcall").addEventListener("click", () => {
     if (S.openPeer) send("call " + S.openPeer);
   });

@@ -15,6 +15,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   grouped rounded bubbles, a sent tick on outgoing messages and a pill
   composer with a round send button. The existing search, new-conversation,
   call, AI summary and pending-message behaviour is unchanged.
+- The Messages tab now helps with real conversations: `+ New message` suggests
+  matching phone-book entries while you type a name or number, each
+  conversation keeps its own draft and the list previews it as `Draft: …`,
+  the thread header shows the number under a known contact's name, and the
+  browser panel's thread avatar gets the same color as the list avatar. The
+  send button stays dimmed until there is text.
 
 ### Added
 
@@ -30,10 +36,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `P-Asserted-Identity`. The fake UDP server takes `SIP_USER` and
   `SIP_PASSWORD` from the environment (defaults unchanged) and logs
   `Contact` on INVITE/MESSAGE and `From` on REGISTER.
-- `tests/panel_js_test.js` (163 checks) covers the new chat layout: contact
+- `tests/panel_js_test.js` (173 checks) covers the new chat layout: contact
   names and initials, the thread avatar, day separators, sent ticks, row
-  avatars and unread rows. `tests/qml_js_test.js` (195 checks) covers the QML
-  helpers for list times, day labels, peer names, initials and avatar colors.
+  avatars and unread rows, plus new-message suggestions, saved per-thread
+  drafts, draft previews and the thread header subtitle. `tests/qml_js_test.js`
+  (205 checks) covers the QML helpers for list times, day labels, peer names,
+  initials, avatar colors, suggestions, drafts and the header subtitle.
 
 ## [0.2.5] - 2026-12-10
 
