@@ -10,12 +10,18 @@
 // over `--remote-debugging-pipe`, so there is no HTTP port, no WebSocket and
 // no npm package: node's own `child_process` and a JSON framing are enough.
 //
+// The last section places a real call: a click on the pad and on Call has to
+// reach the dialer and come back as an active call in the page, with the fake
+// SIP server in `tests/fake_sip_server.py` answering the INVITE. That is the
+// only check that the whole chain (DOM -> /api/command -> ipc -> SIP -> state
+// -> DOM) survives a browser rather than a stub.
+//
 // Skips (exit 0) when no Chromium-family browser is installed or the binary is
 // not built, which is the CI case: a green run there still says nothing about
 // the page's look.
 "use strict";
 
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { existsSync, mkdirSync, mkdtempSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
@@ -54,9 +60,7 @@ const browsers = [
 
 function findBrowser() {
   for (const name of browsers) {
-    const which = require("node:child_process").spawnSync("sh", ["-c", `command -v ${name}`], {
-      encoding: "utf8",
-    });
+    const which = spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" });
     if (which.status === 0 && which.stdout.trim()) return which.stdout.trim();
   }
   return null;
@@ -160,6 +164,21 @@ dir = "${tmp}/store"
 `,
   );
 
+  // The call section needs the fake SIP server. Without python3 the rest still
+  // runs; only the call is skipped, because nothing else here talks SIP.
+  const havePython =
+    spawnSync("sh", ["-c", "command -v python3"], { encoding: "utf8" }).status === 0;
+  let sipServer = null;
+  let sipLog = "";
+  if (havePython) {
+    sipServer = spawn("python3", [join(repo, "tests", "fake_sip_server.py"), String(port)], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    sipServer.stdout.on("data", (d) => (sipLog += d));
+    sipServer.stderr.on("data", (d) => (sipLog += d));
+    await waitFor("listening", () => sipLog.includes("listening on"), 30);
+  }
+
   const panel = spawn(bin, ["--config", join(tmp, "dialer.toml"), "panel"], {
     env: { ...process.env, VOIPDIALER_NO_BROWSER: "1" },
     stdio: ["ignore", "pipe", "pipe"],
@@ -175,6 +194,9 @@ dir = "${tmp}/store"
     } catch {}
     try {
       panel.kill("SIGTERM");
+    } catch {}
+    try {
+      sipServer?.kill("SIGKILL");
     } catch {}
   };
   process.on("exit", cleanup);
@@ -307,6 +329,68 @@ dir = "${tmp}/store"
       return [Math.round(r.width), Math.round(r.left)];
     })()`);
     check("a wide window keeps the card at its maximum width", wide[0] === 400 && wide[1] > 0, JSON.stringify(wide));
+
+    console.log("== a call driven from the page ==");
+    await cdp.send(
+      "Emulation.setDeviceMetricsOverride",
+      { width: 390, height: 844, deviceScaleFactor: 1, mobile: true },
+      sessionId,
+    );
+    await evaluate(`document.querySelector('[data-tab="dial"]').click()`);
+    for (const key of ["1", "0", "0", "2"]) {
+      await evaluate(`document.querySelector('#pad button[data-key="${key}"]').click()`);
+    }
+    const typed = await evaluate("document.getElementById('number').value");
+    check("the pad types into the number field", typed === "1002", typed);
+    const idle = await evaluate("document.getElementById('callinfo').textContent");
+    check("an unregistered idle dialer says so", idle === "not registered", idle);
+
+    if (havePython) {
+      await evaluate("document.getElementById('call').click()");
+      const callinfo = async () =>
+        await evaluate("document.getElementById('callinfo').textContent");
+      const active = await waitFor(
+        "the call",
+        async () => (await callinfo()).startsWith("1002 · 00:"),
+        120,
+      );
+
+      check("clicking Call answers the INVITE", sipLog.includes("INVITE answered"), sipLog.slice(-200));
+      check("the page shows an active call with its clock", active, await callinfo());
+      const buttons = await evaluate(`(() => {
+        const hidden = (id) => document.getElementById(id).classList.contains('hidden');
+        return { call: hidden('call'), hangup: hidden('hangup'), incall: hidden('incall'),
+                 transfer: hidden('transferrow') };
+      })()`);
+      check(
+        "the in-call buttons replace Call",
+        buttons.call && !buttons.hangup && !buttons.incall && !buttons.transfer,
+        JSON.stringify(buttons),
+      );
+
+      await evaluate("document.getElementById('mute').click()");
+      const muted = await waitFor(
+        "mute",
+        async () => (await callinfo()).includes("muted"),
+        60,
+      );
+      const muteOn = await evaluate("document.getElementById('mute').classList.contains('on')");
+      check("Mute marks the call muted in the page", muted && muteOn);
+      // Taken while muted, so the picture shows the flag the check just read.
+      await screenshot("incall");
+      await evaluate("document.getElementById('mute').click()");
+
+      await evaluate("document.getElementById('hangup').click()");
+      const ended = await waitFor(
+        "hangup",
+        async () => (await callinfo()) === "not registered",
+        120,
+      );
+      check("End hangs the call up and the page goes idle", ended);
+      check("the server saw the BYE", sipLog.includes("BYE"), sipLog.slice(-200));
+    } else {
+      skip("a call driven from the page (python3 is not installed)");
+    }
 
     console.log(`  (screenshots in ${tmp})`);
     await cdp.send("Browser.close").catch(() => {});

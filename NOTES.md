@@ -21,7 +21,7 @@ bash tests/panel_test.sh        # 88 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 11 checks, real clicks/keys into the panel
 bash tests/installed_panel_test.sh  # 11 checks, the installed panel and its child
-node tests/panel_browser_test.js # 16 checks, the browser page in real Chromium
+node tests/panel_browser_test.js # 24 checks, the browser page in real Chromium, a call included
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
 packaging/make-dist.sh          # release tarballs for four targets + SHA256SUMS
@@ -263,7 +263,7 @@ Chromium after all (`/usr/bin/brave-origin`, Brave Origin 159.1.101.63,
 Chromium 159); what had been checked was `command -v firefox`, `chromium`,
 `google-chrome` and the other usual names, not the one Brave installs under.
 
-`tests/panel_browser_test.js` (16 checks) starts the built binary's `panel`
+`tests/panel_browser_test.js` (24 checks) starts the built binary's `panel`
 subcommand against a scratch config with `register = false` and drives headless
 Chromium over `--remote-debugging-pipe`: nothing to install, no npm package, no
 HTTP debugging port, just node's `child_process` and NUL-separated JSON on fds
@@ -291,6 +291,32 @@ card, an added `min-width: 500px`, a header without the domain, and a pad key
 removed. Without a browser or without a build the script prints a skip and
 exits 0.
 
+### A call placed from the browser page
+
+Drawing the page is not the same as driving it. The last section of
+`tests/panel_browser_test.js` starts `tests/fake_sip_server.py` on the scratch
+config's SIP port (with `[audio] enabled = false`, so the box needs no sound
+card), clicks `1002` on the pad, clicks `Call`, and waits for the page's own
+state to say an active call is up. Every hop is real: the DOM handler posts to
+`/api/command`, the panel writes `call 1002` to the dialer's `ipc` stdin, the
+dialer sends an INVITE over UDP, the fake server answers 200 OK with SDP, the
+state snapshot comes back through `/api/poll`, and `renderDial()` repaints.
+
+What it asserts: the pad types `1002` into the number field, an idle
+unregistered dialer says `not registered`, the fake server logs
+`INVITE answered` after the click, `#callinfo` reads `1002 · 00:0…`, the Call
+button is replaced by End with Mute/Hold/Record and the transfer row shown,
+Mute makes the button `on` and adds `muted` to the call line, and End returns
+the page to `not registered` with the server seeing the BYE. The in-call
+screenshot taken here is at 390 px and shows `1002 · 00:00 · muted · rec`, the
+pink End button where Call was, and the three in-call buttons.
+
+The five new breakages each made it fail: End not sending `hangup` (no BYE,
+page never idle), Call sending the wrong number (`10029` in the call line),
+dropping the muted flag from the call line, keeping End hidden during a call,
+and a pad key that leaves the field empty. The call section skips - and says
+so - when `python3` is missing; the drawing checks above still run.
+
 ### Verified
 
 `zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
@@ -301,8 +327,9 @@ panel 88 and stress 3 all pass on this tree, as do the 157 checks in
 (`./install.sh`, ReleaseSafe): named config loaded, the baked binary spawned
 as the dialer, layout reported on the Dial tab, a killed dialer replaced by a
 different process, nothing left behind and no QML errors, and
-`tests/panel_browser_test.js` passed 16 of 16 in headless Chromium 159 on the
-built binary.
+`tests/panel_browser_test.js` passed 24 of 24 in headless Chromium 159 on the
+built binary, including a call placed from the page against the fake SIP
+server.
 
 ## Latest increment: an inbound re-INVITE is applied, not refused (complete)
 
