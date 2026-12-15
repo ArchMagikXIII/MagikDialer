@@ -301,6 +301,29 @@ check(
   `text=${node("threadai").textContent} disabled=${node("threadai").disabled}`,
 );
 
+// The modern chat layout: a contact name and initial in the header, day
+// separators, sent ticks, avatars and an unread marker in the list.
+S.contacts = [{ name: "Alice Cooper", number: "alice" }];
+S.summaryText = "";
+S.summarising = false;
+S.openPeer = "alice";
+S.threadItems = [
+  { dir: "in", text: "hi", at: Date.now() },
+  { dir: "out", text: "hello", at: Date.now() },
+];
+S.pending = [];
+renderThread();
+check("a contact name replaces the number in the header", node("threadpeer").textContent === "Alice Cooper", node("threadpeer").textContent);
+check("the thread avatar shows the initial", node("threadavatar").textContent === "A", node("threadavatar").textContent);
+check("a day separator heads the messages", threadHTML["#bubbles"].includes('class="daysep"') && threadHTML["#bubbles"].includes("Today"), threadHTML["#bubbles"]);
+check("an outgoing bubble carries a sent tick", threadHTML["#bubbles"].includes('class="ticks"'), threadHTML["#bubbles"]);
+S.threads = [{ peer: "alice", last: "hi", unread: 2, at: Date.now() }];
+S.threadQuery = "";
+renderThreads();
+check("a conversation row shows an avatar with the initial", threadHTML["#threadlist"].includes('class="avatar"') && threadHTML["#threadlist"].includes(">A</span>"), threadHTML["#threadlist"]);
+check("an unread conversation is marked", threadHTML["#threadlist"].includes('class="conv unread"'), threadHTML["#threadlist"]);
+S.contacts = [];
+
 console.log("== the calls list and a transcript ==");
 const fmtDuration = lift("function fmtDuration(", "// --- rendering");
 S.history = [];

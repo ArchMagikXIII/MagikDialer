@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims
 to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The Messages tab in both panels now looks and reads like a modern phone chat
+  app: conversation rows carry an avatar with the contact's initial, the
+  contact's name when the phone book knows the number, a short time, an
+  unread badge and a bold unread row; an open thread shows date separators,
+  grouped rounded bubbles, a sent tick on outgoing messages and a pill
+  composer with a round send button. The existing search, new-conversation,
+  call, AI summary and pending-message behaviour is unchanged.
+
+### Added
+
+- `tests/panel_browser_test.js` (30 checks) now sends a real text from the
+  page: the peer is opened from `+ New message`, the draft is sent, the
+  bubble draws, the fake SIP server receives the `MESSAGE`, the page reports
+  `sent to 1002`, and the `From` carries the configured caller ID. The call
+  check still runs in the same browser session.
+- `tests/integration_test.sh` now runs the caller-ID checks against a clean
+  fake server as extension `102` (`SIP_USER=102`) and asserts that
+  registration and `Contact` stay on `102`, digest auth passes as `102`, and
+  a call and a text both present `3527821543` in `From` and
+  `P-Asserted-Identity`. The fake UDP server takes `SIP_USER` and
+  `SIP_PASSWORD` from the environment (defaults unchanged) and logs
+  `Contact` on INVITE/MESSAGE and `From` on REGISTER.
+- `tests/panel_js_test.js` (163 checks) covers the new chat layout: contact
+  names and initials, the thread avatar, day separators, sent ticks, row
+  avatars and unread rows. `tests/qml_js_test.js` (195 checks) covers the QML
+  helpers for list times, day labels, peer names, initials and avatar colors.
+
 ## [0.2.5] - 2026-12-10
 
 One number for calls and texts, even when the account registers as an

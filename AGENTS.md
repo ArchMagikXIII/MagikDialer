@@ -35,9 +35,9 @@ bash tests/panel_test.sh                       # loopback panel HTTP API, token 
 bash tests/stress_test.sh                      # concurrent calls sharing an allocator
 bash tests/gui_smoke.sh                        # drives the real panel UI, a call from the pad included (needs a display)
 bash tests/installed_panel_test.sh             # the installed panel: named config, baked path, restart (needs ./install.sh and a display)
-node tests/panel_js_test.js                    # 157 checks on the browser page's script (needs node)
-node tests/qml_js_test.js                    # 184 checks on the QML panel's script (needs node)
-node tests/panel_browser_test.js             # 24 checks on the browser page in headless Chromium, a call from the pad included
+node tests/panel_js_test.js                    # 163 checks on the browser page's script (needs node)
+node tests/qml_js_test.js                    # 195 checks on the QML panel's script (needs node)
+node tests/panel_browser_test.js             # 30 checks on the browser page in headless Chromium, a call and a text from the page included
 bash packaging/android/test-check-bundled-config.sh  # APK config gate, needs python3
 ```
 
@@ -102,11 +102,11 @@ need only `zig fmt --check` plus the suite that asserts what you touched
   (tag on `428042d`, checksum pin `0b79ca9`), whose four tarballs
   (x86_64/aarch64 Linux, x86_64 Windows, aarch64 macOS) and `SHA256SUMS`
   published cleanly.
-- Test counts on this tree: unit 141, integration 139, TCP 124, panel 88,
-  stress 3, `gui_smoke` 20 checks, `installed_panel_test` 11 checks, 157
+- Test counts on this tree: unit 141, integration 144, TCP 124, panel 88,
+  stress 3, `gui_smoke` 20 checks, `installed_panel_test` 11 checks, 163
   checks on the browser page's script
-  (`tests/panel_js_test.js`, needs `node`), 24 on the page in headless Chromium
-  (`tests/panel_browser_test.js`, skips without a browser), 184 on the QML
+  (`tests/panel_js_test.js`, needs `node`), 30 on the page in headless Chromium
+  (`tests/panel_browser_test.js`, skips without a browser), 195 on the QML
   panel's script
   (`tests/qml_js_test.js`, needs `node`), and 23 checks in the Android
   bundled-config gate's self-test.

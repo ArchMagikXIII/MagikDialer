@@ -122,6 +122,7 @@ const expected = [
   "switchTab", "press", "backspace", "dial", "hangup", "swapCalls", "transferCall",
   "toggleCall", "openThread", "startCompose", "resolveComposed", "openComposed",
   "sendSms", "dropPending", "requestSummary", "clock", "fmtTime", "fmtDay",
+  "fmtListTime", "dayKey", "dayLabel", "peerName", "peerInitial", "avatarColor",
   "fmtDuration", "clampPanelX", "clampPanelY", "loadPanelPosition",
   "savePanelPosition", "commitPanelPosition", "handleLine", "dialerStarted",
   "dialerStopped",
@@ -346,7 +347,22 @@ global.Date = class extends realDate {
 };
 check("today shows only the time", api.fmtDay(now) === "09:05", api.fmtDay(now));
 check("an older day shows the date too", api.fmtDay(at - 86400000 * 3) === "Dec 11 09:05", api.fmtDay(at - 86400000 * 3));
+check("a conversation from today shows the time", api.fmtListTime(now) === "09:05", api.fmtListTime(now));
+check("a conversation from yesterday says so", api.fmtListTime(now - 86400000) === "Yesterday", api.fmtListTime(now - 86400000));
+check("an older conversation shows the date", api.fmtListTime(now - 86400000 * 3) === "Dec 11", api.fmtListTime(now - 86400000 * 3));
+check("today's messages share a day separator label", api.dayLabel(now) === "Today", api.dayLabel(now));
+check("yesterday's messages get their own label", api.dayLabel(now - 86400000) === "Yesterday", api.dayLabel(now - 86400000));
+check("two messages on one day share a day key", api.dayKey(now) === api.dayKey(now + 3600000), api.dayKey(now));
 global.Date = realDate;
+
+console.log("== chat avatars and names ==");
+fresh();
+scope.contactsList = [{ name: "alice smith", number: "101" }];
+check("a peer name comes from the phone book", api.peerName("101") === "alice smith", api.peerName("101"));
+check("an unknown peer stays its number", api.peerName("202") === "202", api.peerName("202"));
+check("the avatar initial is the first letter", api.peerInitial("101") === "A", api.peerInitial("101"));
+check("an avatar color is stable for a peer", api.avatarColor("101") === api.avatarColor("101"), api.avatarColor("101"));
+check("an empty peer still gets an avatar initial", api.peerInitial("") === "#", api.peerInitial(""));
 
 
 console.log("== the settings form ==");

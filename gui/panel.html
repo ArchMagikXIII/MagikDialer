@@ -92,11 +92,60 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   /* The words the search was for, inside the line that matched. */
   .list li .hit mark { background: var(--yellow); color: #11111b; border-radius: 3px; padding: 0 1px; }
-  .bubbles { display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
-  .bubble { max-width: 80%; padding: 7px 10px; border-radius: 10px; background: var(--surface); white-space: pre-wrap; word-break: break-word; }
-  .bubble.out { align-self: flex-end; background: #2f4f74; }
-  .bubble.pending { opacity: .55; }
-  .bubble .at { display: block; color: var(--sub); font-size: 11px; margin-top: 2px; }
+  /* Messages, in the style of a modern phone chat app: avatars in the
+     conversation list, rounded bubbles, day separators and a pill composer. */
+  #msgs-index, #msgs-thread { display: flex; flex-direction: column; gap: 8px; height: 100%; }
+  #msgs-thread { min-height: 0; }
+  .msgsearch { position: relative; }
+  .msgsearch input { border-radius: 22px; padding-left: 14px; background: var(--surface); }
+  #newmsg { border-radius: 22px; padding: 9px 14px; background: var(--surface); font-weight: 600; }
+  #newpeer, #newopen { border-radius: 22px; }
+  .conv {
+    display: flex !important; align-items: center; gap: 10px; padding: 10px 10px !important;
+    border-radius: 14px !important; background: transparent !important;
+  }
+  .conv:hover { background: var(--surface) !important; }
+  .avatar {
+    width: 40px; height: 40px; flex: none; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: #11111b; font-weight: 700; font-size: 16px; text-transform: uppercase;
+  }
+  .avatar.small { width: 32px; height: 32px; font-size: 13px; }
+  .convbody { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .convtop { display: flex; align-items: baseline; gap: 8px; }
+  .convtop .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .convtop .time { margin-left: auto; color: var(--sub); font-size: 11px; white-space: nowrap; }
+  .convbottom { display: flex; align-items: center; gap: 8px; }
+  .convbottom .snippet { flex: 1; min-width: 0; color: var(--sub); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .convbottom .unread { flex: none; }
+  .conv.unread .name, .conv.unread .snippet { color: var(--text); font-weight: 600; }
+  .conv.unread .time { color: var(--accent); }
+  .threadhead { display: flex; align-items: center; gap: 8px; padding: 2px 0 4px; }
+  .threadhead .grow { min-width: 0; }
+  .threadhead .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .iconbtn { padding: 4px 8px; border-radius: 50%; background: transparent; font-size: 18px; line-height: 1; }
+  .iconbtn:hover { background: var(--surface); }
+  .bubbles { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; padding: 6px 2px 8px; }
+  .daysep { display: flex; justify-content: center; padding: 8px 0 4px; }
+  .daysep span { background: var(--surface); color: var(--sub); font-size: 11px; padding: 3px 10px; border-radius: 12px; }
+  .bubble {
+    max-width: 80%; padding: 8px 12px 6px; border-radius: 18px; background: var(--surface);
+    white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.35;
+  }
+  .bubble.in { align-self: flex-start; border-bottom-left-radius: 5px; }
+  .bubble.out { align-self: flex-end; background: #0b57d0; color: #fff; border-bottom-right-radius: 5px; }
+  .bubble.in[data-group="1"] { border-bottom-left-radius: 18px; border-top-left-radius: 5px; }
+  .bubble.out[data-group="1"] { border-bottom-right-radius: 18px; border-top-right-radius: 5px; }
+  .bubble.pending { opacity: .6; }
+  .bubble .at { display: block; color: var(--sub); font-size: 10px; margin-top: 2px; text-align: right; }
+  .bubble.out .at { color: rgba(255, 255, 255, .75); }
+  .bubble .ticks { margin-left: 4px; }
+  .composer { display: flex; align-items: center; gap: 8px; padding-top: 2px; }
+  .composer input { border-radius: 22px; padding: 10px 14px; background: var(--surface); }
+  .sendbtn {
+    width: 40px; height: 40px; flex: none; border-radius: 50%; padding: 0;
+    font-size: 18px; line-height: 1; display: inline-flex; align-items: center; justify-content: center;
+  }
   .summary { background: var(--inset); border-left: 3px solid var(--yellow); padding: 8px 10px; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
   .transcript { background: var(--inset); border-left: 3px solid var(--accent); padding: 8px 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 0; }
   .list li button.tail { margin-left: auto; padding: 1px 6px; font-size: 11px; color: var(--sub); }
@@ -178,28 +227,32 @@
 
     <section id="tab-msgs" class="hidden">
       <div id="msgs-index">
-        <div class="row">
-          <input id="threadfind" class="grow" placeholder="find conversations - words that were written">
+        <div class="row msgsearch">
+          <input id="threadfind" class="grow" placeholder="Search conversations">
         </div>
         <div class="row">
-          <button id="newmsg" class="grow">+ new message</button>
-          <input id="newpeer" class="hidden grow" placeholder="number or contact name">
-          <button id="newopen" class="hidden">open</button>
+          <button id="newmsg" class="grow">+ New message</button>
+          <input id="newpeer" class="hidden grow" placeholder="Number or contact name">
+          <button id="newopen" class="hidden primary">open</button>
         </div>
         <ul class="list" id="threadlist"></ul>
       </div>
-      <div id="msgs-thread" class="hidden" style="height:100%">
-        <div class="row">
-          <button id="threadback" class="ghost">‹</button>
-          <b class="grow" id="threadpeer"></b>
-          <button id="threadcall">call</button>
-          <button id="threadai">ai</button>
+      <div id="msgs-thread" class="hidden">
+        <div class="threadhead">
+          <button id="threadback" class="iconbtn ghost" title="Back to conversations">‹</button>
+          <span class="avatar small" id="threadavatar"></span>
+          <div class="grow">
+            <div class="name" id="threadpeer"></div>
+            <div class="muted">text message</div>
+          </div>
+          <button id="threadcall" class="ghost" title="Call this number">call</button>
+          <button id="threadai" class="ghost" title="Summarise this conversation">ai</button>
         </div>
-        <div class="bubbles grow" id="bubbles"></div>
+        <div class="bubbles" id="bubbles"></div>
         <div class="summary hidden" id="summary"></div>
-        <div class="row">
-          <input id="draft" class="grow" placeholder="message">
-          <button id="send" class="primary">send</button>
+        <div class="composer">
+          <input id="draft" class="grow" placeholder="Text message">
+          <button id="send" class="sendbtn primary" title="Send" aria-label="Send">↑</button>
         </div>
       </div>
     </section>
@@ -492,13 +545,69 @@ function renderThreads() {
     setHTML("#threadlist", '<li class="muted">no conversations match</li>');
     return;
   }
-  setHTML("#threadlist", S.threads.map((t) =>
-    '<li data-peer="' + esc(t.peer) + '">' +
-      '<span class="name">' + esc(t.peer) + "</span>" +
-      '<span class="tail">' + esc(String(t.last || "").slice(0, 28)) + "</span>" +
-      (t.unread > 0 ? '<span class="unread">' + t.unread + "</span>" : "") +
-      '<span class="tail">' + esc(fmtTime(t.at)) + "</span>" +
-    "</li>").join(""));
+  setHTML("#threadlist", S.threads.map((t) => {
+    const name = contactName(t.peer);
+    const initial = peerInitial(t.peer);
+    const unread = t.unread > 0;
+    return '<li data-peer="' + esc(t.peer) + '" class="conv' + (unread ? " unread" : "") + '">' +
+      '<span class="avatar" style="background:' + avatarColor(t.peer) + '">' + esc(initial) + "</span>" +
+      '<span class="convbody">' +
+        '<span class="convtop">' +
+          '<span class="name">' + esc(name) + "</span>" +
+          '<span class="time">' + esc(fmtListTime(t.at)) + "</span>" +
+        "</span>" +
+        '<span class="convbottom">' +
+          '<span class="snippet">' + esc(String(t.last || "")) + "</span>" +
+          (unread ? '<span class="unread">' + t.unread + "</span>" : "") +
+        "</span>" +
+      "</span>" +
+    "</li>";
+  }).join(""));
+}
+
+// A contact name when the phone book has one, the number or peer otherwise.
+function contactName(peer) {
+  for (const c of S.contacts || []) {
+    if (String(c.number) === String(peer)) return String(c.name || peer);
+  }
+  return String(peer);
+}
+
+function peerInitial(peer) {
+  const name = contactName(peer).trim();
+  return name.length > 0 ? name.charAt(0).toUpperCase() : "#";
+}
+
+function avatarColor(peer) {
+  const palette = ["#89b4fa", "#a6e3a1", "#f9e2af", "#f38ba8", "#cba6f7", "#94e2d5"];
+  let hash = 0;
+  for (let i = 0; i < String(peer).length; i += 1) {
+    hash = (hash * 31 + String(peer).charCodeAt(i)) >>> 0;
+  }
+  return palette[hash % palette.length];
+}
+
+function fmtListTime(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toTimeString().slice(0, 5);
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function sameDay(a, b) {
+  return new Date(a).toDateString() === new Date(b).toDateString();
+}
+
+function dayLabel(ms) {
+  const d = new Date(ms);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return "Today";
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 }
 
 function renderThread() {
@@ -507,12 +616,31 @@ function renderThread() {
   $("#msgs-thread").classList.toggle("hidden", !open);
   if (!open) return;
 
-  $("#threadpeer").textContent = S.openPeer;
-  const bubbles = S.threadItems.map((m) =>
-    '<div class="bubble ' + (m.dir === "out" ? "out" : "in") + '">' + esc(m.text) +
-      '<span class="at">' + esc(fmtTime(m.at)) + "</span></div>");
+  const peer = S.openPeer;
+  $("#threadpeer").textContent = contactName(peer);
+  const avatar = $("#threadavatar");
+  if (avatar) avatar.textContent = peerInitial(peer);
+
+  const bubbles = [];
+  let prevAt = 0;
+  let prevDir = "";
+  for (const m of S.threadItems) {
+    const at = Number(m.at || 0);
+    if (at && (!prevAt || !sameDay(prevAt, at))) {
+      bubbles.push('<div class="daysep"><span>' + esc(dayLabel(at)) + "</span></div>");
+    }
+    const side = m.dir === "out" ? "out" : "in";
+    const grouped = prevAt && at && sameDay(prevAt, at) && prevDir === side && at - prevAt < 300000;
+    bubbles.push('<div class="bubble ' + side + '"' + (grouped ? ' data-group="1"' : "") + ">" +
+      esc(m.text) + '<span class="at">' + esc(fmtTime(at)) +
+      (side === "out" ? ' <span class="ticks" title="sent">✓</span>' : "") +
+      "</span></div>");
+    prevAt = at || prevAt;
+    prevDir = side;
+  }
   for (const pending of S.pending) {
-    bubbles.push('<div class="bubble out pending">' + esc(pending.text) + "</div>");
+    bubbles.push('<div class="bubble out pending">' + esc(pending.text) +
+      '<span class="at">sending…</span></div>');
   }
   if (bubbles.length === 0) bubbles.push('<div class="muted">no messages yet - say something</div>');
   const html = bubbles.join("");

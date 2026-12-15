@@ -155,6 +155,8 @@ register = false
 [account]
 username = "1001"
 password = "secret"
+number = "1001"
+caller_id = "3527821543"
 
 [audio]
 enabled = false
@@ -391,6 +393,54 @@ dir = "${tmp}/store"
     } else {
       skip("a call driven from the page (python3 is not installed)");
     }
+
+    console.log("== a text driven from the page ==");
+    await evaluate(`document.querySelector('[data-tab="msgs"]').click()`);
+    const modern = await evaluate(`(() => ({
+      newLabel: document.getElementById('newmsg').textContent.trim(),
+      search: document.getElementById('threadfind').placeholder,
+      send: document.getElementById('send').getAttribute('aria-label')
+    }))()`);
+    check(
+      "the messages tab uses the modern labels",
+      modern.newLabel === "+ New message" && /search/i.test(modern.search) && modern.send === "Send",
+      JSON.stringify(modern),
+    );
+    await evaluate(`document.getElementById('newmsg').click()`);
+    await evaluate(`document.getElementById('newpeer').value = '1002'`);
+    await evaluate(`document.getElementById('newopen').click()`);
+    const opened = await waitFor(
+      "thread",
+      () => evaluate("!document.getElementById('msgs-thread').classList.contains('hidden')"),
+      30,
+    );
+    check("a new conversation opens for the typed peer", opened);
+    await evaluate(`document.getElementById('draft').value = 'hello from the page'`);
+    await evaluate(`document.getElementById('send').click()`);
+    const bubbles = await evaluate("document.getElementById('bubbles').innerText");
+    check("the page shows the outgoing text", bubbles.includes("hello from the page"), bubbles);
+    if (havePython) {
+      const delivered = await waitFor(
+        "message",
+        () => sipLog.includes("MESSAGE received: hello from the page"),
+        80,
+      );
+      check("the dialer sent the text over SIP", delivered, sipLog.slice(-300));
+      check(
+        "the text presents the 352-782-1543 caller id",
+        /From:.*<sip:3527821543@/.test(sipLog),
+        sipLog.slice(-300),
+      );
+      const sent = await waitFor(
+        "sent notice",
+        async () => (await evaluate("document.getElementById('notice').textContent")).includes("sent to 1002"),
+        60,
+      );
+      check("the page reports the text sent", sent);
+    } else {
+      skip("a text driven from the page (python3 is not installed)");
+    }
+    await screenshot("messages");
 
     console.log(`  (screenshots in ${tmp})`);
     await cdp.send("Browser.close").catch(() => {});

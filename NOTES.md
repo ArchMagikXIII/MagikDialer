@@ -5,7 +5,39 @@ changed most recently, how it was verified, and what is known to be missing.
 User-facing documentation lives in `README.md`; this file is the record of
 decisions and state.
 
-Last updated: 2026-12-14.
+Last updated: 2026-12-15.
+
+## Current increment: modern Messages tab and caller-ID proof (complete)
+
+The Messages tab in `gui/panel.html` and `gui/shell.qml` was restyled like a
+modern phone chat app: avatar circles with a contact initial (and the cached
+contact's name where known), unread rows and badges, short list times, day
+separators, grouped rounded bubbles, a sent tick on outgoing messages and a
+pill composer with a round send button. Existing ids, commands and pending
+message behaviour are unchanged, so the old JS suites still pass.
+
+The caller-ID behaviour was already implemented in `account.caller_id`; this
+round proves the 102 case against a clean fake server with `SIP_USER=102`:
+registration and `Contact` stay on `102`, digest auth is as `102`, and both
+the `INVITE` and `MESSAGE` present `From: ... <sip:3527821543@...>` with the
+same `P-Asserted-Identity`.
+
+### Verified
+
+`zig build`, `zig fmt --check`, integration 144 of 144 (including the 9
+caller-ID checks), panel 88 of 88, `gui_smoke` 20 of 20 (the QML panel loads
+with no errors), `panel_js_test.js` 163 of 163, `qml_js_test.js` 195 of 195,
+and `panel_browser_test.js` 30 of 30 in headless Chromium (a call and a text
+sent from the page; the text reached the fake server with the caller ID).
+After `./install.sh` (ReleaseSafe), `installed_panel_test.sh` passed 11 of 11
+on the refreshed copy. The remaining suites were rerun and pass: 141 unit
+tests, TCP 124, stress 3 and the Android config gate 23. The installed binary
+with `~/.config/voipdialer/dialer.toml` passed `doctor` (all checks) and
+`register` against the real PBX: `registered as 102 @ 10.0.0.145`. A live call
+or text to the PBX was not placed in this round, so the live caller-ID display
+on the far end is still unverified; the config has `caller_id = "3527821543"`
+and the fake-server test proves the wire headers. The `messages.png` screenshot
+from the browser run was not viewed by eye.
 
 ## Build and test
 
@@ -14,14 +46,14 @@ Last updated: 2026-12-14.
 zig build                       # zig-out/bin/voipdialer
 zig build test                  # unit tests (build step)
 zig test src/main.zig -lc       # same tests, prints "All 141 tests passed"
-bash tests/integration_test.sh  # 139 checks, fake UDP SIP server
+bash tests/integration_test.sh  # 144 checks, fake UDP SIP server
 bash tests/tcp_test.sh          # 124 checks, TCP/TLS/Opus/SRTP/reconnect/re-INVITE/glare
                                    # (4 SKIP without a capture source)
 bash tests/panel_test.sh        # 88 checks, the browser panel's HTTP API
 bash tests/stress_test.sh       # 3 checks, 4 processes x 45 concurrent calls
 bash tests/gui_smoke.sh         # 20 checks, real clicks/keys and a call from the panel
 bash tests/installed_panel_test.sh  # 11 checks, the installed panel and its child
-node tests/panel_browser_test.js # 24 checks, the browser page in real Chromium, a call included
+node tests/panel_browser_test.js # 30 checks, the browser page in real Chromium, a call and a text included
 zig build check-windows         # compile-only Windows cross-build
 ./install.sh                    # build + install binary, config, .desktop entry
 packaging/make-dist.sh          # release tarballs for four targets + SHA256SUMS
@@ -341,15 +373,15 @@ round.
 
 ### Verified
 
-`zig build`, `zig fmt --check`, 141 unit tests, integration 139, TCP 124,
-panel 88 and stress 3 all pass on this tree, as do the 157 checks in
-`tests/panel_js_test.js` and the 184 in `tests/qml_js_test.js`, and
+`zig build`, `zig fmt --check`, 141 unit tests, integration 144, TCP 124,
+panel 88 and stress 3 all pass on this tree, as do the 163 checks in
+`tests/panel_js_test.js` and the 195 in `tests/qml_js_test.js`, and
 `gui_smoke` passed 20 of 20 (including the call from the pad), and
 `tests/installed_panel_test.sh` passed 11 of 11 on the installed copy
 (`./install.sh`, ReleaseSafe): named config loaded, the baked binary spawned
 as the dialer, layout reported on the Dial tab, a killed dialer replaced by a
 different process, nothing left behind and no QML errors, and
-`tests/panel_browser_test.js` passed 24 of 24 in headless Chromium 159 on the
+`tests/panel_browser_test.js` passed 30 of 30 in headless Chromium 159 on the
 built binary, including a call placed from the page against the fake SIP
 server.
 
